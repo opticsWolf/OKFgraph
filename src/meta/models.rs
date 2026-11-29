@@ -61,13 +61,27 @@ pub struct ExternalFamily {
     pub document_prefix: &'static str,
 }
 
-const EXTERNAL_FAMILIES: &[ExternalFamily] = &[ExternalFamily {
-    id: "nomic-v1.5",
-    native_dim: 768,
-    ladder: &[64, 128, 256, 512, 768],
-    query_prefix: "search_query: ",
-    document_prefix: "search_document: ",
-}];
+const EXTERNAL_FAMILIES: &[ExternalFamily] = &[
+    ExternalFamily {
+        id: "nomic-v1.5",
+        native_dim: 768,
+        ladder: &[64, 128, 256, 512, 768],
+        query_prefix: "search_query: ",
+        document_prefix: "search_document: ",
+    },
+    // EmbeddingGemma 2 served as GGUF (llama.cpp `--embeddings --pooling
+    // mean`). Width and ladder are embroider's `google/embeddinggemma-2`;
+    // the prefixes are the ones embroider's `gemma_prefixed` applies (not
+    // public API, so copied here). A GGUF host's vectors are not the ONNX
+    // engine's: a declared host gets its own `declared/...` space.
+    ExternalFamily {
+        id: "embeddinggemma-2",
+        native_dim: 768,
+        ladder: &[128, 256, 512, 768],
+        query_prefix: "task: search result | query: ",
+        document_prefix: "title: none | text: ",
+    },
+];
 
 /// The tier list for a set of present tiers, as a static slice.
 fn tiers(fp16: bool, int8: bool, q8: bool) -> &'static [&'static str] {
@@ -262,5 +276,20 @@ mod tests {
             Some(&[64, 128, 256, 512, 768][..])
         );
         assert_eq!(family_ladder("unknown"), None);
+    }
+
+    /// The GGUF family declares the same widths as embroider's ONNX model.
+    #[test]
+    fn gemma_family_matches_the_builtin_model() {
+        let family = external_family("embeddinggemma-2").unwrap();
+        let model = embed_model("google/embeddinggemma-2").unwrap();
+        assert_eq!(family.native_dim, model.native_dim);
+        assert_eq!(family.ladder, model.ladder);
+        assert_eq!(family.query_prefix, "task: search result | query: ");
+        assert_eq!(family.document_prefix, "title: none | text: ");
+        assert_eq!(
+            family_ladder("embeddinggemma-2"),
+            Some(&[128, 256, 512, 768][..])
+        );
     }
 }

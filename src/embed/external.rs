@@ -438,6 +438,13 @@ fn chars_per_token_from_gguf(path: &str) -> std::result::Result<f64, String> {
 
 // ── text embeddings ──────────────────────────────────────────────────────
 
+/// The space a declared (identity-less) embed host writes. It names the
+/// family (prefixes and pooling), the model id and the width; it never
+/// parses as an embroider space, so it never matches one.
+pub fn declared_space(family: &str, model_id: &str, dim: usize) -> String {
+    format!("declared/{family}@{model_id}:{dim}")
+}
+
 fn parse_prefixes(settings: &Settings) -> Result<Map<String, Json>> {
     let raw = settings.embed_prefixes.trim();
     if raw.is_empty() || raw == "none" {
@@ -985,8 +992,15 @@ impl ExternalEmbedder {
             .unwrap_or("external")
     }
 
+    /// The vector space this lane writes. An embroider host names its own.
+    /// A declared host gets `declared/<family>@<model_id>:<dim>`: its
+    /// numerics are the owner's, but it is never the in-process engine's
+    /// space, so the space pin keeps the two from mixing either way.
     pub fn space(&self) -> Option<String> {
-        self.identity.as_ref().and_then(|row| row.space.clone())
+        match &self.identity {
+            Some(row) => row.space.clone(),
+            None => Some(declared_space(&self.family, &self.model_id, self.dim)),
+        }
     }
 
     pub fn used_cuda(&self) -> bool {
@@ -1970,6 +1984,47 @@ mod tests {
         assert_eq!(payload["dimensions"], json!(512));
         assert!(payload.get("task").is_none());
         assert!(engine.honours_dimensions());
+        assert_eq!(
+            engine.space().as_deref(),
+            Some(declared_space("nomic-v1.5", &settings.model_id, 512).as_str())
+        );
+    }
+
+    #[test]
+    fn gemma_family_sets_ladder_and_prefixes() {
+        let (url, receiver) = mock_embed_host();
+        let settings = Settings {
+            backend: "external".into(),
+            endpoint_url: url,
+            model_id: "google/embeddinggemma-2".into(),
+            embed_identity: "declared".into(),
+            embed_family: "embeddinggemma-2".into(),
+            embed_prefixes: "embeddinggemma-2".into(),
+            embed_counter: "heuristic".into(),
+            embedding_dim: 256,
+            ..Default::default()
+        };
+        let engine = ExternalEmbedder::open(&settings).unwrap();
+        let vector = engine.encode_one("what is radon?", "Query").unwrap();
+        assert_eq!(vector.len(), 256);
+        let payload = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            payload["input"][0],
+            json!("task: search result | query: what is radon?")
+        );
+        assert_eq!(
+            engine.space().as_deref(),
+            Some("declared/embeddinggemma-2@google/embeddinggemma-2:256")
+        );
+        // 300 is not on the Gemma 2 ladder.
+        let off_ladder = Settings {
+            embedding_dim: 300,
+            ..settings
+        };
+        let err = ExternalEmbedder::open(&off_ladder).err().unwrap();
+        assert_eq!(err.code, "CONFIG_INVALID");
     }
 
     #[test]

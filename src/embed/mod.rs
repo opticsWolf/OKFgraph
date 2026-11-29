@@ -962,6 +962,7 @@ pub fn check_engine_pins(settings: &Settings, pins: &Json, engine: &dyn Embedder
     if let (Some(pinned), Some(landed)) = (pinned_space, engine.space()) {
         let pinned_fields = space_fields(pinned);
         let landed_fields = space_fields(&landed);
+        let declared = |space: &str| space.starts_with("declared/");
         let mismatch = match (pinned_fields, landed_fields) {
             (Some(pinned_fields), Some(landed_fields)) => {
                 let differ = space_differences(&pinned_fields, &landed_fields);
@@ -971,6 +972,11 @@ pub fn check_engine_pins(settings: &Settings, pins: &Json, engine: &dyn Embedder
                     Some(differ.join(", "))
                 }
             }
+            // Declared spaces are opaque: equal or not.
+            _ if pinned == landed => None,
+            // One side is an embroider engine, the other a declared host
+            // (llama.cpp, TEI, ...): never the same vectors.
+            _ if declared(pinned) != declared(&landed) => Some("host".into()),
             _ => Some("space".into()),
         };
         if let Some(detail) = mismatch {
@@ -1186,6 +1192,38 @@ mod tests {
                 .code,
             "SPACE_PIN_MISMATCH"
         );
+    }
+
+    /// A declared host never lands in an embroider graph, nor the reverse;
+    /// the same declared host matches itself.
+    #[test]
+    fn declared_hosts_and_embroider_spaces_never_mix() {
+        let settings = Settings::default();
+        let onnx = "embroider/google/embeddinggemma-2@rev:fp32:512:2048:text_embed:v1";
+        let gguf = "declared/embeddinggemma-2@google/embeddinggemma-2:512";
+        let declared = FakeEngine {
+            precision: "external",
+            space: Some(gguf.into()),
+        };
+        let err = check_engine_pins(&settings, &pins("fp32", Some(onnx)), &declared).unwrap_err();
+        assert_eq!(err.code, "SPACE_PIN_MISMATCH");
+        assert_eq!(err.fields["differs"], "host");
+        assert_eq!(err.fields["engine_pin"], gguf);
+
+        let embroider = FakeEngine {
+            precision: "fp32",
+            space: Some(onnx.into()),
+        };
+        let err = check_engine_pins(&settings, &pins("fp32", Some(gguf)), &embroider).unwrap_err();
+        assert_eq!(err.fields["differs"], "host");
+
+        assert!(check_engine_pins(&settings, &pins("fp32", Some(gguf)), &declared).is_ok());
+        let other = FakeEngine {
+            precision: "external",
+            space: Some("declared/nomic-v1.5@google/embeddinggemma-2:512".into()),
+        };
+        let err = check_engine_pins(&settings, &pins("fp32", Some(gguf)), &other).unwrap_err();
+        assert_eq!(err.fields["differs"], "space");
     }
 
     /// OKF-8: a pin refusal names both pins and both ways out.

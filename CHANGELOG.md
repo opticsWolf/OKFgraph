@@ -92,9 +92,27 @@ commit history, newest first.
 - `docs/external-api.md`: the routes, request and response shapes, auth and
   `/v1/models` identity an `external` embed, image or rerank host must
   answer.
+- **`embeddinggemma-2` external family**: EmbeddingGemma 2 as GGUF on
+  llama.cpp (`--embeddings --pooling mean`). Native 768, ladder
+  128/256/512/768 (checked against embroider's model), and
+  `embed_prefixes = "embeddinggemma-2"` applies embroider's prefixes
+  (`task: search result | query: ` / `title: none | text: `).
 
 ### Fixed
 
+- **Declared hosts and embroider vectors no longer mix.** A host without
+  an identity row had no space, and the space pin was skipped when either
+  side lacked one: an embroider-built graph accepted llama-server vectors
+  whenever model id and width matched, and the first write from an
+  embroider engine stamped its space onto a declared host's graph. A
+  declared host now writes `declared/<family>@<model_id>:<dim>`, and the
+  pin refuses embroider vs declared both ways (`SPACE_PIN_MISMATCH`,
+  `differs: "host"`). Two identical declared spaces match. Graphs a
+  declared host wrote before 0.17 carry no space and take the declared one
+  on their next write; `okf reembed` moves a graph between the two.
+- A declared text host turns the vision route off (images go to
+  captions): embroider image vectors share the ONNX text space, which a
+  declared host's queries cannot reach.
 - The `server` feature without `mcp` compiles again. The `mcp` cfg sat on
   the wrong line of `http_router`. CI now checks `server` on its own.
 

@@ -695,17 +695,30 @@ pub fn ingest_concept_images(
     if images.iter().any(|img| img.data.is_some())
         && matches!(settings.mode.as_str(), "optional" | "omni")
     {
-        match pools.vision.get(settings) {
-            Ok(vision) => pin_image_graph(store, settings, engine, vision.as_ref())?,
-            Err(err) if is_lane_outage(&err) => return Err(err),
-            Err(err) => {
-                // Missing/incompatible vision runtime is a per-image
-                // problem in Python 0.15: the concept survives on captions.
-                tracing::warn!(
-                    "image ingestion: vision lane unavailable, falling back to captions: {}",
-                    err.message
-                );
-                vision_unavailable = true;
+        // Every vision model shares an embroider text space. A declared
+        // text host (llama.cpp, TEI) writes its own space, so its query
+        // vectors could never reach image vectors: captions only.
+        let declared_text = engine
+            .space()
+            .is_some_and(|space| space.starts_with("declared/"));
+        if declared_text {
+            tracing::warn!(
+                "image ingestion: the text lane is a declared host, whose queries cannot reach embroider image vectors; using captions"
+            );
+            vision_unavailable = true;
+        } else {
+            match pools.vision.get(settings) {
+                Ok(vision) => pin_image_graph(store, settings, engine, vision.as_ref())?,
+                Err(err) if is_lane_outage(&err) => return Err(err),
+                Err(err) => {
+                    // Missing/incompatible vision runtime is a per-image
+                    // problem in Python 0.15: the concept survives on captions.
+                    tracing::warn!(
+                        "image ingestion: vision lane unavailable, falling back to captions: {}",
+                        err.message
+                    );
+                    vision_unavailable = true;
+                }
             }
         }
     }

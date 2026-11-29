@@ -65,13 +65,46 @@ The `space` string is what the graph pins (see `/health` → `pins`). A
 host whose space differs from the graph's is refused with
 `SPACE_PIN_MISMATCH`.
 
-A host without an identity row (llama-server, TEI, vLLM) has no space:
-the graph pins only the model id and `embedding_dim`, so serving another
-GGUF of the same name and width is not caught. Keep one graph per model
-file. For such a host, `embed_family` names a family okfgraph knows
-(`okfgraph::meta::models::external_families()`; today only `nomic-v1.5`,
-the GGUF reference model the external lane was built and measured
-against), or you declare `embed_prefixes` and the width yourself.
+A host without an identity row (llama-server, TEI, vLLM) is a *declared*
+host. okfgraph gives it the space `declared/<embed_family>@<model_id>:<dim>`,
+e.g. `declared/embeddinggemma-2@google/embeddinggemma-2:512`. That space
+never equals an embroider one, so a graph embedded by embroider refuses a
+declared host and the reverse (`SPACE_PIN_MISMATCH`, `differs: "host"`),
+even with the same model id and width: a GGUF and the ONNX export are not
+the same vectors. `okf reembed` moves a graph from one to the other.
+Within declared hosts the pin covers family, model id and width only, so
+serving another GGUF (other quantization) under the same names is not
+caught. Keep one graph per model file.
+
+A declared text host also turns the vision route off: image vectors live in
+an embroider text space its queries cannot reach, so images are ingested on
+captions.
+
+For a declared host, `embed_family` names a family okfgraph knows
+(`okfgraph::meta::models::external_families()`), or you declare
+`embed_prefixes` and the width yourself. `embed_prefixes = "<family>"`
+applies the family's prefixes:
+
+| family | native | ladder | query prefix | document prefix |
+|---|---|---|---|---|
+| `embeddinggemma-2` | 768 | 128, 256, 512, 768 | `task: search result \| query: ` | `title: none \| text: ` |
+| `nomic-v1.5` | 768 | 64, 128, 256, 512, 768 | `search_query: ` | `search_document: ` |
+
+EmbeddingGemma 2 on llama.cpp (text only; mean pooling):
+
+```sh
+llama-server -hf ggml-org/embeddinggemma-2-GGUF:BF16 --embeddings --pooling mean
+```
+
+```toml
+[embedding]
+backend = "external"
+endpoint_url = "http://127.0.0.1:8080"
+model_id = "google/embeddinggemma-2"
+embed_family = "embeddinggemma-2"
+embed_prefixes = "embeddinggemma-2"
+embedding_dim = 512
+```
 
 ## Text embeddings: `POST /v1/embeddings`
 

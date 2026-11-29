@@ -498,6 +498,8 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "features": crate::meta::ops::build_features(),
         "op_catalog": crate::meta::ops::op_catalog(),
+        // OKF-8: the graph's pin next to the engine's, per lane.
+        "pins": state.router.pin_report().unwrap_or(Value::Null),
     });
     Json(serde_json::to_value(Envelope::success("health", data)).expect("envelope"))
 }
@@ -1166,6 +1168,11 @@ mod tests {
         assert_eq!(health.pid, Some(std::process::id()));
         assert_eq!(health.op_catalog, crate::meta::ops::op_catalog());
         assert_eq!(health.features, crate::meta::ops::build_features());
+        let pins = health.pins.expect("health reports pins");
+        assert!(!pins.embed.engine_loaded, "health never loads an engine");
+        assert_eq!(pins.embed.engine_pin, None);
+        assert_eq!(pins.embed.matches, None);
+        assert!(health.rest.is_empty(), "{:?}", health.rest);
 
         let alpha = client
             .call(&GetByIdParams {

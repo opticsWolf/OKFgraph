@@ -58,8 +58,37 @@ pub struct Health {
     pub features: Vec<String>,
     #[serde(default)]
     pub op_catalog: Vec<OpInfo>,
+    /// The graph's vector-space pin next to the engine's, per lane (0.17).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pins: Option<PinReport>,
     #[serde(flatten)]
     pub rest: Map<String, Value>,
+}
+
+/// `/health.pins`: a mismatch is visible here before an op is refused.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PinReport {
+    pub embed: LanePin,
+    pub image: LanePin,
+    /// An empty graph takes the first engine's pins.
+    #[serde(default)]
+    pub empty: Option<bool>,
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
+}
+
+/// One lane's pins. `engine_pin` is `None` until the engine has loaded
+/// (`/health` never loads one); `matches` is `None` when a side is unknown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LanePin {
+    #[serde(default)]
+    pub db_pin: Option<String>,
+    #[serde(default)]
+    pub engine_pin: Option<String>,
+    #[serde(default)]
+    pub engine_loaded: bool,
+    #[serde(default, rename = "match")]
+    pub matches: Option<bool>,
 }
 
 /// One search result: a concept, a chunk or an image, by `target`.

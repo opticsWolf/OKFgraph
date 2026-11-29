@@ -68,6 +68,19 @@ commit history, newest first.
   okf-mcp support and `show_when` (for example `endpoint_url` only when
   `backend` is `external`). `okf settings` alone prints the merged settings.
   `settings` is a Rust-only verb (`cli::RUST_COMMANDS`).
+- `/health` reports `pins`: for the `embed` and `image` lanes, the graph's
+  pinned space (`db_pin`), the loaded engine's (`engine_pin`, `null` until
+  one loads), `engine_loaded` and `match`; plus `empty` for a graph with no
+  vectors yet. Reading it never loads an engine. Typed as
+  `contract::PinReport` / `LanePin` on `Health::pins`.
+- Pin refusals (`SPACE_PIN_MISMATCH`, `PRECISION_PIN_MISMATCH`,
+  `MODEL_PIN_MISMATCH`, `DIM_MISMATCH`) carry `fields.lane`, `db_pin` and
+  `engine_pin` (and `differs` for a space), so a client can show both sides.
+  Their remedies say what works: switch back, or `okf reembed` into the new
+  space; a new width needs a new graph, since reembed cannot change it.
+- `docs/external-api.md`: the routes, request and response shapes, auth and
+  `/v1/models` identity an `external` embed, image or rerank host must
+  answer.
 
 ### Fixed
 

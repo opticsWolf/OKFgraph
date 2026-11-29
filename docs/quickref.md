@@ -100,7 +100,11 @@ HTTP: `GET /health`, `GET /ops`, `POST /ops/<op>`, `/jobs`, `/mcp`.
 `/health` names the op contract (`contract: "okf-ops/1"`), the crate
 `version`, the build's optional `features` and an `op_catalog` (each op's
 `read`/`write` kind and whether it can run as a job). A client accepts an
-owner with the same contract major (0.17).
+owner with the same contract major (0.17). `pins` shows, per lane (`embed`,
+`image`), the graph's pinned space (`db_pin`), the loaded engine's
+(`engine_pin`), `engine_loaded` and `match`, without loading an engine; a pin
+refusal carries the same `db_pin` / `engine_pin` in `fields`. What an
+`external` host must answer: `docs/external-api.md`.
 Jobs are in-memory and non-durable, and only `reembed` is job-capable
 (`JOB_OPS`). A reembed job claims the active slot before it is queued; every
 HTTP op, job and MCP tool shares one owner lock.

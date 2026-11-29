@@ -790,6 +790,33 @@ impl Pools {
     }
 }
 
+/// A pin refusal, typed for clients (OKF-8): `pinned`/`configured` as
+/// before, plus `lane`, `db_pin` (what the graph holds), `engine_pin` (what
+/// this session's engine or settings would write) and a remedy that names
+/// both ways out. All four codes are category `space_mismatch`.
+fn pin_mismatch(
+    code: &str,
+    message: String,
+    db_pin: Json,
+    engine_pin: Json,
+    fix: String,
+) -> OkfError {
+    OkfError::new(code, message)
+        .field("pinned", db_pin.clone())
+        .field("configured", engine_pin.clone())
+        .field("lane", Json::String("embed".into()))
+        .field("db_pin", db_pin)
+        .field("engine_pin", engine_pin)
+        .remedy(fix)
+}
+
+fn reembed_fix(back_to: &str, forward_to: &str) -> String {
+    format!(
+        "switch back to {back_to}, or re-embed the graph into {forward_to} with okf reembed \
+         (a reembed job on okf serve)"
+    )
+}
+
 pub fn check_pins(settings: &Settings, pins: &Json) -> Result<()> {
     let empty = pins.get("empty").and_then(Json::as_bool).unwrap_or(false);
     let pinned_model = pins
@@ -799,15 +826,22 @@ pub fn check_pins(settings: &Settings, pins: &Json) -> Result<()> {
     if !empty {
         if let Some(model) = pinned_model {
             if model != settings.model_id {
-                return Err(OkfError::new(
+                return Err(pin_mismatch(
                     "MODEL_PIN_MISMATCH",
                     format!(
                         "graph is pinned to model '{model}', configured '{}'",
                         settings.model_id
                     ),
-                )
-                .field("pinned", Json::String(model.into()))
-                .field("configured", Json::String(settings.model_id.clone())));
+                    Json::String(model.into()),
+                    Json::String(settings.model_id.clone()),
+                    format!(
+                        "{}; a new model needs OKFGRAPH_ALLOW_REPIN=1 for that boot",
+                        reembed_fix(
+                            &format!("model_id '{model}'"),
+                            &format!("'{}'", settings.model_id)
+                        )
+                    ),
+                ));
             }
         }
     }
@@ -817,15 +851,20 @@ pub fn check_pins(settings: &Settings, pins: &Json) -> Result<()> {
         .and_then(Json::as_i64);
     if let Some(dim) = pinned_dim {
         if dim != settings.embedding_dim && !empty {
-            return Err(OkfError::new(
+            return Err(pin_mismatch(
                 "DIM_MISMATCH",
                 format!(
                     "graph stores {dim}-dim vectors, configured {}",
                     settings.embedding_dim
                 ),
-            )
-            .field("pinned", Json::from(dim))
-            .field("configured", Json::from(settings.embedding_dim)));
+                Json::from(dim),
+                Json::from(settings.embedding_dim),
+                format!(
+                    "switch back to embedding_dim {dim}; okf reembed cannot change the width, so a \
+                     new width needs a new graph (okf export, then okf import with --embedding-dim {})",
+                    settings.embedding_dim
+                ),
+            ));
         }
     }
     let pinned_precision = pins
@@ -837,12 +876,13 @@ pub fn check_pins(settings: &Settings, pins: &Json) -> Result<()> {
         (settings.precision != "auto").then_some(settings.precision.as_str()),
     ) {
         if pinned != configured && !empty {
-            return Err(OkfError::new(
+            return Err(pin_mismatch(
                 "PRECISION_PIN_MISMATCH",
                 format!("graph is pinned to precision '{pinned}', configured '{configured}'"),
-            )
-            .field("pinned", Json::String(pinned.into()))
-            .field("configured", Json::String(configured.into())));
+                Json::String(pinned.into()),
+                Json::String(configured.into()),
+                reembed_fix(&format!("precision '{pinned}'"), &format!("'{configured}'")),
+            ));
         }
     }
     Ok(())
@@ -903,12 +943,16 @@ pub fn check_engine_pins(settings: &Settings, pins: &Json, engine: &dyn Embedder
             // A declared host leaves its numerics to the owner; only the
             // model pin applies, exactly like Python's _enforce_pins.
         } else if pinned != landed {
-            return Err(OkfError::new(
+            return Err(pin_mismatch(
                 "PRECISION_PIN_MISMATCH",
                 format!("graph is pinned to precision '{pinned}', engine loaded '{landed}'"),
-            )
-            .field("pinned", Json::String(pinned.into()))
-            .field("configured", Json::String(landed.into())));
+                Json::String(pinned.into()),
+                Json::String(landed.into()),
+                reembed_fix(
+                    &format!("an engine that loads precision '{pinned}'"),
+                    &format!("'{landed}'"),
+                ),
+            ));
         }
     }
     let pinned_space = pins
@@ -930,15 +974,21 @@ pub fn check_engine_pins(settings: &Settings, pins: &Json, engine: &dyn Embedder
             _ => Some("space".into()),
         };
         if let Some(detail) = mismatch {
-            return Err(OkfError::new(
+            let fix = reembed_fix(
+                &format!("the engine that made '{pinned}'"),
+                &format!("'{landed}'"),
+            );
+            return Err(pin_mismatch(
                 "SPACE_PIN_MISMATCH",
                 format!(
                     "graph vectors live in another space than this session's ({detail}). \
                      Vectors from different spaces must never mix."
                 ),
+                Json::String(pinned.into()),
+                Json::String(landed),
+                fix,
             )
-            .field("pinned", Json::String(pinned.into()))
-            .field("configured", Json::String(landed)));
+            .field("differs", Json::String(detail)));
         }
     }
     Ok(())
@@ -1136,5 +1186,46 @@ mod tests {
                 .code,
             "SPACE_PIN_MISMATCH"
         );
+    }
+
+    /// OKF-8: a pin refusal names both pins and both ways out.
+    #[test]
+    fn pin_refusals_are_typed_space_mismatches() {
+        let settings = Settings::default();
+        let space = "embroider/google/embeddinggemma-2@rev:fp16:512:2048:mean:v1";
+        let landed = "embroider/google/embeddinggemma-2@rev2:fp16:512:2048:mean:v1";
+        let engine = FakeEngine {
+            precision: "fp16",
+            space: Some(landed.into()),
+        };
+        let err = check_engine_pins(&settings, &pins("fp16", Some(space)), &engine).unwrap_err();
+        assert_eq!(err.category(), crate::error::ErrorCategory::SpaceMismatch);
+        assert_eq!(err.fields["lane"], "embed");
+        assert_eq!(err.fields["db_pin"], space);
+        assert_eq!(err.fields["engine_pin"], landed);
+        assert_eq!(err.fields["pinned"], space, "the 0.16 fields stay");
+        assert_eq!(err.fields["differs"], "revision");
+        let fix = err.remedy.as_deref().unwrap();
+        assert!(fix.contains("okf reembed") && fix.contains(landed), "{fix}");
+
+        let mut value = pins("fp16", None);
+        value["pinned"]["model_id"] = Json::String("other/model".into());
+        let err = check_pins(&settings, &value).unwrap_err();
+        assert_eq!(err.fields["db_pin"], "other/model");
+        assert!(err
+            .remedy
+            .as_deref()
+            .unwrap()
+            .contains("OKFGRAPH_ALLOW_REPIN"));
+
+        let mut value = pins("fp16", None);
+        value["pinned"]["embedding_dim"] = Json::from(256);
+        let err = check_pins(&settings, &value).unwrap_err();
+        assert_eq!(err.fields["engine_pin"], Json::from(settings.embedding_dim));
+        assert!(err
+            .remedy
+            .as_deref()
+            .unwrap()
+            .contains("cannot change the width"));
     }
 }

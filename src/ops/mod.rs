@@ -1788,6 +1788,50 @@ impl Router {
         Ok(lanes)
     }
 
+    /// Per lane, the vector-space pin the graph holds next to the one this
+    /// session's engine produces (`/health.pins`, OKF-8). It never loads an
+    /// engine: `engine_pin` is `null` with `engine_loaded: false` until the
+    /// first op that needs it. `match` is `null` when either side is unknown.
+    /// A mismatch shows here before an op is refused with
+    /// `SPACE_PIN_MISMATCH`.
+    pub fn pin_report(&self) -> Result<Json> {
+        fn lane(db_pin: Json, engine: Option<Option<String>>) -> Json {
+            let loaded = engine.is_some();
+            let engine_pin = engine.flatten();
+            let matches = match (db_pin.as_str(), engine_pin.as_deref()) {
+                (Some(db), Some(engine)) => Json::Bool(db == engine),
+                _ => Json::Null,
+            };
+            serde_json::json!({
+                "db_pin": db_pin,
+                "engine_pin": engine_pin,
+                "engine_loaded": loaded,
+                "match": matches,
+            })
+        }
+        let pins = self.store.pin_info()?;
+        let db_text = pins
+            .get("pinned")
+            .and_then(|p| p.get("space"))
+            .cloned()
+            .unwrap_or(Json::Null);
+        let db_image = pins
+            .get("image")
+            .and_then(|p| p.get("pinned_space"))
+            .cloned()
+            .unwrap_or(Json::Null);
+        let text_engine = self.embedder.loaded().map(|engine| engine.space());
+        #[cfg(any(feature = "vision", feature = "external"))]
+        let image_engine = self.pools.vision.loaded().map(|engine| engine.space());
+        #[cfg(not(any(feature = "vision", feature = "external")))]
+        let image_engine: Option<Option<String>> = None;
+        Ok(serde_json::json!({
+            "embed": lane(db_text, text_engine),
+            "image": lane(db_image, image_engine),
+            "empty": pins.get("empty").cloned().unwrap_or(Json::Null),
+        }))
+    }
+
     pub fn doctor(&self, params: &Map<String, Json>) -> Result<Json> {
         use crate::model::{utc_now_datetime, PyDateTime};
 

@@ -12,7 +12,7 @@
 pub mod blocking;
 
 use crate::error::{OkfError, Result};
-use crate::meta::contract::{Health, Op};
+use crate::meta::contract::{Health, JobId, JobOp, JobStatus, JobTicket, Op};
 use crate::meta::ops::{contract_compatible, is_op, CONTRACT};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -161,16 +161,7 @@ impl OkfClient {
 
     /// `POST /ops/{op}` with typed params; the op's typed `data` or its error.
     pub async fn call<P: Op>(&self, params: &P) -> Result<P::Output> {
-        let body = match serde_json::to_value(params) {
-            Ok(Value::Object(map)) => map,
-            Ok(other) => {
-                return Err(OkfError::internal(
-                    format!("params for {} must be an object, got {other}", P::NAME),
-                    "serde_json",
-                ))
-            }
-            Err(err) => return Err(OkfError::internal(err.to_string(), "serde_json")),
-        };
+        let body = params_object(params)?;
         let data = self.call_raw(P::NAME, &body).await?;
         decode(data, P::NAME)
     }
@@ -184,6 +175,49 @@ impl OkfClient {
             Some(Value::Object(params.clone())),
         )
         .await
+    }
+
+    /// `POST /jobs/{op}`: start `params` as a background job.
+    ///
+    /// Only [`JobOp`]s run as jobs. A second reembed while one runs is
+    /// `REEMBED_IN_PROGRESS` (category `busy`).
+    pub async fn submit_job<P: JobOp>(&self, params: &P) -> Result<JobTicket> {
+        let body = params_object(params)?;
+        let data = self
+            .request(
+                reqwest::Method::POST,
+                &format!("/jobs/{}", P::NAME),
+                Some(Value::Object(body)),
+            )
+            .await?;
+        decode(data, "jobs")
+    }
+
+    /// `GET /jobs/{id}`: the job's state, progress and (once done) result.
+    /// An unknown id is `BAD_VALUE` with `fields.job`.
+    pub async fn job(&self, id: &JobId) -> Result<JobStatus> {
+        let data = self
+            .request(reqwest::Method::GET, &format!("/jobs/{id}"), None)
+            .await?;
+        decode(data, "jobs")
+    }
+
+    /// `POST /jobs/{id}/cancel`: ask the job to stop at its next checkpoint.
+    pub async fn cancel_job(&self, id: &JobId) -> Result<JobStatus> {
+        let data = self
+            .request(reqwest::Method::POST, &format!("/jobs/{id}/cancel"), None)
+            .await?;
+        decode(data, "jobs")
+    }
+
+    /// `GET /jobs`: every job this owner knows, without results.
+    ///
+    /// To wait for one, poll [`Self::job`] until
+    /// [`JobState::is_terminal`](crate::meta::contract::JobState::is_terminal)
+    /// with the runtime's own sleep (this crate does not pick one).
+    pub async fn jobs(&self) -> Result<Vec<JobStatus>> {
+        let data = self.request(reqwest::Method::GET, "/jobs", None).await?;
+        decode(data, "jobs")
     }
 
     async fn request(
@@ -216,6 +250,18 @@ pub async fn discover(db_path: &str, timeout: Duration) -> Option<String> {
     let client = OkfClient::with_timeout(&record_url(db_path)?, timeout).ok()?;
     let health = client.health_raw().await.ok()?;
     serves(&health, db_path).then_some(client.base)
+}
+
+/// Typed params as the JSON object a request body carries.
+fn params_object<P: Op>(params: &P) -> Result<Map<String, Value>> {
+    match serde_json::to_value(params) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(other) => Err(OkfError::internal(
+            format!("params for {} must be an object, got {other}", P::NAME),
+            "serde_json",
+        )),
+        Err(err) => Err(OkfError::internal(err.to_string(), "serde_json")),
+    }
 }
 
 /// Read an op's `data` into its typed output.
@@ -426,6 +472,40 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "INTERNAL");
         assert!(err.message.contains("okf-ops/1"), "{}", err.message);
+    }
+
+    #[test]
+    fn jobs_are_submitted_to_their_op_and_read_typed() {
+        use crate::meta::contract::{JobState, ReembedParams};
+        let (url, seen) = answer_once_seeing(
+            r#"{"ok": true, "op": "job", "data": {"job": "6749a1b20001", "status": "queued", "op": "reembed"}}"#.into(),
+        );
+        let client = OkfClient::at(&url).unwrap();
+        let ticket = block_on(client.submit_job(&ReembedParams {
+            dry_run: Some(true),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(ticket.job, JobId("6749a1b20001".into()));
+        assert_eq!(ticket.status, JobState::Queued);
+        let request = seen.recv().unwrap();
+        assert!(request.starts_with("POST /jobs/reembed "), "{request}");
+        let body = &request[request.find("\r\n\r\n").unwrap() + 4..];
+        assert_eq!(
+            serde_json::from_str::<Value>(body).unwrap(),
+            serde_json::json!({"dry_run": true})
+        );
+
+        let (url, seen) = answer_once_seeing(
+            serde_json::json!({"ok": false, "op": "job", "error": {
+                "code": "BAD_VALUE", "message": "unknown job 'nope'", "fields": {"job": "nope"}
+            }})
+            .to_string(),
+        );
+        let err = block_on(OkfClient::at(&url).unwrap().job(&JobId("nope".into()))).unwrap_err();
+        assert_eq!(err.code, "BAD_VALUE");
+        assert_eq!(err.fields["job"], "nope");
+        assert!(seen.recv().unwrap().starts_with("GET /jobs/nope "));
     }
 
     #[test]

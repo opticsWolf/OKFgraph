@@ -315,6 +315,121 @@ ops! {
     ]
 }
 
+/// An op that may run as a background job (`JOB_OPS`: today only `reembed`).
+///
+/// [`crate::client::OkfClient::submit_job`] takes only these, so submitting
+/// an op the server would refuse does not compile.
+pub trait JobOp: Op {}
+
+impl JobOp for ReembedParams {}
+
+/// A job's id, as `POST /jobs` returns it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct JobId(pub String);
+
+impl std::fmt::Display for JobId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Where a job is. `Cancelling` means a cancel was asked for and the job
+/// stops at its next checkpoint; finished batches stay committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JobState {
+    Queued,
+    Running,
+    Cancelling,
+    Done,
+    Failed,
+    Cancelled,
+    /// A state a newer server added.
+    #[serde(other)]
+    Unknown,
+}
+
+impl JobState {
+    /// Whether the job will not change any more.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// `POST /jobs`: the accepted job.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobTicket {
+    pub job: JobId,
+    pub status: JobState,
+    pub op: String,
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
+}
+
+/// `GET /jobs/{id}`: a job's state and progress (Python 0.15's job view).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobStatus {
+    pub id: JobId,
+    pub op: String,
+    pub status: JobState,
+    /// The params the job was submitted with.
+    #[serde(default)]
+    pub kwargs: Map<String, Value>,
+    /// What the job is doing now (`reembed`: `concepts`, `chunks`, ...).
+    #[serde(default)]
+    pub phase: Option<String>,
+    #[serde(default)]
+    pub done: u64,
+    #[serde(default)]
+    pub total: u64,
+    /// Unix seconds (a float, so a server sending fractions still decodes).
+    #[serde(default)]
+    pub submitted: f64,
+    #[serde(default)]
+    pub started: Option<f64>,
+    #[serde(default)]
+    pub finished: Option<f64>,
+    /// The op's output once done (a cancelled reembed: its partial counts).
+    /// `GET /jobs` leaves it out; read it from `GET /jobs/{id}`.
+    #[serde(default)]
+    pub result: Value,
+    /// The error envelope body of a failed job.
+    #[serde(default)]
+    pub error: Option<Value>,
+    /// Seconds since the job started, to a tenth.
+    #[serde(default)]
+    pub elapsed: f64,
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
+}
+
+impl JobStatus {
+    /// `done / total`, when the job reports a total.
+    pub fn fraction(&self) -> Option<f64> {
+        (self.total > 0).then(|| self.done as f64 / self.total as f64)
+    }
+
+    /// The finished job's output, typed as its op's output.
+    pub fn output<P: JobOp>(&self) -> crate::error::Result<Option<P::Output>> {
+        if self.result.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(self.result.clone())
+            .map(Some)
+            .map_err(|err| {
+                crate::error::OkfError::internal(err.to_string(), "serde_json").op(P::NAME)
+            })
+    }
+
+    /// The failed job's error, typed.
+    pub fn failure(&self) -> Option<crate::error::OkfError> {
+        self.error
+            .as_ref()
+            .map(crate::error::OkfError::from_error_value)
+    }
+}
+
 #[cfg(test)]
 fn rt<T: Serialize + DeserializeOwned>(value: &Value) -> Result<Value, String> {
     let typed: T = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
@@ -393,6 +508,39 @@ mod tests {
             }
         }
         assert!(checked >= TYPED_OPS.len());
+    }
+
+    #[test]
+    fn job_ops_are_the_ones_the_server_runs_as_jobs() {
+        fn is_job_op<P: JobOp>() -> &'static str {
+            P::NAME
+        }
+        assert_eq!(crate::meta::ops::JOB_OPS, &[is_job_op::<ReembedParams>()]);
+    }
+
+    #[test]
+    fn job_views_read_as_typed_status() {
+        // The shape `GET /jobs/{id}` sends (server::JobView).
+        let view = serde_json::json!({
+            "id": "6749a1b20001", "op": "reembed", "status": "cancelled",
+            "kwargs": {"dry_run": false}, "phase": "chunks", "done": 2, "total": 8,
+            "submitted": 1, "started": 2, "finished": 3,
+            "result": {"dry_run": false, "concepts": 2, "chunks": 0, "cancelled": true},
+            "error": null, "elapsed": 1.0
+        });
+        let status: JobStatus = serde_json::from_value(view).unwrap();
+        assert_eq!(status.status, JobState::Cancelled);
+        assert!(status.status.is_terminal());
+        assert_eq!(status.fraction(), Some(0.25));
+        let out = status.output::<ReembedParams>().unwrap().unwrap();
+        assert_eq!(out.dry_run, Some(false));
+        assert_eq!(out.rest["cancelled"], Value::Bool(true));
+        assert!(status.failure().is_none());
+        assert!(status.rest.is_empty(), "{:?}", status.rest);
+
+        let odd: JobState = serde_json::from_value(Value::String("paused".into())).unwrap();
+        assert_eq!(odd, JobState::Unknown);
+        assert!(!JobState::Cancelling.is_terminal());
     }
 
     #[test]

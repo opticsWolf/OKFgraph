@@ -38,6 +38,11 @@ commit history, newest first.
   `space_mismatch`, `locked`, `busy`, `feature_disabled`, `unavailable`,
   `refused`, `cancelled`, `io`, `outcome`, `internal`). The wire envelope is
   unchanged: `remedy` is the fix and `fields` the details.
+- Typed jobs on the async client (OKF-4): `submit_job(&params)` (only for
+  ops that can run as jobs, the trait `JobOp`: today `reembed`), `job(&id)`,
+  `cancel_job(&id)` and `jobs()`. `JobStatus` has the state (`JobState`,
+  with `is_terminal`), the progress (`phase`, `done`, `total`, `fraction`),
+  the typed result (`output::<P>()`) and the typed error (`failure()`).
 
 ### Fixed
 

@@ -1002,6 +1002,43 @@ mod tests {
             crate::error::ErrorCategory::NotFound,
             "{err:?}"
         );
+
+        // Jobs: a dry-run reembed runs to a terminal state, typed either way
+        // (a build without `embed` fails it with FEATURE_DISABLED).
+        let ticket = client
+            .submit_job(&ReembedParams {
+                dry_run: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(ticket.op, "reembed");
+        let mut status = client.job(&ticket.job).await.unwrap();
+        for _ in 0..500 {
+            if status.status.is_terminal() {
+                break;
+            }
+            // No tokio `time` here; the second worker keeps serving.
+            std::thread::sleep(Duration::from_millis(20));
+            status = client.job(&ticket.job).await.unwrap();
+        }
+        assert_eq!(status.id, ticket.job);
+        match status.status {
+            JobState::Done => {
+                let out = status.output::<ReembedParams>().unwrap().expect("a result");
+                assert_eq!(out.dry_run, Some(true));
+            }
+            JobState::Failed => {
+                assert!(status.failure().is_some(), "{status:?}");
+            }
+            other => panic!("not terminal: {other:?}"),
+        }
+        let listed = client.jobs().await.unwrap();
+        assert!(listed
+            .iter()
+            .any(|j| j.id == ticket.job && j.result.is_null()));
+        let err = client.job(&JobId("no-such-job".into())).await.unwrap_err();
+        assert_eq!(err.code, "BAD_VALUE");
         server.abort();
     }
 

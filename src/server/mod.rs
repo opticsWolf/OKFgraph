@@ -1119,8 +1119,10 @@ mod tests {
         let path = dir.path().join("okf.sock");
         let db = dir.path().join("graph.db");
         std::fs::copy("parity/fixtures/oracle-v10.db", &db).unwrap();
-        let mut settings = Settings::default();
-        settings.db_path = db.to_string_lossy().into_owned();
+        let settings = Settings {
+            db_path: db.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
 
         let listener = bind_unix(&path).unwrap();
         let app = http_router(Arc::new(Router::open(&settings).unwrap()), settings);

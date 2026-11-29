@@ -55,6 +55,19 @@ commit history, newest first.
     "fix", ...}`, instead of an `INTERNAL` lbug error.
   - Shutdown on Ctrl+C, SIGTERM and the Windows console signals cancels
     running jobs and waits for them (up to 60 s) before removing the record.
+- Settings by file (OKF-8): the global `--settings FILE` (`-` for stdin)
+  reads one JSON object of canonical setting names (plus `roots`; `$schema`
+  is ignored), for every verb and for `okf-mcp`. An unknown key is
+  `CONFIG_INVALID` with `fields.setting`. Precedence: `okfgraph.toml` < env
+  < file < flags. Library: `Settings::load_with_file`,
+  `settings::read_settings_file`.
+- The settings schema: `okf settings --schema` and
+  `meta::settings::schema()` give JSON Schema (draft 2020-12, `$id`
+  `urn:okfgraph:settings:1`) with each setting's type, default, allowed
+  values and help. An `x-okf` object adds its section, env var, flag,
+  okf-mcp support and `show_when` (for example `endpoint_url` only when
+  `backend` is `external`). `okf settings` alone prints the merged settings.
+  `settings` is a Rust-only verb (`cli::RUST_COMMANDS`).
 
 ### Fixed
 

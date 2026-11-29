@@ -1,6 +1,12 @@
 //! What a client-only build has: settings and model metadata stay in their
-//! own modules; this holds the op vocabulary (0.17, OKF-1) and the typed op
-//! contract `okf-ops/1` (OKF-3).
+//! own modules; this holds the op vocabulary (0.17, OKF-1), the typed op
+//! contract `okf-ops/1` (OKF-3) and the settings schema (OKF-8).
 
 pub mod contract;
 pub mod ops;
+
+/// The settings schema and settings-file reader, for clients (OKF-8).
+pub mod settings {
+    pub use crate::settings::schema::{schema, SCHEMA_ID};
+    pub use crate::settings::{parse_settings_json, read_settings_file};
+}

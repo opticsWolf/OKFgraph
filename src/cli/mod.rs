@@ -82,7 +82,17 @@ pub fn with_global_args(cmd: Command) -> Command {
             .value_name("ALIAS=PATH")
             .help("Named bundle root (repeatable)"),
     )
+    .arg(
+        Arg::new("settings-file")
+            .long("settings")
+            .global(true)
+            .value_name("FILE")
+            .help("JSON settings file (canonical names; - for stdin), between env and flags: okfgraph.toml < env < file < flags. okf settings --schema describes it"),
+    )
 }
+
+/// Verbs the Rust CLI adds beyond the oracle's 29 (0.17).
+pub const RUST_COMMANDS: &[&str] = &["settings"];
 
 fn flag(name: &'static str, short: Option<char>, help: &'static str) -> Arg {
     let mut arg = Arg::new(name)
@@ -446,6 +456,14 @@ fn command_specs() -> Vec<Spec> {
             ],
         ),
         (
+            "settings",
+            "Print the merged settings, or with --schema their JSON Schema",
+            vec![Arg::new("schema")
+                .long("schema")
+                .action(ArgAction::SetTrue)
+                .help("Print the settings JSON Schema (types, defaults, choices, env, flags, show_when)")],
+        ),
+        (
             "images",
             "List image assets attached to a concept",
             vec![Arg::new("concept_id").required(true)],
@@ -553,10 +571,17 @@ impl OpClient for CliOpClient {
 }
 
 fn execute(matches: &ArgMatches, json: bool, argv: &[OsString]) -> Result<(&'static str, Value)> {
-    let settings = settings_from(matches)?;
     let (name, sub) = matches
         .subcommand()
         .ok_or_else(|| OkfError::new("BAD_VALUE", "a command is required"))?;
+    // The schema needs no configuration, so a broken one cannot hide it.
+    if name == "settings" && sub.get_flag("schema") {
+        return Ok(("settings", crate::settings::schema::schema()));
+    }
+    let settings = settings_from(matches)?;
+    if name == "settings" {
+        return Ok(("settings", settings.to_value()));
+    }
 
     if name == "init" {
         let warnings = Router::init(&settings.db_path, settings.embedding_dim)?;
@@ -1555,12 +1580,21 @@ fn settings_from_with(
     bundle_fallback: &str,
 ) -> Result<Settings> {
     let cli = cli_signal(matches);
+    let file = match matches
+        .try_get_one::<String>("settings-file")
+        .ok()
+        .flatten()
+    {
+        Some(source) => crate::settings::read_settings_file(source)?,
+        None => Map::new(),
+    };
     let toml_root = cli
         .get("bundle_root")
+        .or_else(|| file.get("bundle_root"))
         .and_then(Value::as_str)
         .unwrap_or(".");
     let environ = std::collections::BTreeMap::from_iter(std::env::vars());
-    let mut settings = Settings::load(Some(toml_root), &cli, &environ, require)?;
+    let mut settings = Settings::load_with_file(Some(toml_root), &file, &cli, &environ, require)?;
     settings.bundle_root = Some(settings.default_bundle_root(bundle_fallback));
     Ok(settings)
 }
@@ -1596,6 +1630,7 @@ mod tests {
         let mut actual = actual;
         let mut expected = COMMANDS
             .iter()
+            .chain(RUST_COMMANDS)
             .map(|name| name.to_string())
             .collect::<Vec<_>>();
         actual.sort();

@@ -64,6 +64,20 @@ Write/ingest: `ingest`, `export_bundle`, `export_concept`, `import_bundle`,
 
 `init` is CLI-only; it is not a router op.
 
+## Settings file and schema
+
+```bash
+okf --settings okf.json serve --port 0      # TOML < env < file < flags
+echo '{"db_path": "g.db"}' | okf --settings - settings   # merged settings
+okf settings --schema                       # JSON Schema of every setting
+```
+
+The file holds one JSON object of canonical names (as in the schema) plus
+`roots` (`{alias: path}`). `$schema` is ignored; any other unknown key is
+`CONFIG_INVALID`. Each schema property has `x-okf: {section, env, flag, mcp,
+show_when?}`, and `show_when` is `{setting: [values]}`, all of which must
+hold.
+
 ## Serve and clients
 
 ```bash

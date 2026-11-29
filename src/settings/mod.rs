@@ -75,6 +75,8 @@ impl SettingDef {
 
 include!("table.rs");
 
+pub mod schema;
+
 pub const DEVICES: &[&str] = &["auto", "cpu", "cuda"];
 pub const PRECISIONS: &[&str] = &["auto", "fp32", "fp16", "int8"];
 pub const DIM_LADDER: &[i64] = &[32, 64, 128, 256, 512, 768, 1024];
@@ -327,11 +329,26 @@ impl Settings {
         environ: &BTreeMap<String, String>,
         require: &[&str],
     ) -> Result<Self> {
-        Self::load_inner(bundle_root, cli, environ, require).map_err(config_error)
+        Self::load_with_file(bundle_root, &Map::new(), cli, environ, require)
+    }
+
+    /// [`Self::load`] with a settings file (`okf --settings`, OKF-8) between
+    /// the environment and the CLI flags: TOML < env < file < CLI.
+    ///
+    /// `file` is what [`read_settings_file`] returned: canonical names only.
+    pub fn load_with_file(
+        bundle_root: Option<&str>,
+        file: &Map<String, Value>,
+        cli: &Map<String, Value>,
+        environ: &BTreeMap<String, String>,
+        require: &[&str],
+    ) -> Result<Self> {
+        Self::load_inner(bundle_root, file, cli, environ, require).map_err(config_error)
     }
 
     fn load_inner(
         bundle_root: Option<&str>,
+        file: &Map<String, Value>,
         cli: &Map<String, Value>,
         environ: &BTreeMap<String, String>,
         require: &[&str],
@@ -372,6 +389,22 @@ impl Settings {
                     parse_value(def, Value::String(raw.clone()), &key)?,
                 );
             }
+        }
+        for (key, raw) in file {
+            if key == "roots" {
+                taken.insert(key.clone(), raw.clone());
+                continue;
+            }
+            let def = row(key).ok_or_else(|| unknown_in_file(key, "the settings file"))?;
+            if def.name == "bundle_root" {
+                handle_bundle_root(raw)?;
+            }
+            let parsed = if raw.is_null() && matches!(def.default, DefaultValue::Null) {
+                Value::Null
+            } else {
+                parse_value(def, raw.clone(), &format!("settings file: {key}"))?
+            };
+            taken.insert(key.clone(), parsed);
         }
         for (key, raw) in cli {
             if key == "roots" {
@@ -678,6 +711,77 @@ fn config_error(err: OkfError) -> OkfError {
 /// `ALIAS=PATH` strings from `--root`. Normalize both to the map the settings
 /// struct expects; malformed entries get Python's `--root must be ALIAS=PATH`
 /// wording.
+fn unknown_in_file(key: &str, source: &str) -> OkfError {
+    OkfError::new(
+        "CONFIG_INVALID",
+        format!("unknown setting in {source}: {key}"),
+    )
+    .field("setting", Value::String(key.into()))
+    .remedy("okf settings --schema lists every setting by its canonical name")
+}
+
+/// Read a settings file for `okf --settings` (OKF-8): one JSON object whose
+/// keys are the canonical setting names (plus `roots`, an alias-to-path
+/// object). `-` reads standard input. A `$schema` key is allowed and
+/// ignored, so editors can validate the file against
+/// [`schema::schema`]. Any other unknown key is `CONFIG_INVALID`.
+pub fn read_settings_file(source: &str) -> Result<Map<String, Value>> {
+    let (text, shown) = if source == "-" {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text).map_err(|err| {
+            OkfError::new(
+                "CONFIG_INVALID",
+                format!("cannot read settings from stdin: {err}"),
+            )
+        })?;
+        (text, "stdin".to_string())
+    } else {
+        let text = std::fs::read_to_string(source).map_err(|err| {
+            OkfError::new(
+                "CONFIG_INVALID",
+                format!("cannot read settings file {source}: {err}"),
+            )
+            .field("path", Value::String(source.into()))
+        })?;
+        (text, source.to_string())
+    };
+    parse_settings_json(&text, &shown)
+}
+
+/// The body of [`read_settings_file`], for a JSON text already in hand.
+pub fn parse_settings_json(text: &str, source: &str) -> Result<Map<String, Value>> {
+    let value: Value = serde_json::from_str(text).map_err(|err| {
+        OkfError::new(
+            "CONFIG_INVALID",
+            format!("settings file {source} is not valid JSON: {err}"),
+        )
+    })?;
+    let Value::Object(mut map) = value else {
+        return Err(OkfError::new(
+            "CONFIG_INVALID",
+            format!("settings file {source} must hold one JSON object"),
+        ));
+    };
+    map.remove("$schema");
+    for key in map.keys() {
+        if key != "roots" && row(key).is_none() {
+            return Err(unknown_in_file(key, source));
+        }
+    }
+    if let Some(roots) = map.get("roots") {
+        let ok = roots
+            .as_object()
+            .is_some_and(|roots| roots.values().all(Value::is_string));
+        if !ok {
+            return Err(OkfError::new(
+                "CONFIG_INVALID",
+                format!("settings file {source}: roots must be an object of alias -> path strings"),
+            ));
+        }
+    }
+    Ok(map)
+}
+
 fn parse_roots(raw: &Value) -> Result<Value> {
     match raw {
         Value::Null => Ok(Value::Object(Map::new())),
@@ -1082,6 +1186,69 @@ mod tests {
         assert_eq!(settings.db_path, "from-cli.db");
         assert_eq!(settings.embedding_dim, 256);
         assert_eq!(settings.chunk_overlap, 0);
+    }
+
+    #[test]
+    fn a_settings_file_sits_between_env_and_cli() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            dir.path().join("okfgraph.toml"),
+            "[embedding]\nembedding_dim = 256\n",
+        )
+        .expect("write toml");
+        let file = parse_settings_json(
+            r#"{"$schema": "urn:okfgraph:settings:1", "db_path": "from-file.db",
+                "chunk_overlap": 7, "embedding_dim": 768, "max_length": null,
+                "exclude_tags": ["draft", "wip"], "roots": {"notes": "n"}}"#,
+            "test.json",
+        )
+        .expect("file");
+        let cli = Map::from_iter([("db_path".to_string(), Value::String("from-cli.db".into()))]);
+        let env = BTreeMap::from([("OKFGRAPH_CHUNK_OVERLAP".to_string(), "0".to_string())]);
+        let settings = Settings::load_with_file(dir.path().to_str(), &file, &cli, &env, &[])
+            .expect("merged settings");
+        assert_eq!(settings.db_path, "from-cli.db", "flags beat the file");
+        assert_eq!(settings.chunk_overlap, 7, "the file beats env");
+        assert_eq!(settings.embedding_dim, 768, "the file beats toml");
+        assert_eq!(settings.max_length, None);
+        assert_eq!(settings.exclude_tags, vec!["draft", "wip"]);
+        assert_eq!(settings.get("roots").unwrap()["notes"], "n");
+
+        // A file counts for `require`.
+        let only_db = parse_settings_json(r#"{"db_path": "x.db"}"#, "t").unwrap();
+        assert!(Settings::load_with_file(
+            None,
+            &only_db,
+            &Map::new(),
+            &BTreeMap::new(),
+            &["db_path"]
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_settings_file_refuses_what_it_does_not_know() {
+        let err = parse_settings_json(r#"{"db_path": "g.db", "dbpath": "typo.db"}"#, "s.json")
+            .expect_err("unknown key");
+        assert_eq!(err.code, "CONFIG_INVALID");
+        assert_eq!(err.fields["setting"], "dbpath");
+        assert!(err.remedy.as_deref().unwrap().contains("--schema"));
+        for bad in ["[1, 2]", "not json", r#"{"roots": {"a": 1}}"#] {
+            let err = parse_settings_json(bad, "s.json").expect_err(bad);
+            assert_eq!(err.code, "CONFIG_INVALID", "{bad}");
+        }
+        // Values are checked like any other layer's.
+        let file = parse_settings_json(r#"{"chunk_size": "lots"}"#, "s.json").unwrap();
+        let err = Settings::load_with_file(None, &file, &Map::new(), &BTreeMap::new(), &[])
+            .expect_err("bad value");
+        assert_eq!(err.code, "CONFIG_INVALID");
+        assert!(
+            err.message.contains("settings file: chunk_size"),
+            "{}",
+            err.message
+        );
+        let missing = read_settings_file("no/such/settings.json").expect_err("missing");
+        assert_eq!(missing.code, "CONFIG_INVALID");
     }
 
     #[test]

@@ -4,7 +4,11 @@ All notable changes to OKFgraph are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com); entries are grouped from
 commit history, newest first.
 
-## [Unreleased] — 0.17.0
+## [0.17.0] — 2026-11-30
+
+**The first open of a graph upgrades its ladybug storage (49 → 53, one
+way); back graphs up first. The Python API, ops, CLI, MCP and schema v10 are
+unchanged.** See `docs/release-notes-0.17.0.md`.
 
 ### Added
 

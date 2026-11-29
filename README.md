@@ -1,4 +1,4 @@
-# OKFgraph 0.16.1
+# OKFgraph 0.17.0
 
 [![PyPI](https://img.shields.io/badge/pypi-okfgraph-blue)](https://pypi.org/project/okfgraph/)
 [![crates.io](https://img.shields.io/crates/v/okfgraph.svg)](https://crates.io/crates/okfgraph)
@@ -6,7 +6,7 @@
 [![Rust](https://img.shields.io/badge/core-Rust-orange)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-Apache--2.0_OR_MIT-green)](LICENSE)
 [![MCP](https://img.shields.io/badge/MCP-%E2%89%A52.0-purple)](https://modelcontextprotocol.io/)
-[![Ladybug](https://img.shields.io/badge/ladybug-0.22.1-orange)](https://pypi.org/project/ladybug/)
+[![Ladybug](https://img.shields.io/badge/ladybug-0.23-orange)](https://pypi.org/project/ladybug/)
 [![Website](https://img.shields.io/badge/website-OKFgraph-blue)](https://opticswolf.github.io/OKFgraph/)
 
 **Ladybug-backed knowledge graph with Rust retrieval, model-free graph ranking,
@@ -22,8 +22,15 @@ Since 0.16.0 the implementation has been **Rust**. One native core powers the
 CLI, MCP server, HTTP owner and Python facade. Python is a thin PyO3 layer with
 the same public API as 0.15; there is no Python core and no Python fallback.
 
-0.16.1 is a patch release: no public API, router op, CLI verb, MCP tool or
-schema change.
+0.17.0 makes okfgraph something other programs can build on. It adds a
+client-only Rust build with no database or ONNX Runtime, a typed and versioned
+op contract (`okf-ops/1`), an async client with typed jobs, a daemon lifecycle
+a manager can rely on, settings by file plus a JSON Schema, and per-lane vector
+space pins on `/health`. It also moves to ladybug 0.23. **The first open of a
+graph upgrades its storage (one way):** read
+[Upgrading ladybug](#upgrading-ladybug-023-okfgraph-017) first. The Python API
+and the CLI, MCP and HTTP ops are unchanged. See
+[`docs/release-notes-0.17.0.md`](docs/release-notes-0.17.0.md).
 
 Design stance: **one wheel, few dependencies, no legacy fallbacks.** Embeddings
 run through the `embroider` Rust crate (ONNX Runtime, no torch / transformers /
@@ -40,7 +47,7 @@ inside the wheel. What isn't needed isn't installed.
 | **Embeddings** | `google/embeddinggemma-2` (default), Jina v5 text-nano, and the gemma vision pairing through `embroider`; device `cpu`/`cuda`, precision `auto`/`fp32`/`fp16`/`int8`; model, precision and vector space pinned per graph, never mixed |
 | **Search** | Hybrid RRF fusion (vector + FTS) at concept and chunk granularity; `rank=none\|hub\|ppr\|cross`; PPR is lexical-seeded and model-free; chunk collapse, expansion, token budgets, filters |
 | **Read** | Body / chunks / rebuilt document / graph context, with optional token budgets (`max_tokens`) |
-| **Storage** | LadybugDB `==0.22.1` (pinned): graph + vector + FTS in one file; schema v10 |
+| **Storage** | LadybugDB 0.23 (`lbug =0.23.1`, core 0.23.0, pinned): graph + vector + FTS in one file; schema v10 |
 | **Links** | Path links (`](doc.md)`) and `[[wikilinks]]` resolved by `uid` → `aliases` → `title` → filename stem; ambiguity never resolves; broken links tracked and repairable |
 | **Import** | Single files, bundles (delta-aware: only changed files re-embed, `--prune-missing` drops deleted concepts), PDF/Office, raw thoughts, BibTeX; mordant lint on the way in; `okf produce` builds bundles from SQLite |
 | **PDF** | Bundled native converter (`bobine`): PDF, DOCX/XLSX/PPTX and legacy Office; routing `auto\|surgical\|always\|never`; one warm converter per batch |
@@ -48,7 +55,7 @@ inside the wheel. What isn't needed isn't installed.
 | **Doctor** | `okf doctor`: 0–100 health score, safe `--fix` that never touches `reviewed: true`, `--strict` CI gate, cache/stale/lock probes |
 | **Export** | OKF round-trip with See Also / Cited By enrichment and index files, or `--flavor obsidian` (`[[Title]]` wikilinks, no index files, edge-lossless re-import) |
 | **Images** | Caption-based (`mode=text`) or image-content (`mode=optional`/`omni`) with content-hash dedup and the `okf-asset://` protocol; unsafe asset ids are refused |
-| **Surfaces** | Python (`OKFRouter`, `OKFClient`), 29-command `okf` CLI, 11 MCP tools over stdio or `/mcp`, and one `okf serve` owner over TCP or POSIX UDS |
+| **Surfaces** | Python (`OKFRouter`, `OKFClient`), 30-command `okf` CLI (29 from 0.15 plus `settings`), 11 MCP tools over stdio or `/mcp`, and one `okf serve` owner over TCP or POSIX UDS |
 | **Jobs** | In-memory HTTP job lane; `reembed` is job-capable and claims the active slot before it is queued |
 
 ---
@@ -69,7 +76,7 @@ pip can't pick one from the hardware or install both side by side. A bare
 `pip install okfgraph` installs, but the first embedding fails with
 `NO_ORT_RUNTIME` and the install line to run.
 
-**Why `pdf` is a no-op.** 0.16 ships one wheel containing the facade, the Rust
+**Why `pdf` is a no-op.** Since 0.16 one wheel contains the facade, the Rust
 core and the `bobine` converter. The extra stays so 0.15 install commands
 (`okfgraph[cpu,pdf]`) keep working.
 
@@ -145,6 +152,27 @@ okfgraph refuses a host whose model, width or text partner doesn't match the
 graph. okfgraph sends the original image bytes and the host resizes them, so
 vectors match the in-process lane. An unreachable host is
 `EXTERNAL_UNAVAILABLE`.
+
+A text or rerank host without an identity row (llama-server, TEI, vLLM) is a
+*declared* host: you name its family, width and prefixes. Its vectors get their
+own space (`declared/<family>@<model_id>:<dim>`), so a graph never mixes them
+with embroider's, in either direction. The known families are `embeddinggemma-2`
+(EmbeddingGemma 2 GGUF on llama.cpp) and `nomic-v1.5`. The full host contract
+(routes, shapes, identity, families, a llama-server example) is
+[`docs/external-api.md`](docs/external-api.md).
+
+### Rust crate
+
+```toml
+okfgraph = "0.17"                                   # everything, as the wheel
+okfgraph = { version = "0.17", default-features = false, features = ["client"] }
+```
+
+The defaults (`store`, `producer-sqlite`, `embed`, `external`, `vision`) build
+what 0.16 built. `client` alone is settings, model metadata, the typed op
+contract, errors and an async HTTP client, with no LadybugDB, SQLite, ONNX
+Runtime, bobine or image codecs (CI checks the tree). Other features: `meta`,
+`client-blocking`, `cli`, `server`, `mcp`, `pdf`.
 
 ---
 
@@ -236,7 +264,7 @@ reasoning you already hold beats re-extracting it from files.
 
 ## CLI reference
 
-The native `okf` binary exposes the full 29-command oracle surface. Global
+The native `okf` binary exposes the full 29-command oracle surface, plus the Rust-only `settings`. Global
 flags (`--db-path`, `--bundle-root`, `--embedding-dim`, `--model-id`,
 `--max-length`, …) are documented once in `okf --help`, accepted before or
 after the command, and usually live in `okfgraph.toml`.
@@ -302,7 +330,9 @@ Run one owner process per database:
 
 ```bash
 okf serve --listen 127.0.0.1:8765                 # TCP
+okf serve --port 0                               # 127.0.0.1, a free port
 okf serve --listen unix:///tmp/okfgraph.sock     # POSIX UDS
+okf --settings lanes.json serve --port 0         # settings from a JSON file
 ```
 
 It exposes:
@@ -310,6 +340,13 @@ It exposes:
 - `GET /health`, `GET /ops`, `POST /ops/<op>`
 - `POST /jobs`, `GET /jobs`, `GET /jobs/<id>`, cancel
 - `/mcp` with all 11 annotated MCP tools
+
+`/health` names the op contract (`okf-ops/1`), version, built features, the op
+catalog and, per lane, the graph's pinned vector space next to the loaded
+engine's (`pins`). The discovery file `<db>.serve.json` is written atomically
+once the database is locked; a database another process holds makes `okf
+serve` exit 3 with one JSON line naming the holder. `okf settings --schema`
+prints the JSON Schema of every setting.
 
 Jobs are in-memory and non-durable, and only `reembed` is job-capable
 (`JOB_OPS`). Every HTTP op, job and MCP tool shares one owner lock.
@@ -446,7 +483,9 @@ Write/ingest (17):
 - v10 databases and bundles remain compatible. Rust opens and writes them
   without conversion.
 - Older or schema-less databases are refused with `CONFIG_INVALID`. Migrate
-  once with Python 0.15, then reopen with 0.16.1.
+  once with Python 0.15, then reopen with 0.17.
+- 0.17's first open upgrades a graph's ladybug storage (49 → 53). After that,
+  0.16 and Python 0.15 cannot open it; back it up first.
 - Do not run a Python 0.15 core and the Rust core in one process. The
   `<db>.lock` protocol excludes writers across both.
 - The public Python API, settings constants, models, errors, console scripts
@@ -503,15 +542,18 @@ docs/                    current docs, historical 0.15 records, release gates
 ## Requirements
 
 - Rust 1.88+ to build from source; Python 3.12–3.14 for the wheel.
-- LadybugDB `0.22.1` (statically linked; storage and extensions move with the
-  minor version).
+- LadybugDB 0.23 (`lbug =0.23.1`, core 0.23.0; statically linked; storage
+  and extensions move with the minor version).
 - Exactly one ORT provider: `okfgraph[cpu]` or `okfgraph[gpu]`; shared by the
   core and the bundled converter via `ORT_DYLIB_PATH`.
 - No torch, transformers, optimum or Python PDF stack anywhere.
 - The crates.io package targets Linux and macOS Rust builds. Windows Rust
   builds should use this repository, where the vendored `esaxx-rs` patch keeps
   the MSVC CRT compatible with Ladybug's prebuilt archive; wheel users are
-  unaffected.
+  unaffected. Any build with `store` needs `LBUG_VERSION=0.23.0` (this
+  repository sets it in `.cargo/config.toml`), and Windows needs
+  `CXXFLAGS_x86_64_pc_windows_msvc=-DNOMINMAX`. The `client` build links no
+  ladybug and needs neither.
 
 ### Upgrading ladybug (0.23, okfgraph 0.17)
 

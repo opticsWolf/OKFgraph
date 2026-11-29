@@ -1,4 +1,4 @@
-# Quick reference — OKFgraph 0.16.1
+# Quick reference — OKFgraph 0.17.0
 
 One-page reference for the Rust-backed release. For explanation, see
 [`docs/rust-architecture.md`](rust-architecture.md) and
@@ -16,6 +16,22 @@ pip install "okfgraph[gpu,pdf]"          # PDF/Office is bundled
 Use one of `cpu` or `gpu`, never both. Supported: Windows x64, Linux x86_64,
 macOS arm64; Python 3.12–3.14. One wheel carries the facade, the Rust core and
 the native PDF/Office plugin; `pdf` remains an accepted alias.
+
+**Upgrading from 0.16:** the first open upgrades a graph's ladybug storage
+(49 → 53, one way). Back up `graph.db` (and `graph.db.wal`) first.
+
+Rust crate:
+
+```toml
+okfgraph = "0.17"                      # store, producer-sqlite, embed, external, vision
+okfgraph = { version = "0.17", default-features = false, features = ["client"] }
+```
+
+Features: `meta` (settings, model metadata, ops, contract), `client` (async
+HTTP client), `client-blocking`, `store` (LadybugDB + router), `producer-sqlite`,
+`embed`, `external`, `vision`, `cli`, `server`, `mcp`, `pdf`. A build with
+`store` needs `LBUG_VERSION=0.23.0`; on Windows also
+`CXXFLAGS_x86_64_pc_windows_msvc=-DNOMINMAX`.
 
 ## First graph
 
@@ -35,13 +51,14 @@ hits = router.search("how does retrieval work?", limit=5)
 router.close()
 ```
 
-## CLI verbs (29)
+## CLI verbs (30)
 
 `init`, `model-info`, `import`, `ingest`, `search`, `read`, `traverse`,
 `export`, `images`, `image`, `shell`, `broken-links`, `repair-links`,
 `retitle-thoughts`, `diff`, `doctor`, `lint`, `produce`, `reindex`,
 `reembed`, `deleted-list`, `deleted-recover`, `delete`, `deleted-purge`,
-`detach`, `update`, `supersede`, `serve`, `setup`.
+`detach`, `update`, `supersede`, `serve`, `setup`, and the Rust-only
+`settings` (merged settings, or `--schema`).
 
 `okf --help` shows global settings flags; `--json` emits the canonical
 `{ok, op, data, warnings, error}` envelope. Exit codes: `0` success, `2`

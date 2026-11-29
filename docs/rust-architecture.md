@@ -1,4 +1,4 @@
-# Rust architecture (0.16.1)
+# Rust architecture (0.17.0)
 
 This is the architecture of the shipped implementation. The older
 `docs/architecture.md` is retained as historical Python 0.15 design evidence.
@@ -19,7 +19,57 @@ and cooperative. HTTP ops, reembed jobs and the MCP tools all pass through
 that same `op_lock`; only `reembed` is accepted as a job, and it claims the
 active reembed slot before the queued record is published.
 
+`okf serve` writes the versioned discovery file (`format: 1`, with `version`
+and `contract`) atomically, only after the database is open and locked, and
+removes it on a clean exit; Ctrl+C, SIGTERM and the Windows console signals
+cancel running jobs first. A database held by another process exits 3 with
+one JSON line naming the holder.
+
+## Features and the client build
+
+The crate is split by feature so a program that only talks to an owner links
+none of the engines:
+
+| Feature | Brings |
+| --- | --- |
+| `meta` | settings, settings schema, model metadata (embroider `registry` only), op vocabulary, op contract, errors |
+| `client` / `client-blocking` | async `OkfClient` and discovery / the blocking `OpHttpClient` |
+| `store` | LadybugDB, the router and every op that touches a graph |
+| `producer-sqlite` | the SQLite producer (`produce`, `sync`) |
+| `embed` / `vision` / `external` | the in-process ONNX lanes / image encoding / HTTP lanes |
+| `cli` / `server` / `mcp` / `pdf` | the adapters and the bundled converter |
+
+The defaults are `store`, `producer-sqlite`, `embed`, `external` and
+`vision`. An op whose feature is missing answers `FEATURE_DISABLED`.
+`scripts/check_client_tree.py` keeps `client` free of lbug, SQLite, ORT,
+tokenizers, hf-hub, ndarray, bobine, image and axum.
+
+## Op contract
+
+`meta::contract` types the params of every served op (trait `Op`, and
+`JobOp` for ops that can run as jobs) and the outputs whose shape is fixed;
+each type keeps a flattened `rest` map, so nothing is dropped. The contract is
+versioned (`okf-ops/1`); `/health` reports it with the version, the built
+features and the op catalog, and `OkfClient::connect` refuses another major
+(`CONTRACT_MISMATCH`). The recorded fixtures in `tests/contract/okf-ops-1/`
+cannot change without a new major (`scripts/check_contract_fixtures.py`).
+
+## Vector spaces and pins
+
+A graph pins its embedding model, width, precision and vector space. The
+in-process engine and an embroider host name an embroider space
+(`embroider/<model>@<rev>:<precision>:<dim>:<max_len>:<tuning>:<contract>`);
+a declared external host (no `/v1/models` identity) names
+`declared/<family>@<model_id>:<dim>`. The two kinds never match, so a graph
+refuses the other kind with `SPACE_PIN_MISMATCH` (`differs: "host"`), and
+`okf reembed` is the only way across. `/health.pins` shows the graph's pin
+next to the loaded engine's without loading one. A declared text lane sends
+images to captions, since image vectors share the embroider text space.
+
 ## Store and connections
+
+LadybugDB 0.23 (`lbug =0.23.1`, prebuilt core 0.23.0 pinned through
+`LBUG_VERSION`) holds graph, vectors and FTS in one file at storage version 53.
 
 `Store` owns a shared `Database`/`Connection` pair through `self_cell` behind
 `Arc<Mutex<SharedConnection>>`:

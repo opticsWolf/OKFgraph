@@ -1,4 +1,4 @@
-# Manual release gate — OKFgraph 0.16.1
+# Manual release gate — OKFgraph 0.17.0
 
 Documentation for the release is indexed in [`docs/README.md`](README.md);
 operators should use [`docs/quickref.md`](quickref.md) during sign-off.
@@ -11,7 +11,7 @@ CUDA/ORT environment required by the full differential matrix.
 The full GPU-dependent parity suite is a **manual release gate** run on the
 maintainer's CUDA workstation before publishing a stable release. It must be
 recorded in the release evidence. No self-hosted GitHub runner is required for
-0.16.1.
+0.17.0.
 
 ## Prerequisites
 
@@ -20,6 +20,11 @@ recorded in the release evidence. No self-hosted GitHub runner is required for
   cached detached worktree at `parity/tmp/oracle-0.15.0`.
 - Oracle venv `parity/.venv-oracle` with `embroider 0.15.1`, `bobine 0.10.0`
   and `mordant 0.11.0`; the tagged Python 0.15 source is unchanged.
+- The oracle stays on `ladybug==0.22.1` (storage 49). 0.17 upgrades every
+  graph it opens to storage 53, so the oracle can no longer reopen a
+  Rust-written graph: Python 0.15 reopen checks (`check_reopen_import.py`)
+  are waived from 0.17 on, and fixtures must be restored from git after a
+  run (the checkout command below).
 - Main venv ORT/CUDA DLLs on `PATH` and `ORT_DYLIB_PATH` set.
 - Native PDF plugin built at `target/debug/okfgraph_pdf.dll` for real
   PDF/Office scenarios.
@@ -137,7 +142,7 @@ Store a short release note beside the parity output, for example
 `parity/out/release-gate.md`, containing:
 
 ```text
-release: 0.16.1
+release: 0.17.0
 python-core-in-tree: false
 commit: <sha>
 oracle: python-oracle-0.15.0 via parity/tools/oracle.py
@@ -152,7 +157,7 @@ date: <UTC date>
 
 ## Release condition
 
-A stable 0.16.1 may be published only when:
+A stable 0.17.0 may be published only when:
 
 - hosted CI is green on Windows x64, Linux x86_64 and macOS arm64;
 - the manual GPU matrix above is green and recorded;

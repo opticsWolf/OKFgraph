@@ -4,7 +4,7 @@ This is the executable form of §5 of `docs/plan-rust-core.md`. Every unchecked
 item is a release blocker for its stage. Status values: `open`, `wip`,
 `covered`, `waived` (waivers require the parity report).
 
-**Status note (0.16.1):** sections A–D keep their M0–M3 planning granularity;
+**Status note (0.17.0):** sections A–D keep their M0–M3 planning granularity;
 they are exercised end-to-end by the differential matrix, semantic DB dumps
 and fuzz properties rather than by ticking each box. Sections E–J record the
 binding contract for the shipped release.
@@ -20,11 +20,11 @@ Command and environment lookup: [`docs/quickref.md`](quickref.md).
 - [ ] same `Meta`/`MetaText` pin keys and refusal semantics
 - [ ] same write/index epoch dirty tracking; `reindex` force drops/recreates
 - [ ] same single-writer discipline; `DB_LOCKED`/`WRITE_LOCK_TIMEOUT`
-- [ ] Python 0.15 reopens Rust-written DBs
+- [ ] Python 0.15 reopens Rust-written DBs (not possible from 0.17: storage 53)
 - [x] schema migration is **not** part of the Rust core: v10 compatibility is
       explicit, and stage A allowed no content writes.
 - [x] `wal_mode` is accepted for 0.15 compatibility but is a documented no-op:
-      `lbug 0.22.1` always journals through its WAL and exposes no separate
+      `lbug` (0.22 and 0.23) always journals through its WAL and exposes no separate
       journal mode to switch. The setting's help text remains unchanged so the
       generated settings table matches the oracle.
 
@@ -110,9 +110,9 @@ Command and environment lookup: [`docs/quickref.md`](quickref.md).
 
 ## H. On-disk / native pins
 
-- [x] `lbug = "=0.22.1"`
-- [x] `embroider = "=0.15.1"`
-- [x] `bobine = "=0.10.0"`
+- [x] `lbug = "=0.23.1"` (prebuilt core `LBUG_VERSION=0.23.0`, storage 53)
+- [x] `embroider = "=0.16.0"` (`registry` for `meta`, `runtime` for `embed`)
+- [x] `bobine = "=0.10.1"`
 - [x] `mordant = "=0.11.0"` (explicit 0.16 engine set)
 
 ## I. M6 security hardening (Stage C)

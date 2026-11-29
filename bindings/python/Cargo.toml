@@ -1,6 +1,6 @@
 [package]
 name = "okfgraph-py"
-version = "0.16.1"
+version = "0.17.0"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0 OR MIT"
@@ -11,6 +11,6 @@ name = "_native"
 crate-type = ["cdylib"]
 
 [dependencies]
-okfgraph = { path = "../..", default-features = false, features = ["embed", "external", "vision", "cli", "server", "mcp"] }
+okfgraph = { path = "../..", default-features = false, features = ["store", "producer-sqlite", "embed", "external", "vision", "cli", "server", "mcp"] }
 pyo3 = { version = "=0.30.1", features = ["extension-module", "abi3-py312"] }
 serde_json = { version = "1", features = ["preserve_order"] }

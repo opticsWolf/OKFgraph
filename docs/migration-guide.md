@@ -1,20 +1,44 @@
-# Migration guide — Python 0.15 to Rust 0.16.1
+# Migration guide — Python 0.15 and 0.16 to 0.17.0
 
 See [`docs/README.md`](README.md) for the documentation map and
 [`quickref.md`](quickref.md) for the new command/op surface.
+
+## From 0.16 to 0.17
+
+- **Storage upgrade, one way.** The first open under 0.17 (ladybug 0.23)
+  upgrades a graph from storage version 49 to 53; 0.16 and Python 0.15 cannot
+  open it afterwards. Back up `kb.db` (and `kb.db.wal`), stop every older
+  `okf` / `okf-mcp` on the file, and upgrade them together.
+- **Declared external hosts** (llama-server, TEI, vLLM: no `/v1/models`
+  identity) now write the space `declared/<family>@<model_id>:<dim>`. A graph
+  embedded in-process or by an embroider host refuses such a host, and the
+  reverse, with `SPACE_PIN_MISMATCH` (`differs: "host"`). Keep the lane the
+  graph was built with, or `okf reembed` under the new one. A graph a declared
+  host filled before 0.17 takes the declared space on its next write.
+- **Rust crate users with `default-features = false`:** the router now needs
+  `store`, and `produce` / `sync` need `producer-sqlite`
+  (`features = ["store", "producer-sqlite"]` is 0.16's no-default build). A
+  program that only talks to an owner can use `client` alone.
+- `OpHttpClient` moved to `client::blocking`; the old `server::client` paths
+  still work.
+- A build with `store` needs `LBUG_VERSION=0.23.0`; Windows also needs
+  `CXXFLAGS_x86_64_pc_windows_msvc=-DNOMINMAX`.
+- The Python API, CLI verbs, router ops, MCP tools and schema v10 are
+  unchanged. New: `okf settings [--schema]`, `--settings FILE`,
+  `okf serve --port`, and `contract` / `pins` on `/health`.
 
 ## Databases and bundles
 
 - v10 databases and bundle trees are compatible. Rust opens and writes them
   without conversion.
 - Older or schema-less databases are refused with `CONFIG_INVALID`. Migrate
-  them once with Python 0.15, then reopen with 0.16.1.
+  them once with Python 0.15, then reopen with 0.17.
 - Do not run a Python 0.15 core and the Rust core in one process. Use separate
   processes; the `<db>.lock` protocol excludes writers across both.
 
 ## Python API
 
-| 0.15 | 0.16.1 |
+| 0.15 | 0.16 and 0.17 |
 | --- | --- |
 | `from okfgraph import OKFRouter` | unchanged |
 | `OKFRouter(...)` constructor kwargs | unchanged |
@@ -52,8 +76,8 @@ Errors keep the closed code set and envelope order
 - `bundle_root` defaults to `.` for the CLI and the database parent for
   `serve`/MCP.
 - Engine pins are checked against the loaded engine; `max_length` is ignored.
-- External lanes pin only declared model ids; embroider-backed hosts also pin
-  precision and space.
+- External lanes: embroider-backed hosts pin precision and space; declared
+  hosts pin `declared/<family>@<model_id>:<dim>`, never an embroider space.
 - Image import mode is per operation (`mode=text|optional|omni`). Non-outage
   vision failures fall back to caption rows; `okf-asset://` ids are confined
   to the asset store (stricter than Python 0.15).

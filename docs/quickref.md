@@ -68,6 +68,7 @@ Write/ingest: `ingest`, `export_bundle`, `export_concept`, `import_bundle`,
 
 ```bash
 okf serve --listen 127.0.0.1:8765                 # TCP
+okf serve --port 0                               # 127.0.0.1, a free port
 okf serve --listen unix:///tmp/okfgraph.sock     # POSIX UDS
 ```
 
@@ -88,8 +89,23 @@ HTTP: `GET /health`, `GET /ops`, `POST /ops/<op>`, `/jobs`, `/mcp`.
 owner with the same contract major (0.17).
 Jobs are in-memory and non-durable, and only `reembed` is job-capable
 (`JOB_OPS`). A reembed job claims the active slot before it is queued; every
-HTTP op, job and MCP tool shares one owner lock. Discovery file:
-`<db>.serve.json`.
+HTTP op, job and MCP tool shares one owner lock.
+
+Discovery file `<db>.serve.json` (format 1): `{format, url, pid, db_path
+(canonical), started_at (Unix seconds), version, contract}`. It is written
+atomically, only after the database is open and locked, so "the file exists"
+means "ready". A clean exit removes it; a killed owner leaves it stale, and the
+next owner replaces it (clients check `/health` before trusting it).
+
+When another process holds the database, `okf serve` exits with code **3** and
+prints one JSON line on stderr: `{"kind": "locked", "code": "DB_LOCKED",
+"db_path", "holder_pid", "holder_url", "fix"}`. `holder_*` come from the
+holder's record and are `null` without one.
+
+Ctrl+C, SIGTERM (Unix) and Ctrl+Break, console close or system shutdown
+(Windows) stop `okf serve` cleanly: in-flight requests finish, running jobs
+are cancelled (a reembed stops at its next batch; up to 60 s), then the record
+is removed. `okf serve` reads no stdin and needs no TTY.
 
 ```bash
 okf-mcp                                   # stdio, direct DB

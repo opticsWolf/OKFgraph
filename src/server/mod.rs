@@ -342,6 +342,35 @@ impl JobManager {
         Some(Self::view_with_elapsed(&job.view))
     }
 
+    /// Ask every unfinished job to stop (shutdown). Returns how many.
+    fn cancel_active(&self) -> usize {
+        let ids: Vec<String> = {
+            let jobs = self.jobs.lock().expect("job mutex");
+            jobs.iter()
+                .filter(|(_, job)| !Self::is_terminal(&job.view.status))
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        for id in &ids {
+            self.cancel(id);
+        }
+        ids.len()
+    }
+
+    /// How many jobs have not reached a terminal state.
+    fn active_count(&self) -> usize {
+        self.jobs
+            .lock()
+            .expect("job mutex")
+            .values()
+            .filter(|job| !Self::is_terminal(&job.view.status))
+            .count()
+    }
+
+    fn is_terminal(status: &str) -> bool {
+        matches!(status, "done" | "failed" | "cancelled")
+    }
+
     #[cfg(test)]
     fn is_cancelled(&self, id: &str) -> bool {
         self.jobs
@@ -666,6 +695,12 @@ async fn call_op(
 }
 
 pub fn http_router(router: Arc<Router>, settings: Settings) -> AxumRouter {
+    app_with_jobs(router, settings).0
+}
+
+/// The axum app and the job registry it serves, so shutdown can cancel jobs.
+fn app_with_jobs(router: Arc<Router>, settings: Settings) -> (AxumRouter, JobManager) {
+    let jobs = JobManager::default();
     let op_lock = Arc::new(Mutex::new(()));
     #[cfg(feature = "mcp")]
     let mcp = crate::mcp::McpHttpService::new(
@@ -676,7 +711,7 @@ pub fn http_router(router: Arc<Router>, settings: Settings) -> AxumRouter {
     let state = Arc::new(AppState {
         router,
         settings,
-        jobs: JobManager::default(),
+        jobs: jobs.clone(),
         op_lock,
         #[cfg(feature = "mcp")]
         mcp,
@@ -693,7 +728,7 @@ pub fn http_router(router: Arc<Router>, settings: Settings) -> AxumRouter {
     {
         app = app.route("/mcp", any(mcp_http));
     }
-    app.with_state(state)
+    (app.with_state(state), jobs)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -722,8 +757,193 @@ fn parse_listen(listen: &str) -> Result<ListenTarget> {
     }
 }
 
-/// Write the discovery record, serve until Ctrl-C, then remove both the
-/// discovery file and a Unix socket (if this owner created one).
+/// The version of the discovery record's format (`<db>.serve.json`).
+pub const DISCOVERY_FORMAT: u64 = 1;
+
+/// `okf serve`'s exit code when another process owns the database. Stable:
+/// a manager that sees it discovers the holder instead of retrying.
+pub const LOCKED_EXIT_CODE: i32 = 3;
+
+/// How long shutdown waits for cancelled jobs to stop.
+const SHUTDOWN_JOB_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `path` made absolute and canonical, without Windows' `\\?\` prefix.
+fn canonical_db_path(path: &str) -> String {
+    let full = std::fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| PathBuf::from(path));
+    let text = full.to_string_lossy().into_owned();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC\\") => rest.to_string(),
+        _ => text,
+    }
+}
+
+/// The discovery record (format 1). `started_at` is Unix seconds.
+fn discovery_record(url: &str, db_path: &str) -> Value {
+    json!({
+        "format": DISCOVERY_FORMAT,
+        "url": url,
+        "pid": std::process::id(),
+        "db_path": canonical_db_path(db_path),
+        "started_at": now_secs(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "contract": crate::meta::ops::CONTRACT,
+    })
+}
+
+/// Write `bytes` to a temp name next to `path`, then rename it into place,
+/// so a reader never sees half a record.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    std::fs::write(&temp, bytes)?;
+    std::fs::rename(&temp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })
+}
+
+/// Whether opening the database failed because another process holds it.
+fn is_lock_failure(err: &OkfError) -> bool {
+    if err.code == "DB_LOCKED" {
+        return true;
+    }
+    // lbug: "IO exception: Could not set lock on file : <path> (Error: 33)".
+    let message = err.message.to_ascii_lowercase();
+    err.code == "INTERNAL" && message.contains("could not set lock")
+}
+
+/// `DB_LOCKED` for a database another process owns, naming the holder when
+/// its discovery record says who it is.
+fn locked_error(db_path: &str, cause: &OkfError) -> OkfError {
+    let record: Option<Value> = std::fs::read_to_string(discovery_file(db_path))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+    let holder_pid = record
+        .as_ref()
+        .and_then(|r| r.get("pid"))
+        .and_then(Value::as_u64);
+    let holder_url = record
+        .as_ref()
+        .and_then(|r| r.get("url"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mut err = OkfError::new("DB_LOCKED", format!("another process owns {db_path}"))
+        .op("serve")
+        .field(
+            "cause",
+            json!(cause.message.lines().next().unwrap_or_default()),
+        )
+        .field("db_path", json!(canonical_db_path(db_path)))
+        .field("holder_pid", json!(holder_pid))
+        .field("holder_url", json!(holder_url));
+    err = err.remedy(match (&holder_url, holder_pid) {
+        (Some(url), _) => format!(
+            "use the okf serve at {url} (okf and okf-mcp find it on their own), or stop it first"
+        ),
+        (None, Some(pid)) => format!("stop process {pid}, or use the okf serve it runs"),
+        (None, None) => "close the other process using this database (an okf, okf-mcp or Python okfgraph), then retry".into(),
+    });
+    err
+}
+
+/// The one stderr line `okf serve` prints when the database is locked.
+pub fn locked_line(err: &OkfError) -> String {
+    json!({
+        "kind": "locked",
+        "code": err.code,
+        "db_path": err.fields.get("db_path"),
+        "holder_pid": err.fields.get("holder_pid"),
+        "holder_url": err.fields.get("holder_url"),
+        "fix": err.remedy,
+    })
+    .to_string()
+}
+
+/// Resolves on Ctrl-C, and on SIGTERM (Unix) or Ctrl-Break / console close /
+/// system shutdown (Windows).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match term.as_mut() {
+                    Some(term) => { term.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows;
+        let mut brk = windows::ctrl_break().ok();
+        let mut close = windows::ctrl_close().ok();
+        let mut shutdown = windows::ctrl_shutdown().ok();
+        // A signal that could not be installed never fires.
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match brk.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            _ = async {
+                match close.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            _ = async {
+                match shutdown.as_mut() {
+                    Some(s) => { s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Cancel unfinished jobs and wait (up to [`SHUTDOWN_JOB_WAIT`]) for them to
+/// stop. A reembed stops at its next batch; finished batches stay committed.
+async fn stop_jobs(jobs: &JobManager) {
+    let asked = jobs.cancel_active();
+    if asked == 0 {
+        return;
+    }
+    tracing::info!("okf serve: cancelling {asked} running job(s) before exit");
+    let jobs = jobs.clone();
+    let left = tokio::task::spawn_blocking(move || {
+        let start = std::time::Instant::now();
+        while jobs.active_count() > 0 && start.elapsed() < SHUTDOWN_JOB_WAIT {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        jobs.active_count()
+    })
+    .await
+    .unwrap_or(0);
+    if left > 0 {
+        tracing::warn!("okf serve: {left} job(s) still running after {SHUTDOWN_JOB_WAIT:?}");
+    }
+}
+
+/// Own the database, then write the discovery record (so "the record
+/// exists" means "ready"), serve until a shutdown signal, stop running jobs,
+/// and remove the record and a Unix socket (if this owner created one).
 async fn serve_bound<L>(
     listener: L,
     url: String,
@@ -734,27 +954,41 @@ where
     L: axum::serve::Listener + Send + 'static,
     L::Addr: std::fmt::Debug,
 {
-    let router = Arc::new(Router::open(settings)?);
-    let app = http_router(router, settings.clone());
+    serve_until(listener, url, settings, socket, shutdown_signal()).await
+}
+
+async fn serve_until<L, S>(
+    listener: L,
+    url: String,
+    settings: &Settings,
+    socket: Option<PathBuf>,
+    shutdown: S,
+) -> Result<PathBuf>
+where
+    L: axum::serve::Listener + Send + 'static,
+    L::Addr: std::fmt::Debug,
+    S: std::future::Future<Output = ()> + Send + 'static,
+{
+    let router = match Router::open(settings) {
+        Ok(router) => Arc::new(router),
+        Err(err) if is_lock_failure(&err) => return Err(locked_error(&settings.db_path, &err)),
+        Err(err) => return Err(err),
+    };
+    let (app, jobs) = app_with_jobs(router, settings.clone());
     let discovery = discovery_file(&settings.db_path);
-    let db_path =
-        std::path::absolute(&settings.db_path).unwrap_or_else(|_| PathBuf::from(&settings.db_path));
-    let record = json!({
-        "url": url,
-        "pid": std::process::id(),
-        "db_path": db_path.to_string_lossy(),
-    });
-    if let Some(parent) = discovery.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    std::fs::write(&discovery, serde_json::to_string_pretty(&record).unwrap())
-        .map_err(|err| OkfError::internal(err.to_string(), "std::io::Error"))?;
+    let record = discovery_record(&url, &settings.db_path);
+    write_atomic(
+        &discovery,
+        serde_json::to_string_pretty(&record)
+            .expect("record")
+            .as_bytes(),
+    )
+    .map_err(|err| OkfError::internal(err.to_string(), "std::io::Error"))?;
     tracing::info!("okf serve: {url} owns {}", settings.db_path);
     let result = axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(shutdown)
         .await;
+    stop_jobs(&jobs).await;
     let _ = std::fs::remove_file(&discovery);
     if let Some(path) = socket {
         let _ = std::fs::remove_file(path);
@@ -1040,6 +1274,140 @@ mod tests {
         let err = client.job(&JobId("no-such-job".into())).await.unwrap_err();
         assert_eq!(err.code, "BAD_VALUE");
         server.abort();
+    }
+
+    /// OKF-6: the record appears only once the owner is ready, whole and
+    /// versioned, and goes away on a clean exit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn discovery_is_atomic_versioned_and_removed_on_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("graph.db");
+        std::fs::copy("parity/fixtures/oracle-v10.db", &db).unwrap();
+        let db_text = db.to_string_lossy().into_owned();
+        let settings = Settings {
+            db_path: db_text.clone(),
+            ..Settings::default()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // Shutdown fires when something connects here (no tokio `sync`).
+        let trigger = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trigger_addr = trigger.local_addr().unwrap();
+        let shutdown = async move {
+            let _ = trigger.accept().await;
+        };
+        let served =
+            tokio::spawn(
+                async move { serve_until(listener, url, &settings, None, shutdown).await },
+            );
+
+        let record_path = discovery_file(&db_text);
+        for _ in 0..500 {
+            if record_path.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let record: Value =
+            serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+        assert_eq!(record["format"], json!(DISCOVERY_FORMAT));
+        assert_eq!(record["pid"], json!(std::process::id()));
+        assert_eq!(record["contract"], json!(crate::meta::ops::CONTRACT));
+        assert_eq!(record["version"], json!(env!("CARGO_PKG_VERSION")));
+        assert_eq!(record["db_path"], json!(canonical_db_path(&db_text)));
+        assert!(!record["db_path"].as_str().unwrap().starts_with(r"\\?\"));
+        assert!(record["started_at"].as_u64().unwrap() > 0);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        let client = crate::client::OkfClient::connect(&db_text, Duration::from_secs(5))
+            .await
+            .unwrap()
+            .expect("the record leads to the owner");
+        assert!(client.health().await.is_ok());
+
+        tokio::net::TcpStream::connect(trigger_addr).await.unwrap();
+        let returned = served.await.unwrap().unwrap();
+        assert_eq!(returned, record_path);
+        assert!(!record_path.exists(), "a clean exit removes the record");
+    }
+
+    #[test]
+    fn a_locked_database_names_its_holder() {
+        let lbug = OkfError::internal(
+            "IO exception: Could not set lock on file : g.db (Error: 33)\nSee the docs",
+            "lbug::Error",
+        );
+        assert!(is_lock_failure(&lbug));
+        assert!(!is_lock_failure(&OkfError::internal("disk full", "io")));
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("graph.db");
+        let db = db.to_string_lossy().into_owned();
+        let none = locked_error(&db, &lbug);
+        assert_eq!(none.code, "DB_LOCKED");
+        assert_eq!(none.fields["holder_pid"], Value::Null);
+        assert!(none.remedy.is_some());
+
+        std::fs::write(
+            discovery_file(&db),
+            json!({"format": 1, "url": "http://127.0.0.1:9", "pid": 42}).to_string(),
+        )
+        .unwrap();
+        let err = locked_error(&db, &lbug);
+        assert_eq!(err.fields["holder_pid"], json!(42));
+        assert_eq!(err.fields["holder_url"], json!("http://127.0.0.1:9"));
+        assert_eq!(
+            err.fields["cause"],
+            json!("IO exception: Could not set lock on file : g.db (Error: 33)")
+        );
+        assert!(err
+            .remedy
+            .as_deref()
+            .unwrap()
+            .contains("http://127.0.0.1:9"));
+
+        let line = locked_line(&err);
+        assert!(!line.contains('\n'), "one line");
+        let line: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(line["kind"], "locked");
+        assert_eq!(line["holder_pid"], json!(42));
+        assert_eq!(line["fix"], json!(err.remedy));
+    }
+
+    #[test]
+    fn records_are_replaced_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.db.serve.json");
+        std::fs::write(&path, b"{\"url\": \"stale\"").unwrap();
+        write_atomic(&path, b"{\"format\": 1}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"format\": 1}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_cancels_running_jobs_and_waits() {
+        let jobs = JobManager::default();
+        let id = jobs.submit_with("reembed", || {
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(json!({"dry_run": false, "cancelled": true}))
+        });
+        for _ in 0..100 {
+            if jobs.get(&id).is_some_and(|v| v.status == "running") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(jobs.active_count(), 1);
+        stop_jobs(&jobs).await;
+        assert_eq!(jobs.active_count(), 0);
+        assert_eq!(jobs.get(&id).unwrap().status, "cancelled");
+        assert_eq!(jobs.cancel_active(), 0, "nothing left to cancel");
     }
 
     #[tokio::test]

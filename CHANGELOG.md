@@ -43,6 +43,18 @@ commit history, newest first.
   `cancel_job(&id)` and `jobs()`. `JobStatus` has the state (`JobState`,
   with `is_terminal`), the progress (`phase`, `done`, `total`, `fraction`),
   the typed result (`output::<P>()`) and the typed error (`failure()`).
+- A daemon lifecycle a manager can rely on (OKF-6 basics):
+  - `okf serve --port N` serves on `127.0.0.1:N`; `--port 0` picks a free
+    port, and the discovery file has the real URL.
+  - The discovery file `<db>.serve.json` is versioned (`format: 1`) and adds
+    `started_at`, `version` and `contract`; `db_path` is canonical. It is
+    written atomically (temp file, then rename) after the database is open
+    and locked, and removed on a clean exit.
+  - A database another process holds makes `okf serve` exit with code 3 and
+    one JSON line on stderr, `{"kind": "locked", "holder_pid", "holder_url",
+    "fix", ...}`, instead of an `INTERNAL` lbug error.
+  - Shutdown on Ctrl+C, SIGTERM and the Windows console signals cancels
+    running jobs and waits for them (up to 60 s) before removing the record.
 
 ### Fixed
 

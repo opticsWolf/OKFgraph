@@ -421,9 +421,16 @@ fn command_specs() -> Vec<Spec> {
         (
             "serve",
             "Own the database and serve the HTTP op plane",
-            vec![Arg::new("listen")
-                .long("listen")
-                .default_value("127.0.0.1:8765")],
+            vec![
+                Arg::new("listen")
+                    .long("listen")
+                    .default_value("127.0.0.1:8765"),
+                Arg::new("port")
+                    .long("port")
+                    .value_parser(clap::value_parser!(u16))
+                    .conflicts_with("listen")
+                    .help("Serve on 127.0.0.1:PORT; 0 picks a free port (the discovery file has the real URL)"),
+            ],
         ),
         (
             "setup",
@@ -506,7 +513,14 @@ where
                     "{}",
                     Envelope::failure(op, &err).to_json_pretty().expect("json")
                 );
-            } else {
+            }
+            // A locked `serve` is one JSON line and a stable exit code, so a
+            // daemon manager can discover the holder instead of retrying.
+            if name == "serve" && err.code == "DB_LOCKED" {
+                eprintln!("{}", crate::server::locked_line(&err));
+                return crate::server::LOCKED_EXIT_CODE;
+            }
+            if !json {
                 eprintln!("[ERROR] {}", err.titles());
             }
             err.exit_code()
@@ -552,11 +566,14 @@ fn execute(matches: &ArgMatches, json: bool, argv: &[OsString]) -> Result<(&'sta
         ));
     }
     if name == "serve" {
-        let listen = sub
-            .get_one::<String>("listen")
-            .map(String::as_str)
-            .unwrap_or("127.0.0.1:8765");
-        let discovery = crate::server::serve(&settings, listen)?;
+        let listen = match sub.get_one::<u16>("port") {
+            Some(port) => format!("127.0.0.1:{port}"),
+            None => sub
+                .get_one::<String>("listen")
+                .cloned()
+                .unwrap_or_else(|| "127.0.0.1:8765".into()),
+        };
+        let discovery = crate::server::serve(&settings, &listen)?;
         return Ok((
             "serve",
             json!({"discovery": discovery.to_string_lossy(), "db_path": settings.db_path}),

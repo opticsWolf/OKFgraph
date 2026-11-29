@@ -33,20 +33,24 @@ key itself never appears in settings, logs or errors.
 ## Identity: `GET /v1/models`
 
 okfgraph reads `data[]` and takes the row whose `engine` is
-`"embroider"`. Its fields pin the embed space:
+`"embroider"` (`python -m embroider.serve`, or `silk-onnx-serve`). Its
+fields pin the embed space; this is what such a host publishes for
+EmbeddingGemma 2 at 512 dims (embroider's `docs/serve.md`):
 
 ```json
 {"data": [{
-  "id": "nomic-ai/nomic-embed-text-v1.5",
-  "engine": "embroider", "engine_version": "0.9.0",
-  "kind": "text", "family": "nomic",
-  "dim": 768, "max_length": 8192, "precision": "fp16",
-  "revision": "e5cf08a", "contract": "v1",
-  "space": "embroider/nomic-ai/nomic-embed-text-v1.5@e5cf08a:fp16:768:8192:text_embed:v1",
-  "text_partner": null, "text_partner_space": null,
-  "device": "cuda:0"
+  "id": "google/embeddinggemma-2", "object": "model", "kind": "embed",
+  "engine": "embroider", "engine_version": "0.16.0", "contract": "0.15",
+  "revision": "<snapshot sha>", "device": "cpu", "precision": "fp32",
+  "max_length": 8192, "family": "embeddinggemma-2",
+  "dim": 512, "native_dim": 768, "ladder": [128, 256, 512, 768],
+  "tuning": "text_embed",
+  "space": "embroider/google/embeddinggemma-2@<sha>:fp32:512:8192:text_embed:v1"
 }]}
 ```
+
+A vision row (`kind = "vision"`, e.g. `google/embeddinggemma-2-vision`)
+adds `text_partner` and `text_partner_space`.
 
 - A host that answers 404, 405, 501 or non-JSON here is a plain
   OpenAI-style host: okfgraph keeps the declared settings
@@ -64,7 +68,10 @@ host whose space differs from the graph's is refused with
 A host without an identity row (llama-server, TEI, vLLM) has no space:
 the graph pins only the model id and `embedding_dim`, so serving another
 GGUF of the same name and width is not caught. Keep one graph per model
-file.
+file. For such a host, `embed_family` names a family okfgraph knows
+(`okfgraph::meta::models::external_families()`; today only `nomic-v1.5`,
+the GGUF reference model the external lane was built and measured
+against), or you declare `embed_prefixes` and the width yourself.
 
 ## Text embeddings: `POST /v1/embeddings`
 

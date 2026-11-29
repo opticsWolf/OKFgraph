@@ -30,7 +30,7 @@ base64 = "0.22"
 # The graph database (`store`) and the SQLite source producer
 # (`producer-sqlite`): C++ and a bundled SQLite, so neither is in a
 # client-only build (0.17, OKF-1).
-lbug = { version = "=0.22.1", optional = true }
+lbug = { version = "=0.23.1", optional = true }
 fd-lock = { version = "4", optional = true }
 self_cell = { version = "1", optional = true }
 rusqlite = { version = "0.41", optional = true, features = ["bundled"] }
@@ -39,13 +39,14 @@ libloading = "0.8"
 tracing = "0.1"
 glob = "0.3"
 
-# Optional core capabilities. Pins track the parity oracle dependency set;
-# embroider remains the frozen 0.15.1 floor.
-# ort must match embroider 0.15.1's API; rc.15 breaks Session::builder().
+# Optional core capabilities. Pins track the parity oracle dependency set.
+# ort must match embroider 0.16.0's API; rc.15 breaks Session::builder().
 ort = { version = "=2.0.0-rc.13", optional = true, default-features = false }
-embroider = { version = "=0.15.1", optional = true }
+# The registry alone for `meta` (no ORT, tokenizers, hf-hub or ndarray);
+# `embed` adds the runtime (OKF-2).
+embroider = { version = "=0.16.0", optional = true, default-features = false, features = ["registry"] }
 image = { version = "=0.25.10", optional = true, default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-bobine = { version = "=0.10.0", optional = true }
+bobine = { version = "=0.10.1", optional = true }
 # 0.11 enables every engine by default; keep the 0.16 engine set explicitly.
 mordant = { version = "=0.11.0", default-features = false, features = ["std", "html-entities", "chunker", "linter", "meta", "math", "footnotes", "emoji"] }
 reqwest = { version = "0.12", optional = true, default-features = false, features = ["json", "rustls-tls"] }
@@ -58,8 +59,9 @@ rmcp = { version = "=3.11.0", optional = true, features = ["server", "transport-
 # The same build as 0.16 for `cargo install` and CLI users.
 default = ["store", "producer-sqlite", "embed", "external", "vision"]
 # Settings, model and space-pin metadata, the op vocabulary, errors.
-# Always compiled; the feature names the layer for dependents.
-meta = []
+# Mostly always compiled; the feature names the layer for dependents and
+# adds `meta::models`, read from embroider's registry (no ONNX Runtime).
+meta = ["dep:embroider"]
 # The async HTTP client and discovery, for a process that talks to
 # `okf serve` and never opens a graph itself (Weave/Silk).
 client = ["meta", "dep:reqwest"]
@@ -69,8 +71,8 @@ client-blocking = ["client", "reqwest/blocking"]
 store = ["meta", "dep:lbug", "dep:fd-lock", "dep:self_cell"]
 # `okf produce --from sqlite` and `sync`: the only rusqlite user.
 producer-sqlite = ["store", "dep:rusqlite"]
-embed = ["dep:embroider", "dep:ort"]
-external = ["dep:reqwest", "reqwest/blocking"]
+embed = ["meta", "embroider/runtime", "dep:ort"]
+external = ["meta", "dep:reqwest", "reqwest/blocking"]
 vision = ["embed", "dep:image"]
 cli = ["store", "client-blocking", "dep:clap", "dep:tokio"]
 server = ["store", "client-blocking", "dep:axum", "dep:tokio"]

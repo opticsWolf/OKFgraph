@@ -61,7 +61,7 @@ Errors keep the closed code set and envelope order
   `rebuild=defer|force`.
 - `okf ingest --kind pdf --pdf-path` accepts several files, folders and globs.
 - HTTP jobs are in-memory and non-durable, and only `reembed` is job-capable.
-- `wal_mode` is accepted for compatibility but is a no-op: `lbug 0.22.1`
+- `wal_mode` is accepted for compatibility but is a no-op: `lbug` (0.22 and 0.23)
   always journals through WAL.
 
 ## Verification before cutover

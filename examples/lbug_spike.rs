@@ -1,12 +1,15 @@
 //! M0 go/no-go spike: open a Python-created DB with lbug 0.22.1,
 //! load vector/fts, run index queries, and write a row.
-use lbug::{Connection, Database, LogicalType, SystemConfig, Value};
+use lbug::{Connection, ConversionError, Database, LogicalType, SystemConfig, Value};
 use std::{env, error::Error};
 
-fn dump(label: &str, rows: impl Iterator<Item = Vec<Value>>) {
+fn dump(label: &str, rows: impl Iterator<Item = Result<Vec<Value>, ConversionError>>) {
     println!("-- {label} --");
     for row in rows {
-        println!("{row:?}");
+        match row {
+            Ok(row) => println!("{row:?}"),
+            Err(err) => println!("conversion error: {err}"),
+        }
     }
 }
 

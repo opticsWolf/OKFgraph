@@ -14,7 +14,10 @@ import subprocess
 import sys
 
 FEATURE_SETS = ["client", ""]
-BANNED = ["lbug", "rusqlite", "libsqlite3-sys", "ort", "embroider", "bobine", "image", "axum"]
+# embroider itself is allowed: `meta` reads its registry (OKF-2), built with
+# only the `registry` feature, so its runtime crates must stay out.
+BANNED = ["lbug", "rusqlite", "libsqlite3-sys", "ort", "tokenizers", "hf-hub", "ndarray",
+          "bobine", "image", "axum"]
 
 
 def crates(features: str) -> set[str]:

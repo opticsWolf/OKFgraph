@@ -78,6 +78,17 @@ commit history, newest first.
   `engine_pin` (and `differs` for a space), so a client can show both sides.
   Their remedies say what works: switch back, or `okf reembed` into the new
   space; a new width needs a new graph, since reembed cannot change it.
+- **Model metadata without ONNX Runtime** (OKF-2). `meta::models` lists
+  the builtin text, image and rerank models (`embed_models`,
+  `vision_models`, `rerank_models`, `embed_model`), with width, ladder,
+  measured precision tiers, vision partner and token ceiling; the external
+  families (`external_families`, `external_family`); `family_ladder`; and
+  `DIM_RANGE`. It reads embroider's registry, built with only embroider's
+  new `registry` feature, so the `client` build lists models offline and
+  still links no ORT, tokenizers, hf-hub or ndarray
+  (`scripts/check_client_tree.py` checks those instead of embroider).
+  The external lane reads its `nomic-v1.5` ladder and prefixes from the
+  same table.
 - `docs/external-api.md`: the routes, request and response shapes, auth and
   `/v1/models` identity an `external` embed, image or rerank host must
   answer.
@@ -103,6 +114,30 @@ commit history, newest first.
   `is_op`) lives in `meta::ops`. `ops` re-exports it.
 - The `reqwest` dependency no longer turns on `blocking` by itself;
   `client-blocking` and `external` do.
+- embroider `=0.16.0` (was `=0.15.1`), with `default-features = false,
+  features = ["registry"]`. `meta` turns it on and `embed` adds
+  `embroider/runtime`; `external` now implies `meta`. Same models and
+  vectors as 0.15.1.
+- bobine `=0.10.1` (was `=0.10.0`) in okfgraph and `okfgraph-pdf`.
+  bobine 0.10.1 accepts embroider 0.16, so a `pdf` build links one
+  embroider instead of 0.15.1 and 0.16.0 side by side.
+- **ladybug 0.22.1 → 0.23.1** (`lbug =0.23.1`, core 0.23.0). Storage
+  version 49 → 53: the first open under 0.23 upgrades a graph in place,
+  and 0.22.x can no longer read it afterwards. Back up graphs and upgrade
+  every `okf`/`okf-mcp` that opens the same file together (README
+  "Upgrading ladybug"). The 0.15 Python oracle (`ladybug==0.22.1`) cannot
+  read graphs written by 0.17. Checked on a copy of the `oracle-v10`
+  parity fixture: open, upgrade, full dump.
+- lbug 0.23 rows are `Result<Vec<Value>, ConversionError>`; a value that
+  does not convert now returns an error from the query instead of
+  aborting it.
+- `.cargo/config.toml` pins `LBUG_VERSION` (the prebuilt core). Without
+  it the lbug build script downloads the core's *latest* release, so a
+  fresh build of 0.16.x after 2026-11-25 linked core 0.23.0 under the
+  0.22.1 crate. It also sets `-DNOMINMAX` for MSVC: lbug 0.23.1's
+  C++ shim does not compile on Windows without it. Both live in this
+  repository's cargo config, so crates depending on okfgraph from
+  crates.io need the same two variables.
 
 ## [0.16.1] — 2026-11-22
 

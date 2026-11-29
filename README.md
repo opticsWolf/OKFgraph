@@ -513,6 +513,22 @@ docs/                    current docs, historical 0.15 records, release gates
   the MSVC CRT compatible with Ladybug's prebuilt archive; wheel users are
   unaffected.
 
+### Upgrading ladybug (0.23, okfgraph 0.17)
+
+okfgraph 0.17 links ladybug 0.23 (crate `lbug` 0.23.1, core 0.23.0). The
+first open of a graph rewrites its storage version (49 → 53). **This is
+one-way:** okfgraph 0.16 and the Python 0.15 install (both on ladybug 0.22)
+can no longer open that file afterwards. Back up each graph file (`kb.db`
+plus `kb.db.wal` if present) and stop every older `okf`/`okf-mcp` on that
+graph first. The extension note below applies again: 0.23 fetches its own
+`vector` and `fts` builds on the first open.
+
+Building okfgraph from crates.io on Windows needs two environment variables
+that this repository sets in `.cargo/config.toml`: `LBUG_VERSION=0.23.0`
+(otherwise lbug downloads whatever core is latest) and
+`CXXFLAGS_x86_64_pc_windows_msvc=-DNOMINMAX` (lbug 0.23.1's C++ shim
+fails under MSVC without it).
+
 ### Upgrading ladybug (0.22.1)
 
 The first open of a graph under ladybug 0.22 rewrites its storage version

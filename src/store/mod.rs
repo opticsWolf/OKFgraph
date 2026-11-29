@@ -512,6 +512,7 @@ impl Store {
             let columns = result.get_column_names();
             let mut hits = Vec::new();
             for row in result {
+                let row = row.map_err(lbug::Error::from).map_err(map_search_lbug)?;
                 let mut node_json = None;
                 let mut distance = 0.0;
                 for (name, value) in columns.iter().zip(row) {
@@ -555,6 +556,7 @@ impl Store {
             let columns = result.get_column_names();
             let mut hits = Vec::new();
             for row in result {
+                let row = row.map_err(lbug::Error::from).map_err(map_search_lbug)?;
                 let mut node_json = None;
                 let mut score = 0.0;
                 for (name, value) in columns.iter().zip(row) {
@@ -789,6 +791,7 @@ impl Store {
             let columns = result.get_column_names();
             let mut rows = Vec::new();
             for values in result.by_ref() {
+                let values = values.map_err(lbug::Error::from).map_err(map_lbug)?;
                 let mut row = Map::new();
                 for (name, value) in columns.iter().zip(values) {
                     row.insert(name.clone(), value_to_json(value));
@@ -810,6 +813,7 @@ impl Store {
             let columns = result.get_column_names();
             let mut rows = Vec::new();
             for values in result.by_ref() {
+                let values = values.map_err(lbug::Error::from).map_err(map_search_lbug)?;
                 let mut row = Map::new();
                 for (name, value) in columns.iter().zip(values) {
                     row.insert(name.clone(), value_to_json(value));
@@ -1905,6 +1909,7 @@ impl Store {
                 let columns = result.get_column_names();
                 let mut hits = Vec::new();
                 for row in result {
+                    let row = row.map_err(lbug::Error::from).map_err(map_search_lbug)?;
                     let mut node_json = None;
                     let mut distance = 0.0;
                     for (name, value) in columns.iter().zip(row) {
@@ -1945,6 +1950,7 @@ impl Store {
                 let columns = result.get_column_names();
                 let mut hits = Vec::new();
                 for row in result {
+                    let row = row.map_err(lbug::Error::from).map_err(map_search_lbug)?;
                     let mut node_json = None;
                     let mut score = 0.0;
                     for (name, value) in columns.iter().zip(row) {

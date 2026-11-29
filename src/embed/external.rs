@@ -13,7 +13,7 @@ use base64::Engine as _;
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{json, Map, Value as Json};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Mutex;
@@ -438,21 +438,20 @@ fn chars_per_token_from_gguf(path: &str) -> std::result::Result<f64, String> {
 
 // ── text embeddings ──────────────────────────────────────────────────────
 
-fn nomic_prefixes() -> BTreeSet<String> {
-    ["nomic-v1.5"].into_iter().map(str::to_string).collect()
-}
-
 fn parse_prefixes(settings: &Settings) -> Result<Map<String, Json>> {
     let raw = settings.embed_prefixes.trim();
     if raw.is_empty() || raw == "none" {
         return Ok(Map::new());
     }
-    if nomic_prefixes().contains(raw) {
+    if let Some(family) = crate::meta::models::external_family(raw) {
         return Ok([
-            ("Query".to_string(), Json::String("search_query: ".into())),
+            (
+                "Query".to_string(),
+                Json::String(family.query_prefix.into()),
+            ),
             (
                 "Document".to_string(),
-                Json::String("search_document: ".into()),
+                Json::String(family.document_prefix.into()),
             ),
         ]
         .into_iter()
@@ -638,10 +637,9 @@ impl ExternalEmbedder {
                     ));
                 }
                 let dim = settings.embedding_dim as usize;
-                let (native_dim, ladder) = if family == "nomic-v1.5" {
-                    (768, vec![64, 128, 256, 512, 768])
-                } else {
-                    (dim, Vec::new())
+                let (native_dim, ladder) = match crate::meta::models::external_family(&family) {
+                    Some(known) => (known.native_dim, known.ladder.to_vec()),
+                    None => (dim, Vec::new()),
                 };
                 if dim != native_dim && !ladder.contains(&dim) {
                     return Err(OkfError::new(

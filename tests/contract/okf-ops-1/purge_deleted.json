@@ -1,0 +1,15 @@
+{
+  "op": "purge_deleted",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "delete-recover",
+      "params": {
+        "older_than": 0
+      },
+      "data": {
+        "purged": 1
+      }
+    }
+  ]
+}

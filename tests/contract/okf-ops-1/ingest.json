@@ -1,0 +1,93 @@
+{
+  "op": "ingest",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "ingest-thoughts-folder",
+      "params": {
+        "kind": "thoughts",
+        "thoughts": "Folder materialization is deterministic.",
+        "topic": "folders",
+        "title": "Folder Thought",
+        "folder": "thoughts-folder",
+        "extra": {
+          "created": "2026-01-01T00:00:00"
+        }
+      },
+      "data": {
+        "concept_id": "thoughts-folder/folder-thought",
+        "path": "<root>/parity/out/thoughts-folder-rust/thoughts-folder/folder-thought.md",
+        "materialized": true,
+        "title": "Folder Thought",
+        "tags": [
+          "thought",
+          "reasoning",
+          "folders"
+        ],
+        "topic": "folders",
+        "markdown": "---\ncreated: '2026-01-01T00:00:00'\ntags:\n- thought\n- reasoning\n- folders\nthought_type: reasoning\ntitle: Folder Thought\ntopic: folders\ntype: thought\n---\n\nFolder materialization is deterministic.\n",
+        "lint_issues": {
+          "content": "---\ncreated: '2026-01-01T00:00:00'\ntags:\n- thought\n- reasoning\n- folders\nthought_type: reasoning\ntitle: Folder Thought\ntopic: folders\ntype: thought\n---\n\nFolder materialization is deterministic.\n",
+          "fixed": true,
+          "fixed_count": 1,
+          "unfixable": [],
+          "errors": []
+        }
+      }
+    },
+    {
+      "scenario": "ingest-office-formats",
+      "params": {
+        "kind": "pdf",
+        "pdf_path": "parity/fixtures/sample.xlsx",
+        "output_dir": "parity/out/office-formats-@RUNNER@",
+        "auto_import": false
+      },
+      "data": {
+        "md_path": "parity/out/office-formats-rust\\sample.md",
+        "concept_ids": [],
+        "image_dir": "parity/out/office-formats-rust\\_assets",
+        "page_count": 0
+      }
+    },
+    {
+      "scenario": "ingest-md",
+      "params": {
+        "kind": "md",
+        "md_path": "parity/corpus/minimal/alpha.md"
+      },
+      "data": {
+        "concept_id": "alpha",
+        "title": "Alpha",
+        "description": "",
+        "tags": [
+          "minimal",
+          "parity"
+        ],
+        "chunk_count": 1,
+        "image_count": 0,
+        "lint_issues": {
+          "fixed_count": 0,
+          "fixable_count": 0,
+          "unfixable_count": 0,
+          "error_count": 0
+        }
+      }
+    },
+    {
+      "scenario": "bibtex-sparse-entry",
+      "params": {
+        "kind": "bib",
+        "bib_path": "parity/fixtures/sparse.bib"
+      },
+      "data": {
+        "concept_ids": [
+          "refs/onlytitle",
+          "refs/onlykey"
+        ],
+        "entry_count": 2,
+        "skipped_entries": []
+      }
+    }
+  ]
+}

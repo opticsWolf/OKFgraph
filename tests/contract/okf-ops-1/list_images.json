@@ -1,0 +1,21 @@
+{
+  "op": "list_images",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "gemma-vision-images",
+      "params": {
+        "concept_id": "red-fox"
+      },
+      "data": [
+        {
+          "id": "img_fb41f34d-7890-5a19-90aa-f3a50e79afa8",
+          "file_name": "red-fox.png",
+          "mime_type": "image/png",
+          "alt_text": "red fox",
+          "embed_route": "vision-onnx"
+        }
+      ]
+    }
+  ]
+}

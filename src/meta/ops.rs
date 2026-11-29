@@ -79,6 +79,93 @@ pub const WRITE_OPS: &[&str] = &[
     "ingest",
 ];
 
+/// Python's `JOB_OPS`: only `reembed` may be submitted as a background job.
+pub const JOB_OPS: &[&str] = &["reembed"];
+
+/// The op contract this build speaks. A client accepts a daemon with the
+/// same major (`okf-ops/<major>`); new ops and new optional fields are minor.
+pub const CONTRACT: &str = "okf-ops/1";
+
+/// The contract's major version, parsed from [`CONTRACT`]-shaped strings.
+pub fn contract_major(contract: &str) -> Option<u32> {
+    contract
+        .strip_prefix("okf-ops/")?
+        .split('.')
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Whether a daemon announcing `contract` speaks a contract this build accepts.
+pub fn contract_compatible(contract: &str) -> bool {
+    contract_major(contract).is_some() && contract_major(contract) == contract_major(CONTRACT)
+}
+
+/// Whether an op only reads, or may change the graph or its sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OpKind {
+    Read,
+    Write,
+}
+
+/// One op as `/health` announces it: its kind and whether it may run as a job.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OpInfo {
+    pub name: String,
+    pub kind: OpKind,
+    pub job: bool,
+}
+
+/// The kind of a known op, `None` for an unknown name.
+pub fn op_kind(name: &str) -> Option<OpKind> {
+    if READ_OPS.contains(&name) {
+        Some(OpKind::Read)
+    } else if WRITE_OPS.contains(&name) {
+        Some(OpKind::Write)
+    } else {
+        None
+    }
+}
+
+/// Every op a daemon serves (the 30 public ops, then `lint` and `produce`).
+pub fn op_catalog() -> Vec<OpInfo> {
+    let extra = READ_OPS
+        .iter()
+        .chain(WRITE_OPS)
+        .filter(|n| !OP_NAMES.contains(n));
+    OP_NAMES
+        .iter()
+        .chain(extra)
+        .map(|name| OpInfo {
+            name: (*name).to_string(),
+            kind: op_kind(name).expect("every op is a read or a write op"),
+            job: JOB_OPS.contains(name),
+        })
+        .collect()
+}
+
+/// The optional engines this build has, as `/health` reports them.
+pub fn build_features() -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if cfg!(feature = "embed") {
+        out.push("embed");
+    }
+    if cfg!(feature = "external") {
+        out.push("external");
+    }
+    if cfg!(feature = "vision") {
+        out.push("vision");
+    }
+    if cfg!(feature = "pdf") {
+        out.push("pdf");
+    }
+    if cfg!(feature = "producer-sqlite") {
+        out.push("producer-sqlite");
+    }
+    out
+}
+
 /// The smallest surface the adapters (MCP/HTTP/Python) need. Keeping it a
 /// trait lets `okf-mcp --connect` proxy to `okf serve` without owning a DB.
 pub trait OpClient: Send + Sync {
@@ -89,4 +176,46 @@ pub fn is_op(name: &str) -> bool {
     // `lint` and `produce` are CLI/parity verbs implemented by this crate but
     // not part of the public 0.15 `OPS` vocabulary (which has 30 entries).
     OP_NAMES.contains(&name) || READ_OPS.contains(&name) || WRITE_OPS.contains(&name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_op_has_exactly_one_kind() {
+        for name in OP_NAMES.iter().chain(READ_OPS).chain(WRITE_OPS) {
+            assert!(
+                READ_OPS.contains(name) != WRITE_OPS.contains(name),
+                "{name} must be a read or a write op, not both"
+            );
+        }
+    }
+
+    #[test]
+    fn the_catalog_lists_each_op_once() {
+        let catalog = op_catalog();
+        assert_eq!(catalog.len(), 32);
+        let mut names: Vec<_> = catalog.iter().map(|o| o.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 32);
+        assert_eq!(catalog[0].name, "search");
+        let reembed = catalog.iter().find(|o| o.name == "reembed").unwrap();
+        assert_eq!((reembed.kind, reembed.job), (OpKind::Write, true));
+        let json = serde_json::to_value(&catalog[0]).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"name": "search", "kind": "read", "job": false})
+        );
+    }
+
+    #[test]
+    fn contracts_match_on_the_major() {
+        assert!(contract_compatible("okf-ops/1"));
+        assert!(contract_compatible("okf-ops/1.3"));
+        assert!(!contract_compatible("okf-ops/2"));
+        assert!(!contract_compatible("ops/1"));
+        assert!(!contract_compatible(""));
+    }
 }

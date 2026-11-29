@@ -1,0 +1,20 @@
+{
+  "op": "list_deleted",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "delete-file-backed",
+      "params": {},
+      "data": [
+        {
+          "concept_id": "alpha",
+          "title": "Alpha",
+          "type": "note",
+          "deleted_at": "2026-11-22T18:36:21.086495",
+          "age_seconds": 0.027388,
+          "recoverable": true
+        }
+      ]
+    }
+  ]
+}

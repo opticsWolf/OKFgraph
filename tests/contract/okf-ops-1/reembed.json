@@ -1,0 +1,70 @@
+{
+  "op": "reembed",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "reembed",
+      "params": {},
+      "data": {
+        "dry_run": false,
+        "model_id": "google/embeddinggemma-2",
+        "model_name": null,
+        "dimension": 512,
+        "concepts": 2,
+        "chunks": 2,
+        "reembedded": {
+          "concepts": 2,
+          "chunks": 2
+        },
+        "seconds": 0.12,
+        "precision": "fp16",
+        "pins_after": {
+          "pinned": {
+            "model_id": "google/embeddinggemma-2",
+            "precision": "fp16",
+            "embedding_dim": 512,
+            "space": "embroider/google/embeddinggemma-2@296b2a67735a025ed90e2967d58aba6a41233535:fp16:512:8192:text_embed:v1"
+          },
+          "configured": {
+            "model_id": "google/embeddinggemma-2",
+            "expected_precision": "fp16",
+            "embedding_dim": 512,
+            "space": "embroider/google/embeddinggemma-2@296b2a67735a025ed90e2967d58aba6a41233535:fp16:512:8192:text_embed:v1",
+            "backend": "embroider",
+            "embedding_family": ""
+          },
+          "image": {
+            "pinned_model": null,
+            "pinned_precision": null,
+            "pinned_space": null,
+            "pinned_text_space": null,
+            "backend": "embroider",
+            "configured_model": "google/embeddinggemma-2-vision",
+            "configured_precision": null,
+            "configured_space": null,
+            "configured_text_space": null
+          },
+          "image_mismatch": [],
+          "mismatch": [],
+          "empty": false,
+          "concepts": 2,
+          "chunks": 2
+        }
+      }
+    },
+    {
+      "scenario": "reembed",
+      "params": {
+        "dry_run": true
+      },
+      "data": {
+        "dry_run": true,
+        "model_id": "google/embeddinggemma-2",
+        "model_name": null,
+        "dimension": 512,
+        "concepts": 2,
+        "chunks": 2
+      }
+    }
+  ]
+}

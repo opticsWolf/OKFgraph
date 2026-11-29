@@ -1,0 +1,15 @@
+{
+  "op": "reindex",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "images-import-vision",
+      "params": {
+        "if_dirty": true
+      },
+      "data": {
+        "rebuilt": false
+      }
+    }
+  ]
+}

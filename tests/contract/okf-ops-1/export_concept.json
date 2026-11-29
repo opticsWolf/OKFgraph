@@ -1,0 +1,17 @@
+{
+  "op": "export_concept",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "export-dotted-id",
+      "params": {
+        "concept_id": "notes/v1.0",
+        "output_dir": "parity/out/export-dotted-@RUNNER@"
+      },
+      "data": {
+        "concept_id": "notes/v1.0",
+        "path": "parity\\out\\export-dotted-rust\\notes\\v1.0.md"
+      }
+    }
+  ]
+}

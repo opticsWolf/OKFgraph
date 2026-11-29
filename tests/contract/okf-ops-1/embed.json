@@ -1,0 +1,31 @@
+{
+  "op": "embed",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "search",
+      "params": {
+        "texts": [
+          "badger diet"
+        ],
+        "task": "Query"
+      },
+      "data": {
+        "vectors": [
+          [
+            0.05942554399371147,
+            0.03160688281059265,
+            0.012711122632026672,
+            -0.004118150565773249
+          ]
+        ],
+        "dim": 512,
+        "model_id": "google/embeddinggemma-2",
+        "task": "Query",
+        "renormalised": false,
+        "honours_dimensions": true,
+        "counter": "crate"
+      }
+    }
+  ]
+}

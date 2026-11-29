@@ -1,0 +1,20 @@
+{
+  "op": "lint",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "lint",
+      "params": {
+        "bundle_dir": "parity/corpus/minimal"
+      },
+      "data": {
+        "dir": "parity\\corpus\\minimal",
+        "files": 2,
+        "errors": [],
+        "warnings": [],
+        "skipped_hidden": 0,
+        "clean": true
+      }
+    }
+  ]
+}

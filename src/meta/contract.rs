@@ -1,0 +1,428 @@
+//! The typed op contract `okf-ops/1` (0.17, OKF-3).
+//!
+//! Each op has a params type that serializes to exactly what `POST /ops/{op}`
+//! takes, and an output type for its `data`. A client calls an op with
+//! [`crate::client::OkfClient::call`] and gets the output back typed.
+//!
+//! Two rules keep the types honest against a server that evolves:
+//!
+//! - Optional params are omitted when `None`, so the server applies its own
+//!   defaults (and its "this param needs that one" checks see nothing).
+//! - Every params and output type has a flattened `rest` map. Params a
+//!   newer server accepts can be passed through it, and output fields this
+//!   version does not type are kept there instead of dropped.
+//!
+//! The fixtures in `tests/contract/okf-ops-1/` are real calls recorded from
+//! the parity runner; a test round-trips each one through these types. A
+//! client in another repository (Silk) runs the same fixtures. Changing an
+//! existing fixture needs a new contract major (`scripts/check_contract_fixtures.py`).
+//!
+//! The error envelope is Python 0.15's `{code, message, fields, remedy}`;
+//! `remedy` is the sentence a person can act on and `fields` the details.
+//! [`crate::error::ErrorCategory`] maps each code to what it means.
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use super::ops::OpInfo;
+
+/// An op with typed params; the value is the request body.
+pub trait Op: Serialize {
+    /// The op's name in `POST /ops/{name}`.
+    const NAME: &'static str;
+    /// The type of the envelope's `data`.
+    type Output: DeserializeOwned + Serialize;
+}
+
+/// `GET /health`: who owns the database and what it speaks.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Health {
+    pub db_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub ops: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lanes: Option<Value>,
+    /// `okf-ops/<major>`; absent from okfgraph 0.16 and older.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<String>,
+    /// The serving crate's version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Optional engines the server was built with (`embed`, `pdf`, ...).
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub op_catalog: Vec<OpInfo>,
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
+}
+
+/// One search result: a concept, a chunk or an image, by `target`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SearchHit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concept_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relevance_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_score: Option<f64>,
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
+}
+
+/// A concept row, as `get_by_id` and `traverse` return it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Concept {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
+}
+
+/// One entry of `list_directory`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DirectoryEntry {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#type: Option<String>,
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
+}
+
+/// One entry of `list_deleted`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DeletedEntry {
+    pub concept_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recoverable: Option<bool>,
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
+}
+
+/// Declare a result struct: required fields, optional fields, and `rest`.
+macro_rules! result {
+    ($(#[$m:meta])* $name:ident { $( $req:ident : $rty:ty ),* $(,)? } [ $( $opt:ident : $oty:ty ),* $(,)? ]) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+        pub struct $name {
+            $( pub $req: $rty, )*
+            $( #[serde(default, skip_serializing_if = "Option::is_none")] pub $opt: Option<$oty>, )*
+            /// Fields this contract version does not type.
+            #[serde(flatten)]
+            pub rest: Map<String, Value>,
+        }
+    };
+}
+
+result!(/// `embed`: one vector per text.
+    EmbedResult { vectors: Vec<Vec<f64>>, dim: u32, model_id: String } [task: String]);
+result!(/// `update`: which fields changed.
+    UpdateResult { concept_id: String, changed: Vec<String> } [path: String]);
+result!(/// `supersede`: the old and the new concept.
+    SupersedeResult { old: String, new: String } [old_path: String, new_path: String]);
+result!(/// `delete`: soft-deleted until `recoverable_until`.
+    DeleteResult { concept_id: String, deleted: bool } [recoverable_until: String, trashed_files: Vec<String>]);
+result!(/// `recover_deleted`.
+    RecoverResult { concept_id: String, recovered: bool } [restored_files: Vec<String>]);
+result!(/// `purge_deleted`: how many concepts were removed for good.
+    PurgeResult { purged: u64 } []);
+result!(/// `reindex`.
+    ReindexResult { rebuilt: bool } []);
+result!(/// `repair_links`.
+    RepairResult { repaired: u64 } []);
+result!(/// `export_concept`: where the file went.
+    ExportConceptResult { concept_id: String, path: String } []);
+result!(/// `export_bundle`.
+    ExportBundleResult { concept_ids: Vec<String>, output_dir: String } [flavor: String]);
+result!(/// `import_file`.
+    ImportFileResult { concept_id: String } []);
+result!(/// `import_files` and `import_bundle`.
+    ImportResult { concept_ids: Vec<String> } []);
+result!(/// `reembed` (also a job, OKF-5): what was, or would be, re-embedded.
+    ReembedResult { } [dry_run: bool, concepts: u64, chunks: u64, model_id: String, precision: String]);
+
+/// Declare every op: its params struct, its output, and the fixture check.
+macro_rules! ops {
+    ($(
+        $(#[$m:meta])*
+        $name:literal => $params:ident -> $out:ty
+            { $( $req:ident : $rty:ty ),* $(,)? }
+            [ $( $opt:ident : $oty:ty ),* $(,)? ]
+    )*) => {
+        $(
+            $(#[$m])*
+            #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+            pub struct $params {
+                $( pub $req: $rty, )*
+                $( #[serde(default, skip_serializing_if = "Option::is_none")] pub $opt: Option<$oty>, )*
+                /// Params this contract version does not type; sent as given.
+                #[serde(flatten)]
+                pub rest: Map<String, Value>,
+            }
+
+            impl Op for $params {
+                const NAME: &'static str = $name;
+                type Output = $out;
+            }
+        )*
+
+        /// Every op with typed params, in contract order.
+        pub const TYPED_OPS: &[&str] = &[$($name),*];
+
+        /// Round-trip one recorded call through its types (fixture tests).
+        #[cfg(test)]
+        pub(crate) fn roundtrip(op: &str, params: &Value, data: &Value) -> Result<(Value, Value), String> {
+            match op {
+                $( $name => Ok((rt::<$params>(params)?, rt::<$out>(data)?)), )*
+                _ => Err(format!("no typed op {op:?}")),
+            }
+        }
+    };
+}
+
+ops! {
+    /// `search`: concepts, chunks or images for a query or a neighbourhood.
+    "search" => SearchParams -> Vec<SearchHit> { query: String } [
+        target: String, rank: String, limit: u32, offset: u32, hops: u32, near_id: String,
+        recency: f64, recency_weight: f64, efs: u32, dedupe: bool, rerank: bool,
+        r#where: Map<String, Value>, hub_rerank: bool, hub_weight: f64, expand: bool,
+        query_vector: Vec<f64>, concept_type: String, tags: Vec<String>, parent_id: String,
+        include_chunks: bool, max_chunks_per_doc: u32, context_hops: u32, since: String,
+        until: String, exclude_tags: Vec<String>, link_kinds: Vec<String>,
+    ]
+    /// `read`: a concept's body, chunks, context or markdown (`include`).
+    "read" => ReadParams -> Value { concept_id: String } [include: String, max_tokens: u32]
+    /// `traverse`: walk links from `start_id`.
+    "traverse" => TraverseParams -> Vec<Concept> { start_id: String } [
+        relationship: String, direction: String, node_type: String, target_id: String,
+        target: String, depth: u32, max_path_length: u32, link_kinds: Vec<String>,
+    ]
+    /// `embed`: vectors from the graph's text engine.
+    "embed" => EmbedParams -> EmbedResult { texts: Vec<String> } [task: String]
+    /// `ingest`: convert a source (`kind`: md, bib, thoughts, pdf, ...) into concepts.
+    "ingest" => IngestParams -> Value { kind: String } [
+        md_path: String, bib_path: String, pdf_path: String, concept_id: String,
+        tags: Vec<String>, extra: Map<String, Value>, topic: String, materialize: bool,
+        description: String, r#type: String, related: Value, thoughts: Value, title: String,
+        folder: String, output_dir: String, auto_import: bool, force: bool, mode: String,
+        rebuild: bool,
+    ]
+    /// `export_bundle`: write concepts out as markdown.
+    "export_bundle" => ExportBundleParams -> ExportBundleResult { output_dir: String } [
+        directory_id: String, concept_type: String, tags: Vec<String>, flavor: String,
+    ]
+    /// `export_concept`: write one concept out.
+    "export_concept" => ExportConceptParams -> ExportConceptResult { concept_id: String, output_dir: String } [flavor: String]
+    /// `import_bundle`: import the bundle root (or `bundle_path`).
+    "import_bundle" => ImportBundleParams -> ImportResult { } [
+        bundle_path: String, force: bool, prune_missing: bool, mode: String, batch_size: u32,
+        rebuild: bool,
+    ]
+    /// `import_file`: import one markdown file.
+    "import_file" => ImportFileParams -> ImportFileResult { file_path: String } [
+        identity_root: String, force: bool, mode: String, batch_size: u32, rebuild: bool,
+    ]
+    /// `import_files`: import several files.
+    "import_files" => ImportFilesParams -> ImportResult { paths: Vec<String> } [
+        identity_root: String, force: bool, mode: String, batch_size: u32, rebuild: bool,
+    ]
+    /// `sync`: run a producer and import what it wrote.
+    "sync" => SyncParams -> Value { producer: String } [source: String, output_dir: String, prefix: String]
+    /// `update`: change a concept's title, tags, extra fields or relations.
+    "update" => UpdateParams -> UpdateResult { concept_id: String } [
+        title: String, tags: Vec<String>, add_tags: Vec<String>, remove_tags: Vec<String>,
+        extra: Map<String, Value>, relations: Value, force: bool,
+    ]
+    /// `supersede`: mark `old_id` as replaced by `new_id`.
+    "supersede" => SupersedeParams -> SupersedeResult { old_id: String, new_id: String } [force: bool]
+    /// `delete`: soft-delete a concept (recoverable for 24 h).
+    "delete" => DeleteParams -> DeleteResult { concept_id: String } [remove_file: bool]
+    /// `doctor`: check the graph; `fix` repairs what it can.
+    "doctor" => DoctorParams -> Value { } [stale_days: u32, fix: bool, strict: bool, cache_dir: String]
+    /// `diff`: compare two graphs (or the graph with its sources).
+    "diff" => DiffParams -> Value { } [old: String, new: String]
+    /// `reindex`: rebuild the search indexes.
+    "reindex" => ReindexParams -> ReindexResult { } [if_dirty: bool]
+    /// `reembed`: re-embed every concept with the configured engine (a job).
+    "reembed" => ReembedParams -> ReembedResult { } [dry_run: bool]
+    /// `pin_info`: the graph's model, precision and space pins.
+    "pin_info" => PinInfoParams -> Value { } []
+    /// `lanes`: the embed, rerank and image lanes this owner uses.
+    "lanes" => LanesParams -> Value { } []
+    /// `list_broken_links`.
+    "list_broken_links" => ListBrokenLinksParams -> Vec<Value> { } []
+    /// `repair_links`: retarget links that now resolve.
+    "repair_links" => RepairLinksParams -> RepairResult { } []
+    /// `list_deleted`: soft-deleted concepts.
+    "list_deleted" => ListDeletedParams -> Vec<DeletedEntry> { } []
+    /// `recover_deleted`: undo a soft delete.
+    "recover_deleted" => RecoverDeletedParams -> RecoverResult { concept_id: String } []
+    /// `purge_deleted`: remove soft-deleted concepts for good.
+    "purge_deleted" => PurgeDeletedParams -> PurgeResult { } [older_than: u64]
+    /// `detach`: keep the graph, drop its tie to the source files.
+    "detach" => DetachParams -> Value { } [verify: bool, force: bool, bundle_path: String]
+    /// `list_images`: a concept's images.
+    "list_images" => ListImagesParams -> Vec<Value> { concept_id: String } []
+    /// `get_image`: one image asset, with its bytes.
+    "get_image" => GetImageParams -> Value { asset_id: String } []
+    /// `get_by_id`: one concept, or `null`.
+    "get_by_id" => GetByIdParams -> Option<Concept> { concept_id: String } []
+    /// `list_directory`: the concepts under a directory concept.
+    "list_directory" => ListDirectoryParams -> Vec<DirectoryEntry> { } [directory_id: String]
+    /// `lint`: check a bundle directory (CLI verb, also served).
+    "lint" => LintParams -> Value { } [bundle_dir: String, identity: String]
+    /// `produce`: write a bundle from a source (CLI verb, also served).
+    "produce" => ProduceParams -> Value { source_type: String } [
+        source_path: String, output_dir: String, prefix: String, overwrite: bool,
+    ]
+}
+
+#[cfg(test)]
+fn rt<T: Serialize + DeserializeOwned>(value: &Value) -> Result<Value, String> {
+    let typed: T = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+    serde_json::to_value(&typed).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meta::ops::{contract_major, op_catalog, CONTRACT};
+    use std::path::PathBuf;
+
+    fn fixture_dir() -> PathBuf {
+        let major = contract_major(CONTRACT).unwrap();
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/contract/okf-ops-{major}"))
+    }
+
+    /// `null` and an absent key read the same through an `Option`.
+    fn strip_nulls(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .filter(|(_, v)| !v.is_null())
+                    .map(|(k, v)| (k.clone(), strip_nulls(v)))
+                    .collect(),
+            ),
+            Value::Array(items) => Value::Array(items.iter().map(strip_nulls).collect()),
+            other => other.clone(),
+        }
+    }
+
+    #[test]
+    fn every_served_op_is_typed_and_has_fixtures() {
+        for op in op_catalog() {
+            assert!(
+                TYPED_OPS.contains(&op.name.as_str()),
+                "{} has no params type",
+                op.name
+            );
+            let path = fixture_dir().join(format!("{}.json", op.name));
+            assert!(
+                path.is_file(),
+                "{} has no fixture at {}",
+                op.name,
+                path.display()
+            );
+        }
+        assert_eq!(TYPED_OPS.len(), op_catalog().len());
+    }
+
+    #[test]
+    fn recorded_calls_round_trip_through_the_types() {
+        let mut checked = 0;
+        for op in TYPED_OPS {
+            let path = fixture_dir().join(format!("{op}.json"));
+            let text = std::fs::read_to_string(&path).unwrap();
+            let fixture: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(fixture["op"], *op, "{}", path.display());
+            assert_eq!(fixture["contract"], CONTRACT, "{}", path.display());
+            let examples = fixture["examples"].as_array().unwrap();
+            assert!(!examples.is_empty(), "{op} has no examples");
+            for (i, ex) in examples.iter().enumerate() {
+                let (params, data) = roundtrip(op, &ex["params"], &ex["data"])
+                    .unwrap_or_else(|e| panic!("{op} example {i}: {e}"));
+                assert_eq!(
+                    strip_nulls(&params),
+                    strip_nulls(&ex["params"]),
+                    "{op} example {i} params"
+                );
+                assert_eq!(
+                    strip_nulls(&data),
+                    strip_nulls(&ex["data"]),
+                    "{op} example {i} data"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= TYPED_OPS.len());
+    }
+
+    #[test]
+    fn optional_params_are_left_out() {
+        let params = SearchParams {
+            query: "retrieval".into(),
+            limit: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&params).unwrap(),
+            serde_json::json!({"query": "retrieval", "limit": 5})
+        );
+        let mut params = ReadParams {
+            concept_id: "alpha".into(),
+            ..Default::default()
+        };
+        params.rest.insert("future_flag".into(), Value::Bool(true));
+        assert_eq!(
+            serde_json::to_value(&params).unwrap(),
+            serde_json::json!({"concept_id": "alpha", "future_flag": true})
+        );
+        let filter = SearchParams {
+            query: "q".into(),
+            r#where: Some(Map::new()),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&filter).unwrap()["where"],
+            serde_json::json!({})
+        );
+    }
+}

@@ -1,0 +1,40 @@
+{
+  "op": "lanes",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "read-only",
+      "params": {},
+      "data": {
+        "embed": {
+          "backend": "embroider",
+          "model_id": "google/embeddinggemma-2",
+          "endpoint": null,
+          "identity": "in-process",
+          "family": null,
+          "precision": null,
+          "space": null,
+          "pinned_space": null
+        },
+        "image": {
+          "backend": "embroider",
+          "endpoint": null,
+          "identity": "in-process",
+          "model_id": "google/embeddinggemma-2-vision",
+          "pinned_space": null,
+          "precision": null,
+          "space": null,
+          "text_partner": null
+        },
+        "rerank": {
+          "backend": "embroider",
+          "model_id": "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1",
+          "endpoint": null,
+          "identity": "in-process",
+          "family": null,
+          "precision": null
+        }
+      }
+    }
+  ]
+}

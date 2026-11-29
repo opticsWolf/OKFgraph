@@ -1,0 +1,120 @@
+{
+  "op": "read",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "sync",
+      "params": {
+        "concept_id": "database/tables/books",
+        "include": "body"
+      },
+      "data": {
+        "id": "database/tables/books",
+        "type": "table",
+        "title": "Table books",
+        "description": null,
+        "resource": null,
+        "tags": [],
+        "timestamp": null,
+        "body": "# Table books\n\n## Schema\n\n| column | type | nullable | default | key |\n| --- | --- | --- | --- | --- |\n| `id` | INTEGER | yes | — | PK |\n| `title` | TEXT | yes | — |  |\n| `author_id` | INTEGER | yes | — |  |\n| `year` | INTEGER | yes | — |  |\n\n## Relationships\n\n- [authors](database/tables/authors.md) — `books.author_id` → `authors.id`\n\n## Observations\n\n- `books.year` has 33% duplicate values (2 distinct / 3 present) — uniqueness constraint missing?\n- `books.author_id` has 1 value(s) with no match in `authors.id` — orphaned references.",
+        "effective_at": "2026-11-22 17:33:30.406073",
+        "updated_at": "2026-11-22 17:33:30.406073",
+        "created_at": "2026-11-22 17:33:30.406073",
+        "column_count": "4",
+        "composite_primary_key": [],
+        "database": "producers.sqlite",
+        "primary_key": "id",
+        "row_count": "3",
+        "table": "books"
+      }
+    },
+    {
+      "scenario": "search",
+      "params": {
+        "concept_id": "alpha",
+        "include": "chunks"
+      },
+      "data": [
+        {
+          "id": "alpha#chunk:0",
+          "parent_doc_id": "alpha",
+          "chunk_index": 0,
+          "chunk_text": "Alpha links to [[beta]].",
+          "block_type": "Paragraph",
+          "start_offset": 0,
+          "end_offset": 24,
+          "rrf_score": null,
+          "hub_score": null,
+          "final_score": null,
+          "parent_title": null,
+          "parent_type": null,
+          "parent_tags": []
+        }
+      ]
+    },
+    {
+      "scenario": "expansion-and-budget",
+      "params": {
+        "concept_id": "area1/alpha",
+        "include": "body",
+        "max_tokens": 5
+      },
+      "data": {
+        "concept_id": "area1/alpha",
+        "include": "body",
+        "budget": 5,
+        "used": 5,
+        "truncated": true,
+        "sections": [
+          {
+            "id": "area1/alpha",
+            "title": "Alpha",
+            "kind": "body",
+            "text": "Alpha is a badger parit\n[…truncated to budget]"
+          }
+        ]
+      }
+    },
+    {
+      "scenario": "search",
+      "params": {
+        "concept_id": "alpha",
+        "include": "context"
+      },
+      "data": {
+        "incoming_links": [],
+        "outgoing_links": [
+          {
+            "id": "beta",
+            "type": "note",
+            "title": "Beta",
+            "description": null,
+            "resource": null,
+            "tags": [],
+            "timestamp": null,
+            "body": "Beta body.",
+            "embedding": [
+              -0.01839594542980194,
+              0.01646614447236061,
+              0.08489909023046494,
+              0.008882164023816586
+            ],
+            "extra": null,
+            "created_at": "2026-11-19 11:50:39.265417",
+            "updated_at": "2026-11-19 11:50:39.265417",
+            "effective_at": "2026-11-19 11:50:39.265417",
+            "content_sig": "c354f3ef93d68a41a38581ecef9674f58064a70f7465d2d79e1b565eead75f10"
+          }
+        ],
+        "ancestry": [],
+        "siblings": [
+          {
+            "id": "beta",
+            "title": "Beta",
+            "type": "note"
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "op": "import_bundle",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "images-corrupt-and-title",
+      "params": {
+        "bundle_path": "parity/corpus/images-edge",
+        "mode": "omni"
+      },
+      "data": {
+        "duplicates": [],
+        "moved": [],
+        "delta": {
+          "changed_dirs": 0,
+          "queued": 0,
+          "actually_changed": 0
+        },
+        "concept_ids": [],
+        "images": {}
+      }
+    },
+    {
+      "scenario": "images-prune",
+      "params": {
+        "prune_missing": true
+      },
+      "data": {
+        "duplicates": [],
+        "moved": [],
+        "delta": {
+          "changed_dirs": 0,
+          "queued": 0,
+          "actually_changed": 0
+        },
+        "concept_ids": [],
+        "images": {}
+      }
+    }
+  ]
+}

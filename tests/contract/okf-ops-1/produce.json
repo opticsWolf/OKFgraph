@@ -1,0 +1,29 @@
+{
+  "op": "produce",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "produce",
+      "params": {
+        "source_type": "sqlite",
+        "source_path": "parity/fixtures/producers.sqlite",
+        "output_dir": "parity/out/produce-@RUNNER@",
+        "overwrite": true
+      },
+      "data": {
+        "producer": "sqlite",
+        "files": 4,
+        "root": "parity\\out\\produce-rust\\database",
+        "prefix": "database",
+        "lint": {
+          "dir": "parity\\out\\produce-rust",
+          "files": 4,
+          "errors": [],
+          "warnings": [],
+          "skipped_hidden": 0,
+          "clean": true
+        }
+      }
+    }
+  ]
+}

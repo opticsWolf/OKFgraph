@@ -1,0 +1,61 @@
+{
+  "op": "detach",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "detach-no-verify",
+      "params": {
+        "bundle_path": "parity/corpus/detach-@RUNNER@",
+        "verify": false
+      },
+      "data": {
+        "bundle": "parity/corpus/detach-rust",
+        "verified": false,
+        "mismatched": [],
+        "untracked": [],
+        "non_source_files": [],
+        "already_sourceless": 0,
+        "file_count": 2,
+        "provenance": {
+          "alias": "",
+          "path": "<root>/parity/corpus/detach-rust",
+          "file_count": 2,
+          "last_seen": 1795369005,
+          "detached_at": 1795369005
+        }
+      }
+    },
+    {
+      "scenario": "detach-refusal",
+      "params": {
+        "bundle_path": "parity/corpus/links",
+        "force": true
+      },
+      "data": {
+        "bundle": "parity/corpus/links",
+        "verified": true,
+        "mismatched": [],
+        "untracked": [
+          {
+            "path": "a.md",
+            "concept_id": "a"
+          },
+          {
+            "path": "b.md",
+            "concept_id": "b"
+          }
+        ],
+        "non_source_files": [],
+        "already_sourceless": 2,
+        "file_count": 2,
+        "provenance": {
+          "alias": "",
+          "path": "<root>/parity/corpus/links",
+          "file_count": 2,
+          "last_seen": 1795369016,
+          "detached_at": 1795369016
+        }
+      }
+    }
+  ]
+}

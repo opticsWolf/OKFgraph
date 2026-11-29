@@ -54,7 +54,9 @@ jobs:
           tool: cargo-deny
       - run: cargo deny check
       - name: Clippy (core, no optional engines)
-        run: cargo clippy -p okfgraph --no-default-features --features store,producer-sqlite --all-targets -- -D warnings
+        run: |
+          cargo clippy -p okfgraph --no-default-features --features store,producer-sqlite --all-targets -- -D warnings
+          cargo clippy -p okfgraph --no-default-features --features server --all-targets -- -D warnings
       - name: Check workspace
         run: cargo check --workspace --no-default-features
       - name: Rust tests and fuzz properties
@@ -71,6 +73,10 @@ jobs:
           cargo clippy -p okfgraph --no-default-features --all-targets -- -D warnings
           cargo test -p okfgraph --no-default-features --features client --lib
           python scripts/check_client_tree.py
+      # OKF-3: a recorded op-contract fixture changes only with a new major.
+      - name: Op contract fixtures
+        shell: bash
+        run: python scripts/check_contract_fixtures.py origin/main
 
   wheel:
     name: wheels (${{ matrix.os }})

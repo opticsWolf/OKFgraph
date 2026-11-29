@@ -1,0 +1,16 @@
+{
+  "op": "import_file",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "images-import",
+      "params": {
+        "file_path": "parity/corpus/images/blue-jay.md"
+      },
+      "data": {
+        "concept_id": "blue-jay",
+        "images": 1
+      }
+    }
+  ]
+}

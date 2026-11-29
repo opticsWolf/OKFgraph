@@ -1,0 +1,13 @@
+{
+  "op": "repair_links",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "links-repair",
+      "params": {},
+      "data": {
+        "repaired": 0
+      }
+    }
+  ]
+}

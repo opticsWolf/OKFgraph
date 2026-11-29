@@ -1,0 +1,120 @@
+{
+  "op": "get_by_id",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "yaml-block-and-nested",
+      "params": {
+        "concept_id": "alpha"
+      },
+      "data": {
+        "id": "alpha",
+        "type": "note",
+        "title": "YAML Advanced",
+        "description": "first line\nsecond line\n",
+        "resource": null,
+        "tags": [
+          "yaml",
+          "advanced"
+        ],
+        "timestamp": null,
+        "body": "Body.",
+        "effective_at": "2026-11-22 14:30:37.470920",
+        "updated_at": "2026-11-22 14:30:37.470920",
+        "created_at": "2026-11-22 14:30:37.470920",
+        "comment": "value",
+        "empty_list": [],
+        "empty_map": {},
+        "float": "Infinity",
+        "list": [
+          {
+            "name": "one",
+            "value": 2
+          }
+        ],
+        "nested": {
+          "a": {
+            "b": 1
+          }
+        },
+        "octal": "8"
+      }
+    },
+    {
+      "scenario": "sync",
+      "params": {
+        "concept_id": "database/tables/authors"
+      },
+      "data": {
+        "id": "database/tables/authors",
+        "type": "table",
+        "title": "Table authors",
+        "description": null,
+        "resource": null,
+        "tags": [],
+        "timestamp": null,
+        "body": "# Table authors\n\n## Schema\n\n| column | type | nullable | default | key |\n| --- | --- | --- | --- | --- |\n| `id` | INTEGER | yes | — | PK |\n| `name` | TEXT | no | — |  |\n| `country` | TEXT | yes | — |  |\n\n## Relationships\n\n- Referenced by `author_id.books`\n\n## Observations\n\n- `authors.country` is NULL in 50% of rows (1/2) — column may be deprecated or unpopulated.",
+        "effective_at": "2026-11-22 17:33:30.254005",
+        "updated_at": "2026-11-22 17:33:30.254005",
+        "created_at": "2026-11-22 17:33:30.254005",
+        "column_count": "3",
+        "composite_primary_key": [],
+        "database": "producers.sqlite",
+        "primary_key": "id",
+        "row_count": "2",
+        "table": "authors"
+      }
+    },
+    {
+      "scenario": "import-filter",
+      "params": {
+        "concept_id": "area1/alpha"
+      },
+      "data": {
+        "id": "area1/alpha",
+        "type": "note",
+        "title": "Alpha",
+        "description": null,
+        "resource": null,
+        "tags": [
+          "parity",
+          "keep"
+        ],
+        "timestamp": "2026-01-01 00:00:00",
+        "body": "Alpha is a badger parity filter matrix note. It links to [[beta]] and [[gamma]].\nThe badger parity filter matrix note repeats a stable sentence: the quick badger\ncrosses the graph twice. The quick badger crosses the graph twice.",
+        "effective_at": "2026-01-01 00:00:00",
+        "updated_at": "2026-11-22 14:23:14.936041",
+        "created_at": "2026-11-22 14:23:14.936041",
+        "owner": "team-a",
+        "status": "active",
+        "uid": "alpha"
+      }
+    },
+    {
+      "scenario": "ingest-thoughts-folder",
+      "params": {
+        "concept_id": "thoughts-folder/folder-thought"
+      },
+      "data": {
+        "id": "thoughts-folder/folder-thought",
+        "type": "thought",
+        "title": "Folder Thought",
+        "description": "Reasoning about folders",
+        "resource": null,
+        "tags": [
+          "thought",
+          "reasoning",
+          "folders"
+        ],
+        "timestamp": "2026-11-22 14:27:08.252664",
+        "body": "Folder materialization is deterministic.",
+        "effective_at": "2026-11-22 14:27:08.252664",
+        "updated_at": "2026-11-22 14:27:11.984305",
+        "created_at": "2026-11-22 14:27:11.984305",
+        "created": "2026-01-01T00:00:00",
+        "thought_type": "reasoning",
+        "topic": "folders"
+      }
+    }
+  ]
+}

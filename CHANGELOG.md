@@ -13,9 +13,36 @@ commit history, newest first.
   an HTTP client, with no LadybugDB, SQLite, ONNX Runtime, bobine, image
   codecs or axum. `scripts/check_client_tree.py` checks this in CI.
 - `client::OkfClient`: an async client (`at`, `connect`, `health`,
-  `call_raw`) and async `client::discover`, safe inside a tokio runtime.
+  `health_raw`, `call`, `call_raw`) and async `client::discover`, safe
+  inside a tokio runtime.
 - The `FEATURE_DISABLED` error code, with `fields.feature` and a remedy
   that names the feature to build with.
+- **A typed, versioned op contract, `okf-ops/1`** (OKF-3). `meta::contract`
+  has a params type for each of the 32 served ops (the trait `Op`) and typed
+  outputs where the shape is fixed (`SearchHit`, `Concept`, `DeleteResult`,
+  ...). Unset optional params are left out, so the server's defaults apply.
+  Each type keeps a flattened `rest` map for fields it does not type, so
+  nothing is dropped. `OkfClient::call(&params)` returns the typed output.
+- `tests/contract/okf-ops-1/`: one fixture per op, with real calls recorded
+  by the parity runner (`parity/tools/gen_contract_fixtures.py`). A test
+  round-trips every example through the types. CI fails when a fixture
+  changes without a new contract major (`scripts/check_contract_fixtures.py`).
+- `/health` also reports `contract`, `version`, `features` (the optional
+  engines in the build) and `op_catalog` (each op's `read`/`write` kind and
+  whether it can run as a job). `GET /ops` is unchanged.
+- `OkfClient::connect` checks the contract. An owner with another major, or
+  one with no contract (0.16 and older), is the new `CONTRACT_MISMATCH`
+  error, not `None`: it still holds the database.
+- `error::ErrorCategory` and `OkfError::category()`: a closed mapping from
+  each code to what it means for the caller (`not_found`, `invalid_params`,
+  `space_mismatch`, `locked`, `busy`, `feature_disabled`, `unavailable`,
+  `refused`, `cancelled`, `io`, `outcome`, `internal`). The wire envelope is
+  unchanged: `remedy` is the fix and `fields` the details.
+
+### Fixed
+
+- The `server` feature without `mcp` compiles again. The `mcp` cfg sat on
+  the wrong line of `http_router`. CI now checks `server` on its own.
 
 ### Changed
 

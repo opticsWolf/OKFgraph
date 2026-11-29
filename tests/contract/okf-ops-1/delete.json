@@ -1,0 +1,21 @@
+{
+  "op": "delete",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "delete-file-backed",
+      "params": {
+        "concept_id": "alpha",
+        "remove_file": true
+      },
+      "data": {
+        "concept_id": "alpha",
+        "deleted": true,
+        "recoverable_until": "2026-11-23T18:36:21.111574",
+        "trashed_files": [
+          "<root>/parity/corpus/delete-shared/.okf-trash/20261122T183621/alpha.md"
+        ]
+      }
+    }
+  ]
+}

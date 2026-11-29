@@ -1,0 +1,33 @@
+{
+  "op": "update",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "update-supersede",
+      "params": {
+        "concept_id": "alpha",
+        "title": "Alpha Updated",
+        "add_tags": [
+          "revised"
+        ],
+        "remove_tags": [
+          "minimal"
+        ],
+        "extra": {
+          "owner": "parity",
+          "stale": "drop"
+        }
+      },
+      "data": {
+        "concept_id": "alpha",
+        "path": "<root>/parity/corpus/update-rust/alpha.md",
+        "changed": [
+          "title",
+          "tags",
+          "owner",
+          "stale"
+        ]
+      }
+    }
+  ]
+}

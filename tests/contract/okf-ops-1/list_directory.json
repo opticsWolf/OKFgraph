@@ -1,0 +1,34 @@
+{
+  "op": "list_directory",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "frontmatter-null-frontmatter-id",
+      "params": {
+        "directory_id": ""
+      },
+      "data": [
+        {
+          "id": "empty-id",
+          "type": "note",
+          "title": "Empty Id"
+        },
+        {
+          "id": "False",
+          "type": "note",
+          "title": "False Id"
+        },
+        {
+          "id": "null-id",
+          "type": "note",
+          "title": "Null Id"
+        },
+        {
+          "id": "0",
+          "type": "note",
+          "title": "Zero Id"
+        }
+      ]
+    }
+  ]
+}

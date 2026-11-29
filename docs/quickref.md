@@ -82,6 +82,10 @@ print(serve_file_for("graph.db"))
 ```
 
 HTTP: `GET /health`, `GET /ops`, `POST /ops/<op>`, `/jobs`, `/mcp`.
+`/health` names the op contract (`contract: "okf-ops/1"`), the crate
+`version`, the build's optional `features` and an `op_catalog` (each op's
+`read`/`write` kind and whether it can run as a job). A client accepts an
+owner with the same contract major (0.17).
 Jobs are in-memory and non-durable, and only `reembed` is job-capable
 (`JOB_OPS`). A reembed job claims the active slot before it is queued; every
 HTTP op, job and MCP tool shares one owner lock. Discovery file:
@@ -135,7 +139,8 @@ Closed set shared with Python 0.15:
   `PRECISION_PIN_MISMATCH`, `SPACE_PIN_MISMATCH`, `IMAGE_PIN_MISMATCH`,
   `VISION_INCOMPATIBLE`, `EXTERNAL_UNAVAILABLE`, `CONVERSION_FAILED`,
   `NO_ORT_RUNTIME`, `EMBROIDER_TOO_OLD`, `REEMBED_IN_PROGRESS`,
-  `FEATURE_DISABLED` (0.17: the build left out a feature the op needs), `INTERNAL`
+  `FEATURE_DISABLED` (0.17: the build left out a feature the op needs),
+  `CONTRACT_MISMATCH` (0.17: the database's owner speaks another op contract), `INTERNAL`
 - Outcome: `DOCTOR_FINDINGS`, `LINT_ERRORS`, `DIFF_DIFFERENT`
 
 Unknown codes normalize to `INTERNAL`. Empty Python `fields` are `null`.

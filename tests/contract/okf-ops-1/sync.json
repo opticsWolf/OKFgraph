@@ -1,0 +1,30 @@
+{
+  "op": "sync",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "sync",
+      "params": {
+        "producer": "sqlite",
+        "source": "parity/fixtures/producers.sqlite",
+        "output_dir": "parity/out/sync-bundle"
+      },
+      "data": {
+        "producer": "sqlite",
+        "cursor": "4d7b0302397beed564c19bb8d47906788d8041cf580923851fae31efdb50ab84",
+        "written": [
+          "parity\\out\\sync-bundle\\database\\tables\\authors.md",
+          "parity\\out\\sync-bundle\\database\\tables\\books.md",
+          "parity\\out\\sync-bundle\\database\\tables\\notes.md",
+          "parity\\out\\sync-bundle\\database\\overview.md"
+        ],
+        "concept_ids": [
+          "database/tables/authors",
+          "database/tables/books",
+          "database/tables/notes",
+          "database/overview"
+        ]
+      }
+    }
+  ]
+}

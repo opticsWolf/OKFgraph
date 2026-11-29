@@ -1,0 +1,19 @@
+{
+  "op": "supersede",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "update-supersede",
+      "params": {
+        "old_id": "beta",
+        "new_id": "alpha"
+      },
+      "data": {
+        "old": "beta",
+        "new": "alpha",
+        "old_path": "<root>/parity/corpus/update-rust/beta.md",
+        "new_path": "<root>/parity/corpus/update-rust/alpha.md"
+      }
+    }
+  ]
+}

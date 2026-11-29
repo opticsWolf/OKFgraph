@@ -81,8 +81,7 @@ struct JobManager {
 const KEEP_TERMINAL: usize = 64;
 const RETIRE_AFTER_SECS: u64 = 3600;
 
-/// Python's `JOB_OPS`: only `reembed` may be submitted as a background job.
-pub const JOB_OPS: &[&str] = &["reembed"];
+pub use crate::meta::ops::JOB_OPS;
 
 impl JobManager {
     fn new_id(&self) -> String {
@@ -465,6 +464,11 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "pid": std::process::id(),
         "ops": OP_NAMES,
         "lanes": state.router.lanes().unwrap_or(Value::Null),
+        // OKF-3: what a client checks before it calls anything.
+        "contract": crate::meta::ops::CONTRACT,
+        "version": env!("CARGO_PKG_VERSION"),
+        "features": crate::meta::ops::build_features(),
+        "op_catalog": crate::meta::ops::op_catalog(),
     });
     Json(serde_json::to_value(Envelope::success("health", data)).expect("envelope"))
 }
@@ -662,8 +666,8 @@ async fn call_op(
 }
 
 pub fn http_router(router: Arc<Router>, settings: Settings) -> AxumRouter {
-    #[cfg(feature = "mcp")]
     let op_lock = Arc::new(Mutex::new(()));
+    #[cfg(feature = "mcp")]
     let mcp = crate::mcp::McpHttpService::new(
         Arc::clone(&router) as Arc<dyn crate::ops::OpClient>,
         settings.clone(),
@@ -898,6 +902,106 @@ mod tests {
         let response = String::from_utf8(response).unwrap();
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.contains("\"op\":\"health\""), "{response}");
+        server.abort();
+    }
+
+    /// OKF-3/4: the async client calls typed ops on a live server, in tokio.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_async_client_speaks_the_typed_contract() {
+        use crate::client::OkfClient;
+        use crate::meta::contract::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("graph.db");
+        std::fs::copy("parity/fixtures/oracle-v10.db", &db).unwrap();
+        let settings = Settings {
+            db_path: db.to_string_lossy().into_owned(),
+            ..Settings::default()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = http_router(Arc::new(Router::open(&settings).unwrap()), settings);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = OkfClient::at(&url).unwrap();
+
+        let health = client.health().await.unwrap();
+        assert_eq!(health.contract.as_deref(), Some(crate::meta::ops::CONTRACT));
+        assert_eq!(health.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(health.pid, Some(std::process::id()));
+        assert_eq!(health.op_catalog, crate::meta::ops::op_catalog());
+        assert_eq!(health.features, crate::meta::ops::build_features());
+
+        let alpha = client
+            .call(&GetByIdParams {
+                concept_id: "alpha".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .expect("alpha exists");
+        assert_eq!(alpha.id, "alpha");
+        let missing = client
+            .call(&GetByIdParams {
+                concept_id: "no-such-id".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(missing.is_none());
+        let walked = client
+            .call(&TraverseParams {
+                start_id: "alpha".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(walked.iter().all(|c| !c.id.is_empty()));
+        client
+            .call(&ReadParams {
+                concept_id: "alpha".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        client.call(&PinInfoParams::default()).await.unwrap();
+        client.call(&ListDirectoryParams::default()).await.unwrap();
+
+        let deleted = client
+            .call(&DeleteParams {
+                concept_id: "alpha".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            (deleted.concept_id.as_str(), deleted.deleted),
+            ("alpha", true)
+        );
+        let listed = client.call(&ListDeletedParams::default()).await.unwrap();
+        assert!(listed.iter().any(|e| e.concept_id == "alpha"));
+        let recovered = client
+            .call(&RecoverDeletedParams {
+                concept_id: "alpha".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(recovered.recovered);
+
+        let err = client
+            .call(&GetImageParams {
+                asset_id: "no-such-asset".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.category(),
+            crate::error::ErrorCategory::NotFound,
+            "{err:?}"
+        );
         server.abort();
     }
 

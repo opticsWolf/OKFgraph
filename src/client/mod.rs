@@ -12,7 +12,8 @@
 pub mod blocking;
 
 use crate::error::{OkfError, Result};
-use crate::meta::ops::is_op;
+use crate::meta::contract::{Health, Op};
+use crate::meta::ops::{contract_compatible, is_op, CONTRACT};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -119,23 +120,59 @@ impl OkfClient {
         Ok(Self { base, http })
     }
 
-    /// The live owner of `db_path`, or `None` when no daemon serves it.
+    /// The live owner of `db_path`, `Ok(None)` when no daemon serves it.
     ///
     /// The discovery record is trusted only when `/health` answers for the
     /// same database, which also covers a stale record whose pid was reused.
-    pub async fn connect(db_path: &str, timeout: Duration) -> Option<Self> {
-        let client = Self::with_timeout(&record_url(db_path)?, timeout).ok()?;
-        let health = client.health().await.ok()?;
-        serves(&health, db_path).then_some(client)
+    /// An owner that speaks another op contract (or none: okfgraph 0.16 and
+    /// older) is `CONTRACT_MISMATCH`, not `None`: it still holds the
+    /// database, so starting a second owner would only meet its lock.
+    pub async fn connect(db_path: &str, timeout: Duration) -> Result<Option<Self>> {
+        let Some(url) = record_url(db_path) else {
+            return Ok(None);
+        };
+        let Ok(client) = Self::with_timeout(&url, timeout) else {
+            return Ok(None);
+        };
+        let Ok(health) = client.health_raw().await else {
+            return Ok(None);
+        };
+        if !serves(&health, db_path) {
+            return Ok(None);
+        }
+        check_contract(&health)?;
+        Ok(Some(client))
     }
 
     pub fn url(&self) -> &str {
         &self.base
     }
 
-    /// `GET /health`.
-    pub async fn health(&self) -> Result<Value> {
+    /// `GET /health`, typed: owner, contract, version, features, op catalog.
+    pub async fn health(&self) -> Result<Health> {
+        let data = self.health_raw().await?;
+        decode(data, "health")
+    }
+
+    /// `GET /health` as the server sent it.
+    pub async fn health_raw(&self) -> Result<Value> {
         self.request(reqwest::Method::GET, "/health", None).await
+    }
+
+    /// `POST /ops/{op}` with typed params; the op's typed `data` or its error.
+    pub async fn call<P: Op>(&self, params: &P) -> Result<P::Output> {
+        let body = match serde_json::to_value(params) {
+            Ok(Value::Object(map)) => map,
+            Ok(other) => {
+                return Err(OkfError::internal(
+                    format!("params for {} must be an object, got {other}", P::NAME),
+                    "serde_json",
+                ))
+            }
+            Err(err) => return Err(OkfError::internal(err.to_string(), "serde_json")),
+        };
+        let data = self.call_raw(P::NAME, &body).await?;
+        decode(data, P::NAME)
     }
 
     /// `POST /ops/{op}` with untyped params; the op's `data` or its error.
@@ -172,8 +209,49 @@ impl OkfClient {
 }
 
 /// The async counterpart of [`blocking::discover`]: the URL of a live owner.
+///
+/// Like the blocking one it does not check the op contract; use
+/// [`OkfClient::connect`] to get a client that has.
 pub async fn discover(db_path: &str, timeout: Duration) -> Option<String> {
-    OkfClient::connect(db_path, timeout).await.map(|c| c.base)
+    let client = OkfClient::with_timeout(&record_url(db_path)?, timeout).ok()?;
+    let health = client.health_raw().await.ok()?;
+    serves(&health, db_path).then_some(client.base)
+}
+
+/// Read an op's `data` into its typed output.
+///
+/// A failure means the server answered outside the contract this client
+/// speaks (both claim the same major), so it is a bug, not a user error.
+fn decode<T: serde::de::DeserializeOwned>(data: Value, op: &str) -> Result<T> {
+    serde_json::from_value(data).map_err(|err| {
+        OkfError::internal(
+            format!("the server's answer to {op} does not match {CONTRACT}: {err}"),
+            "serde_json",
+        )
+        .op(op)
+        .remedy("report this with both okfgraph versions (okf --version and the daemon's /health)")
+    })
+}
+
+/// Refuse an owner whose op contract has another major version.
+fn check_contract(health: &Value) -> Result<()> {
+    let contract = health.get("contract").and_then(Value::as_str);
+    if contract.is_some_and(contract_compatible) {
+        return Ok(());
+    }
+    let seen = contract.unwrap_or("no contract (okfgraph 0.16 or older)");
+    Err(OkfError::new(
+        "CONTRACT_MISMATCH",
+        format!(
+            "the okf serve that owns this database speaks {seen}; this client speaks {CONTRACT}"
+        ),
+    )
+    .field(
+        "contract",
+        contract.map_or(Value::Null, |c| Value::String(c.into())),
+    )
+    .field("expected", Value::String(CONTRACT.into()))
+    .remedy("stop that okf serve and start one from an okfgraph with the same op contract major"))
 }
 
 #[cfg(test)]
@@ -270,5 +348,142 @@ mod tests {
         )
         .unwrap();
         assert_eq!(block_on(discover(&db, Duration::from_secs(2))), Some(url));
+    }
+
+    /// Like [`answer_once`], and hands back the request the server got.
+    fn answer_once_seeing(body: String) -> (String, std::sync::mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            // Read the head, then exactly Content-Length bytes of body.
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                request.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&request).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + len || n == 0 {
+                        break;
+                    }
+                }
+            }
+            tx.send(String::from_utf8_lossy(&request).to_string())
+                .unwrap();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        (url, rx)
+    }
+
+    #[test]
+    fn a_typed_call_sends_only_set_params_and_reads_typed_data() {
+        use crate::meta::contract::{DeleteParams, SearchParams};
+        let (url, seen) = answer_once_seeing(
+            r#"{"ok": true, "op": "search", "data": [{"id": "alpha", "title": "Alpha", "relevance_score": 0.5, "hub_score": 1.0}]}"#.into(),
+        );
+        let client = OkfClient::at(&url).unwrap();
+        let params = SearchParams {
+            query: "retrieval".into(),
+            limit: Some(3),
+            ..Default::default()
+        };
+        let hits = block_on(client.call(&params)).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id.as_deref(), Some("alpha"));
+        assert_eq!(hits[0].relevance_score, Some(0.5));
+        assert_eq!(
+            hits[0].rest["hub_score"],
+            serde_json::json!(1.0),
+            "untyped fields are kept"
+        );
+        let request = seen.recv().unwrap();
+        assert!(request.starts_with("POST /ops/search "), "{request}");
+        let body = &request[request.find("\r\n\r\n").unwrap() + 4..];
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body, serde_json::json!({"query": "retrieval", "limit": 3}));
+
+        // An answer outside the contract is a clear internal error.
+        let url = answer_once(r#"{"ok": true, "op": "delete", "data": {"deleted": "yes"}}"#.into());
+        let client = OkfClient::at(&url).unwrap();
+        let err = block_on(client.call(&DeleteParams {
+            concept_id: "a".into(),
+            ..Default::default()
+        }))
+        .unwrap_err();
+        assert_eq!(err.code, "INTERNAL");
+        assert!(err.message.contains("okf-ops/1"), "{}", err.message);
+    }
+
+    #[test]
+    fn health_is_typed() {
+        let url = answer_once(
+            serde_json::json!({"ok": true, "op": "health", "data": {
+                "db_path": "g.db", "pid": 7, "ops": ["search"], "contract": "okf-ops/1",
+                "version": "0.17.0", "features": ["embed"],
+                "op_catalog": [{"name": "search", "kind": "read", "job": false}],
+                "lanes": null, "created": false
+            }})
+            .to_string(),
+        );
+        let health = block_on(OkfClient::at(&url).unwrap().health()).unwrap();
+        assert_eq!(health.contract.as_deref(), Some("okf-ops/1"));
+        assert_eq!(health.pid, Some(7));
+        assert_eq!(health.op_catalog[0].kind, crate::meta::ops::OpKind::Read);
+        assert!(health.rest.is_empty(), "{:?}", health.rest);
+    }
+
+    /// Point `db`'s discovery record at a server answering `health_data`.
+    fn owner_answering(db: &str, health_data: Value) {
+        let url = answer_once(serde_json::json!({"ok": true, "data": health_data}).to_string());
+        std::fs::write(
+            discovery_file(db),
+            serde_json::json!({"url": url, "pid": 1}).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn connect_checks_the_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("graph.db");
+        std::fs::write(&db, b"").unwrap();
+        let db = db.to_str().unwrap().to_string();
+        let t = Duration::from_secs(2);
+
+        assert!(
+            block_on(OkfClient::connect(&db, t)).unwrap().is_none(),
+            "no record"
+        );
+
+        owner_answering(
+            &db,
+            serde_json::json!({"db_path": &db, "contract": CONTRACT}),
+        );
+        assert!(block_on(OkfClient::connect(&db, t)).unwrap().is_some());
+
+        for contract in [Value::Null, Value::String("okf-ops/2".into())] {
+            owner_answering(
+                &db,
+                serde_json::json!({"db_path": &db, "contract": contract}),
+            );
+            let err = block_on(OkfClient::connect(&db, t)).unwrap_err();
+            assert_eq!(err.code, "CONTRACT_MISMATCH");
+            assert_eq!(err.fields["contract"], contract);
+            assert!(err.remedy.is_some());
+        }
     }
 }

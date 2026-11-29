@@ -1,0 +1,20 @@
+{
+  "op": "get_image",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "images-import-vision",
+      "params": {
+        "asset_id": "img_fb41f34d-7890-5a19-90aa-f3a50e79afa8"
+      },
+      "data": {
+        "id": "img_fb41f34d-7890-5a19-90aa-f3a50e79afa8",
+        "file_name": "red-fox.png",
+        "mime_type": "image/png",
+        "alt_text": "red fox",
+        "embed_route": "vision-onnx",
+        "data": "iVBORw0KGgoAAAANSUhEUgAAACAAAAAYCAIAAAAUMWhjAAAANElEQVR4nGPc56bLQEvARFPTGUYtIAKMxgFBMBpEBMFoEBEEo0FEEIwGEUEwGkQEAc2DCAC3xAFhDmunNwAAAABJRU5ErkJggg=="
+      }
+    }
+  ]
+}

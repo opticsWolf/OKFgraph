@@ -1,0 +1,25 @@
+{
+  "op": "import_files",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "import-minimal",
+      "params": {
+        "paths": [
+          "parity/corpus/minimal/alpha.md",
+          "parity/corpus/minimal/beta.md"
+        ]
+      },
+      "data": {
+        "concept_ids": [
+          "alpha",
+          "beta"
+        ],
+        "images": {
+          "alpha": 0,
+          "beta": 0
+        }
+      }
+    }
+  ]
+}

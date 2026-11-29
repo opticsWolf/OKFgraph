@@ -1,0 +1,41 @@
+{
+  "op": "export_bundle",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "export-filter",
+      "params": {
+        "output_dir": "parity/out/export-filtered-tree-@RUNNER@",
+        "directory_id": "area1",
+        "concept_type": "note",
+        "tags": [
+          "keep"
+        ]
+      },
+      "data": {
+        "output_dir": "parity\\out\\export-filtered-tree-rust",
+        "concept_ids": [
+          "area1/alpha",
+          "area1/beta"
+        ],
+        "flavor": "okf"
+      }
+    },
+    {
+      "scenario": "export-existing-links",
+      "params": {
+        "output_dir": "parity/out/export-existing-links-@RUNNER@",
+        "flavor": "okf"
+      },
+      "data": {
+        "output_dir": "parity\\out\\export-existing-links-rust",
+        "concept_ids": [
+          "alpha",
+          "dir/beta",
+          "gamma"
+        ],
+        "flavor": "okf"
+      }
+    }
+  ]
+}

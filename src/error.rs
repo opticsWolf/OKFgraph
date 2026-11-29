@@ -50,6 +50,8 @@ pub const STATE_CODES: &[&str] = &[
     // 0.17: an op this build was compiled without (`producer-sqlite`, ...).
     // The remedy names the feature to build with.
     "FEATURE_DISABLED",
+    // 0.17: the owner of a database speaks another op contract major.
+    "CONTRACT_MISMATCH",
     "INTERNAL",
 ];
 
@@ -64,6 +66,69 @@ pub fn feature_disabled(feature: &str, op: &str) -> OkfError {
     .remedy(format!(
         "use an okf built with the default features, or build it with --features {feature}"
     ))
+}
+
+/// What a failure means for a caller that acts on it (op contract `okf-ops/1`).
+///
+/// [`ErrorKind`] is the Python class split (exit codes); this is the finer,
+/// closed set a client like Silk branches on. It is a function of the code,
+/// so the wire envelope stays Python 0.15's `{code, message, fields, remedy}`
+/// and every client derives the category from the same table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCategory {
+    /// The concept, asset or file does not exist.
+    NotFound,
+    /// The request itself is wrong: a bad or missing param, a bad config.
+    InvalidParams,
+    /// The graph is pinned to another model, precision, width or space.
+    SpaceMismatch,
+    /// Another process holds the database or its write lock.
+    Locked,
+    /// A re-embed or another long write is already running.
+    Busy,
+    /// This build was compiled without what the op needs.
+    FeatureDisabled,
+    /// A runtime, lane or daemon the op needs is missing or incompatible.
+    Unavailable,
+    /// The op is refused in the graph's current state (detached, purge guard).
+    Refused,
+    /// The caller cancelled the op or its job.
+    Cancelled,
+    /// A source could not be read or converted.
+    Io,
+    /// The op ran and reports findings (doctor, lint, diff).
+    Outcome,
+    /// A bug or an unexpected failure.
+    Internal,
+}
+
+/// The category of a known code, `None` for a code outside the closed set.
+pub fn category_of(code: &str) -> Option<ErrorCategory> {
+    use ErrorCategory::*;
+    Some(match code {
+        "UNKNOWN_CONCEPT" | "UNKNOWN_ASSET" | "FILE_NOT_FOUND" | "NOT_RECOVERABLE" => NotFound,
+        "BAD_VALUE" | "MISSING_PARAM" | "CONFIG_INVALID" => InvalidParams,
+        "DIM_MISMATCH"
+        | "MODEL_PIN_MISMATCH"
+        | "PRECISION_PIN_MISMATCH"
+        | "SPACE_PIN_MISMATCH"
+        | "IMAGE_PIN_MISMATCH"
+        | "VISION_INCOMPATIBLE" => SpaceMismatch,
+        "WRITE_LOCK_TIMEOUT" | "DB_LOCKED" => Locked,
+        "REEMBED_IN_PROGRESS" => Busy,
+        "FEATURE_DISABLED" => FeatureDisabled,
+        "SEARCH_UNAVAILABLE"
+        | "EXTERNAL_UNAVAILABLE"
+        | "NO_ORT_RUNTIME"
+        | "EMBROIDER_TOO_OLD"
+        | "CONTRACT_MISMATCH" => Unavailable,
+        "DETACHED" | "DETACH_REFUSED" | "PURGE_REFUSED_ABSENT_ROOT" => Refused,
+        "CONVERSION_FAILED" => Io,
+        "DOCTOR_FINDINGS" | "LINT_ERRORS" | "DIFF_DIFFERENT" => Outcome,
+        "INTERNAL" => Internal,
+        _ => return None,
+    })
 }
 
 pub fn error_kind(code: &str) -> Option<ErrorKind> {
@@ -191,6 +256,11 @@ impl OkfError {
         error_kind(&self.code).unwrap_or(ErrorKind::State)
     }
 
+    /// What this failure means for the caller ([`ErrorCategory`]).
+    pub fn category(&self) -> ErrorCategory {
+        category_of(&self.code).unwrap_or(ErrorCategory::Internal)
+    }
+
     pub fn exit_code(&self) -> i32 {
         match self.kind() {
             ErrorKind::Usage => 2,
@@ -315,6 +385,26 @@ mod tests {
         assert_eq!(
             json,
             r#"{"ok":true,"op":"read","data":{"id":"alpha"},"warnings":[],"error":null}"#
+        );
+    }
+
+    #[test]
+    fn every_code_has_a_category() {
+        for code in USAGE_CODES.iter().chain(STATE_CODES).chain(OUTCOME_CODES) {
+            assert!(category_of(code).is_some(), "{code} needs a category");
+        }
+        assert_eq!(category_of("NOT_A_CODE"), None);
+        let err: OkfError =
+            serde_json::from_value(serde_json::json!({"code": "NOT_A_CODE", "message": "x"}))
+                .unwrap();
+        assert_eq!(err.category(), ErrorCategory::Internal);
+        assert_eq!(
+            OkfError::new("DB_LOCKED", "held").category(),
+            ErrorCategory::Locked
+        );
+        assert_eq!(
+            serde_json::to_value(ErrorCategory::InvalidParams).unwrap(),
+            Value::String("invalid_params".into())
         );
     }
 }

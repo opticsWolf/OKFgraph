@@ -1,0 +1,162 @@
+{
+  "op": "doctor",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "doctor-params",
+      "params": {
+        "fix": true,
+        "stale_days": 10
+      },
+      "data": {
+        "report": {
+          "concepts": 2,
+          "detached": null,
+          "findings": [
+            {
+              "path": "alpha",
+              "severity": "warn",
+              "rule": "stale",
+              "message": "timestamp 2024-01-02 03:04:05 is 1055 days old"
+            },
+            {
+              "path": "beta",
+              "severity": "warn",
+              "rule": "stale",
+              "message": "timestamp 2024-01-02 03:04:05 is 1055 days old"
+            }
+          ],
+          "info": [
+            {
+              "rule": "hub_concentration",
+              "message": "'beta' has 1 incoming link(s)"
+            },
+            {
+              "rule": "search_index",
+              "message": "index Chunk.chunk_embedding: HNSW (embedding; cosine, dim 3)"
+            },
+            {
+              "rule": "search_index",
+              "message": "index Chunk.chunk_fts: FTS (chunk_text)"
+            },
+            {
+              "rule": "search_index",
+              "message": "index Concept.concept_embedding: HNSW (embedding; cosine, dim 3)"
+            },
+            {
+              "rule": "search_index",
+              "message": "index Concept.concept_fts: FTS (title, description, body)"
+            },
+            {
+              "rule": "search_index",
+              "message": "index ImageAsset.image_omni_idx: HNSW (embedding; cosine, dim 3)"
+            },
+            {
+              "rule": "image_routes",
+              "message": "image assets: caption=1; image model=google/embeddinggemma-2 precision=(unpinned)"
+            },
+            {
+              "rule": "embed_lane",
+              "message": "google/embeddinggemma-2 via in-process (identity=in-process)"
+            },
+            {
+              "rule": "rerank_lane",
+              "message": "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1 via in-process (identity=in-process)"
+            },
+            {
+              "rule": "image_lane",
+              "message": "google/embeddinggemma-2-vision via in-process (identity=in-process)"
+            }
+          ],
+          "roots": [],
+          "score": 98,
+          "summary": {
+            "stale": 2
+          }
+        },
+        "fixed": {
+          "repaired_links": 0,
+          "normalized_timestamps": 0,
+          "skipped_reviewed": [],
+          "cleared_orphan_hashes": 1,
+          "cleared_dir_hashes": 1
+        }
+      }
+    },
+    {
+      "scenario": "doctor-params",
+      "params": {
+        "stale_days": 365,
+        "cache_dir": "parity/out"
+      },
+      "data": {
+        "report": {
+          "concepts": 2,
+          "detached": null,
+          "findings": [
+            {
+              "path": "alpha",
+              "severity": "warn",
+              "rule": "stale",
+              "message": "timestamp 2024-01-02 03:04:05 is 1055 days old"
+            },
+            {
+              "path": "beta",
+              "severity": "warn",
+              "rule": "stale",
+              "message": "timestamp 2024-01-02 03:04:05 is 1055 days old"
+            }
+          ],
+          "info": [
+            {
+              "rule": "hub_concentration",
+              "message": "'beta' has 1 incoming link(s)"
+            },
+            {
+              "rule": "search_index",
+              "message": "index Chunk.chunk_embedding: HNSW (embedding; cosine, dim 3)"
+            },
+            {
+              "rule": "search_index",
+              "message": "index Chunk.chunk_fts: FTS (chunk_text)"
+            },
+            {
+              "rule": "search_index",
+              "message": "index Concept.concept_embedding: HNSW (embedding; cosine, dim 3)"
+            },
+            {
+              "rule": "search_index",
+              "message": "index Concept.concept_fts: FTS (title, description, body)"
+            },
+            {
+              "rule": "search_index",
+              "message": "index ImageAsset.image_omni_idx: HNSW (embedding; cosine, dim 3)"
+            },
+            {
+              "rule": "image_routes",
+              "message": "image assets: caption=1; image model=google/embeddinggemma-2 precision=(unpinned)"
+            },
+            {
+              "rule": "embed_lane",
+              "message": "google/embeddinggemma-2 via in-process (identity=in-process)"
+            },
+            {
+              "rule": "rerank_lane",
+              "message": "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1 via in-process (identity=in-process)"
+            },
+            {
+              "rule": "image_lane",
+              "message": "google/embeddinggemma-2-vision via in-process (identity=in-process)"
+            }
+          ],
+          "roots": [],
+          "score": 98,
+          "summary": {
+            "stale": 2
+          }
+        },
+        "fixed": null
+      }
+    }
+  ]
+}

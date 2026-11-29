@@ -1,0 +1,25 @@
+{
+  "op": "diff",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "diff",
+      "params": {
+        "old": "parity/corpus/minimal",
+        "new": "parity/corpus/minimal"
+      },
+      "data": {
+        "added": [],
+        "removed": [],
+        "changed": [],
+        "retitled": [],
+        "retyped": [],
+        "edges_added": [],
+        "edges_removed": [],
+        "broken_new": [],
+        "broken_fixed": [],
+        "identical": true
+      }
+    }
+  ]
+}

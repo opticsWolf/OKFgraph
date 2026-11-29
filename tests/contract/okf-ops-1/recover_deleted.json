@@ -1,0 +1,19 @@
+{
+  "op": "recover_deleted",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "delete-file-backed",
+      "params": {
+        "concept_id": "alpha"
+      },
+      "data": {
+        "concept_id": "alpha",
+        "recovered": true,
+        "restored_files": [
+          "<root>/parity/corpus/delete-shared/alpha.md"
+        ]
+      }
+    }
+  ]
+}

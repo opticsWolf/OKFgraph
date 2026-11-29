@@ -1,0 +1,46 @@
+{
+  "op": "list_broken_links",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "links-code-encoding-ambiguity",
+      "params": {},
+      "data": [
+        {
+          "source": "alpha",
+          "target": "../beta",
+          "timestamp": "2026-11-22 14:27:35.189918",
+          "kind": "mention",
+          "reason": "missing",
+          "id": "alpha→../beta",
+          "raw": "dir/../../beta.md",
+          "candidates": []
+        },
+        {
+          "source": "alpha",
+          "target": "../outside",
+          "timestamp": "2026-11-22 14:27:35.189918",
+          "kind": "mention",
+          "reason": "missing",
+          "id": "alpha→../outside",
+          "raw": "../outside.md",
+          "candidates": []
+        },
+        {
+          "source": "alpha",
+          "target": "Duplicate",
+          "timestamp": "2026-11-22 14:27:35.189918",
+          "kind": "mention",
+          "reason": "ambiguous",
+          "id": "alpha→Duplicate",
+          "raw": "Duplicate",
+          "candidates": [
+            "dup1",
+            "dup2",
+            "dup3"
+          ]
+        }
+      ]
+    }
+  ]
+}

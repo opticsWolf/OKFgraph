@@ -3,6 +3,7 @@
 use std::path::Path;
 
 pub mod crash;
+#[cfg(feature = "store")]
 pub mod extensions;
 
 /// Python 0.15 `is_concept_file`: one choke point for import, detach, lint,

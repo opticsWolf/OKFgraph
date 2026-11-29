@@ -23,14 +23,17 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 toml = "0.9"
 thiserror = "2"
-lbug = "=0.22.1"
 time = { version = "0.3", features = ["formatting", "parsing", "macros", "serde", "local-offset"] }
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4", "v5"] }
-rusqlite = { version = "0.41", features = ["bundled"] }
-fd-lock = "4"
-self_cell = "1"
 base64 = "0.22"
+# The graph database (`store`) and the SQLite source producer
+# (`producer-sqlite`): C++ and a bundled SQLite, so neither is in a
+# client-only build (0.17, OKF-1).
+lbug = { version = "=0.22.1", optional = true }
+fd-lock = { version = "4", optional = true }
+self_cell = { version = "1", optional = true }
+rusqlite = { version = "0.41", optional = true, features = ["bundled"] }
 url = "2"
 libloading = "0.8"
 tracing = "0.1"
@@ -45,19 +48,32 @@ image = { version = "=0.25.10", optional = true, default-features = false, featu
 bobine = { version = "=0.10.0", optional = true }
 # 0.11 enables every engine by default; keep the 0.16 engine set explicitly.
 mordant = { version = "=0.11.0", default-features = false, features = ["std", "html-entities", "chunker", "linter", "meta", "math", "footnotes", "emoji"] }
-reqwest = { version = "0.12", optional = true, default-features = false, features = ["json", "rustls-tls", "blocking"] }
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["json", "rustls-tls"] }
 clap = { version = "4", optional = true, features = ["derive"] }
 axum = { version = "0.8", optional = true, default-features = false, features = ["json", "query", "tokio", "http1"] }
 tokio = { version = "1", optional = true, features = ["rt-multi-thread", "macros", "net", "signal"] }
 rmcp = { version = "=3.11.0", optional = true, features = ["server", "transport-io", "transport-async-rw", "transport-streamable-http-server", "macros"] }
 
 [features]
-default = ["embed", "external", "vision"]
+# The same build as 0.16 for `cargo install` and CLI users.
+default = ["store", "producer-sqlite", "embed", "external", "vision"]
+# Settings, model and space-pin metadata, the op vocabulary, errors.
+# Always compiled; the feature names the layer for dependents.
+meta = []
+# The async HTTP client and discovery, for a process that talks to
+# `okf serve` and never opens a graph itself (Weave/Silk).
+client = ["meta", "dep:reqwest"]
+# Today's blocking `OpHttpClient`, for the CLI and the Python bindings.
+client-blocking = ["client", "reqwest/blocking"]
+# The graph database and everything that opens it.
+store = ["meta", "dep:lbug", "dep:fd-lock", "dep:self_cell"]
+# `okf produce --from sqlite` and `sync`: the only rusqlite user.
+producer-sqlite = ["store", "dep:rusqlite"]
 embed = ["dep:embroider", "dep:ort"]
-external = ["dep:reqwest"]
+external = ["dep:reqwest", "reqwest/blocking"]
 vision = ["embed", "dep:image"]
-cli = ["dep:clap", "dep:tokio"]
-server = ["dep:axum", "dep:tokio"]
+cli = ["store", "client-blocking", "dep:clap", "dep:tokio"]
+server = ["store", "client-blocking", "dep:axum", "dep:tokio"]
 mcp = ["dep:rmcp", "server", "cli", "external"]
 pdf = ["dep:bobine"]
 
@@ -68,6 +84,8 @@ insta = "1"
 proptest = "1"
 criterion = "0.5"
 sysinfo = "0.31"
+# The async client's tests drive it on a current-thread runtime.
+tokio = { version = "1", features = ["rt", "macros"] }
 
 [[bin]]
 name = "okf"
@@ -82,6 +100,11 @@ required-features = ["cli", "server", "mcp"]
 [[bin]]
 name = "parity-run"
 path = "src/bin/parity-run.rs"
+required-features = ["store"]
+
+[[test]]
+name = "fuzz_robustness"
+required-features = ["store"]
 
 [[example]]
 name = "rmcp_spike"
@@ -89,11 +112,31 @@ required-features = ["mcp"]
 
 [[example]]
 name = "embed_spike"
-required-features = ["embed"]
+required-features = ["embed", "store"]
 
 [[example]]
 name = "vision_spike"
-required-features = ["vision"]
+required-features = ["vision", "store"]
+
+[[example]]
+name = "dump_db"
+required-features = ["store"]
+
+[[example]]
+name = "import_bench"
+required-features = ["store"]
+
+[[example]]
+name = "perf_bench"
+required-features = ["store"]
+
+[[example]]
+name = "lbug_spike"
+required-features = ["store"]
+
+[[example]]
+name = "lock_hold"
+required-features = ["store"]
 
 [lints.cargo]
 # Dependencies are feature-gated scaffolding in M0; they will be used by M1-M4.

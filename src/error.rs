@@ -47,8 +47,24 @@ pub const STATE_CODES: &[&str] = &[
     "NO_ORT_RUNTIME",
     "EMBROIDER_TOO_OLD",
     "REEMBED_IN_PROGRESS",
+    // 0.17: an op this build was compiled without (`producer-sqlite`, ...).
+    // The remedy names the feature to build with.
+    "FEATURE_DISABLED",
     "INTERNAL",
 ];
+
+/// The error for an op whose code this build left out.
+pub fn feature_disabled(feature: &str, op: &str) -> OkfError {
+    OkfError::new(
+        "FEATURE_DISABLED",
+        format!("'{op}' needs the '{feature}' feature, which this build of okfgraph does not have"),
+    )
+    .op(op)
+    .field("feature", Value::String(feature.into()))
+    .remedy(format!(
+        "use an okf built with the default features, or build it with --features {feature}"
+    ))
+}
 
 pub fn error_kind(code: &str) -> Option<ErrorKind> {
     if USAGE_CODES.contains(&code) {

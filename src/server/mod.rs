@@ -7,7 +7,10 @@
 //! `spawn_blocking` pool, serialised by one owner lock. The MCP mount and
 //! TCP/UDS transports are live M4 surfaces.
 
-pub mod client;
+/// The blocking client, at its 0.16 path. It lives in `crate::client` from
+/// 0.17 so a build without the server can have it.
+pub use crate::client::blocking as client;
+pub use crate::client::discovery_file;
 
 use crate::error::{Envelope, OkfError, Result};
 use crate::ops::{Router, OP_NAMES};
@@ -26,7 +29,7 @@ use axum::{Json, Router as AxumRouter};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
-use std::path::{Path as FsPath, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -689,15 +692,6 @@ pub fn http_router(router: Arc<Router>, settings: Settings) -> AxumRouter {
     app.with_state(state)
 }
 
-pub fn discovery_file(db_path: &str) -> PathBuf {
-    let path = FsPath::new(db_path);
-    let name = path
-        .file_name()
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    path.with_file_name(format!("{name}.serve.json"))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ListenTarget {
     Tcp(String),
@@ -766,7 +760,7 @@ where
 }
 
 #[cfg(unix)]
-fn bind_unix(path: &FsPath) -> Result<tokio::net::UnixListener> {
+fn bind_unix(path: &std::path::Path) -> Result<tokio::net::UnixListener> {
     match tokio::net::UnixListener::bind(path) {
         Ok(listener) => Ok(listener),
         Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {

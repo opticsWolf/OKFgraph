@@ -54,15 +54,23 @@ jobs:
           tool: cargo-deny
       - run: cargo deny check
       - name: Clippy (core, no optional engines)
-        run: cargo clippy -p okfgraph --no-default-features --all-targets -- -D warnings
+        run: cargo clippy -p okfgraph --no-default-features --features store,producer-sqlite --all-targets -- -D warnings
       - name: Check workspace
         run: cargo check --workspace --no-default-features
       - name: Rust tests and fuzz properties
         run: |
-          cargo test -p okfgraph --no-default-features --lib
-          cargo test -p okfgraph --no-default-features --test fuzz_robustness
+          cargo test -p okfgraph --no-default-features --features store,producer-sqlite --lib
+          cargo test -p okfgraph --no-default-features --features store,producer-sqlite --test fuzz_robustness
       - name: Parity runner smoke
-        run: cargo run -p okfgraph --no-default-features --bin parity-run -- parity/scenarios/minimal.json
+        run: cargo run -p okfgraph --no-default-features --features store,producer-sqlite --bin parity-run -- parity/scenarios/minimal.json
+      # OKF-1: what Weave links. No graph database, SQLite, ORT or bobine.
+      - name: Client-only build
+        shell: bash
+        run: |
+          cargo clippy -p okfgraph --no-default-features --features client --all-targets -- -D warnings
+          cargo clippy -p okfgraph --no-default-features --all-targets -- -D warnings
+          cargo test -p okfgraph --no-default-features --features client --lib
+          python scripts/check_client_tree.py
 
   wheel:
     name: wheels (${{ matrix.os }})

@@ -1,4 +1,9 @@
 //! Deterministic SQLite → markdown bundle producer, matching Python 0.15.
+//!
+//! The SQLite reading needs the `producer-sqlite` feature (rusqlite). Built
+//! without it, `run` answers `FEATURE_DISABLED` and the rendering helpers
+//! below go unused.
+#![cfg_attr(not(feature = "producer-sqlite"), allow(dead_code, unused_imports))]
 
 use crate::error::{OkfError, Result};
 use crate::export::fs_write;
@@ -76,6 +81,7 @@ pub(crate) fn native(path: &Path) -> String {
     text
 }
 
+#[cfg(feature = "producer-sqlite")]
 fn read_schema(src: &Path) -> Result<Vec<Table>> {
     let con =
         rusqlite::Connection::open_with_flags(src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -162,6 +168,7 @@ fn percent(rate: f64) -> String {
     format!("{:.0}%", rate * 100.0)
 }
 
+#[cfg(feature = "producer-sqlite")]
 fn observe(con: &rusqlite::Connection, table: &Table) -> Result<Vec<String>> {
     if table.row_count == 0 {
         return Ok(vec![format!("Table `{}` is empty (0 rows).", table.name)]);
@@ -505,6 +512,24 @@ pub fn run(
                 ),
         );
     }
+    #[cfg(not(feature = "producer-sqlite"))]
+    {
+        let _ = (source, output_dir, prefix, overwrite, cursor);
+        Err(crate::error::feature_disabled("producer-sqlite", op))
+    }
+    #[cfg(feature = "producer-sqlite")]
+    run_sqlite(source, output_dir, prefix, overwrite, cursor, op)
+}
+
+#[cfg(feature = "producer-sqlite")]
+fn run_sqlite(
+    source: Option<&str>,
+    output_dir: &Path,
+    prefix: Option<&str>,
+    overwrite: bool,
+    cursor: Option<&str>,
+    op: &str,
+) -> Result<ProducedBundle> {
     let source =
         source.ok_or_else(|| OkfError::new("MISSING_PARAM", "source_path is required").op(op))?;
     let src = PathBuf::from(source);
@@ -630,4 +655,29 @@ pub fn run(
         cursor: digest,
         written: paths,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_producer_is_a_bad_value() {
+        let dir = std::env::temp_dir();
+        let err = run("csv", None, &dir, None, false, None, "produce").unwrap_err();
+        assert_eq!(err.code, "BAD_VALUE");
+    }
+
+    #[cfg(not(feature = "producer-sqlite"))]
+    #[test]
+    fn sqlite_without_the_feature_is_feature_disabled() {
+        let dir = std::env::temp_dir();
+        let err = run("sqlite", Some("x.db"), &dir, None, false, None, "produce").unwrap_err();
+        assert_eq!(err.code, "FEATURE_DISABLED");
+        assert_eq!(err.op.as_deref(), Some("produce"));
+        assert_eq!(
+            err.fields["feature"],
+            Json::String("producer-sqlite".into())
+        );
+    }
 }

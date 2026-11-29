@@ -4,6 +4,36 @@ All notable changes to OKFgraph are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com); entries are grouped from
 commit history, newest first.
 
+## [Unreleased] — 0.17.0
+
+### Added
+
+- **A client-only build** (OKF-1). `default-features = false, features =
+  ["client"]` gives settings, model metadata, the op vocabulary, errors and
+  an HTTP client, with no LadybugDB, SQLite, ONNX Runtime, bobine, image
+  codecs or axum. `scripts/check_client_tree.py` checks this in CI.
+- `client::OkfClient`: an async client (`at`, `connect`, `health`,
+  `call_raw`) and async `client::discover`, safe inside a tokio runtime.
+- The `FEATURE_DISABLED` error code, with `fields.feature` and a remedy
+  that names the feature to build with.
+
+### Changed
+
+- New features: `meta`, `client`, `client-blocking`, `store` and
+  `producer-sqlite`. The defaults are `store`, `producer-sqlite`, `embed`,
+  `external` and `vision`, so a default build is the same as 0.16.
+- **Breaking for `default-features = false` users:** LadybugDB and the
+  router now need `store`, and the SQLite producer needs `producer-sqlite`.
+  Without it, `produce` and `sync` answer `FEATURE_DISABLED`. Use
+  `features = ["store", "producer-sqlite"]` for 0.16's no-default build.
+- The blocking `OpHttpClient` moved to `client::blocking` (feature
+  `client-blocking`, implied by `cli` and `server`). `server::client` and
+  `server::discovery_file` still work as aliases.
+- The op vocabulary (`OP_NAMES`, `READ_OPS`, `WRITE_OPS`, `OpClient`,
+  `is_op`) lives in `meta::ops`. `ops` re-exports it.
+- The `reqwest` dependency no longer turns on `blocking` by itself;
+  `client-blocking` and `external` do.
+
 ## [0.16.1] — 2026-11-22
 
 **Patch release. No public API, op, CLI, MCP or schema change.**

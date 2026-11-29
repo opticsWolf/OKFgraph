@@ -1,28 +1,20 @@
-//! Thin Rust client for an `okf serve` owner.
+//! The blocking client for an `okf serve` owner (feature `client-blocking`).
 //!
 //! This is the transport half of the M4 plan's `server::client`: discovery,
 //! typed-envelope translation and the same `OpClient` trait the MCP proxy
 //! uses. Python's public `OKFClient` stays a stdlib shim; the Rust CLI needs
 //! this so a second process never opens a database already owned by a
-//! server.
+//! server. It must not be called inside a tokio runtime; use
+//! [`super::OkfClient`] there.
 
+use super::{check_op, record_url, serves, unwrap_envelope, DEFAULT_TIMEOUT};
 use crate::error::{OkfError, Result};
-use crate::ops::{OpClient, OP_NAMES};
+use crate::meta::ops::OpClient;
 use serde_json::{Map, Value};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
-
-/// Location of the rendezvous file a live owner writes next to its database.
-pub fn discovery_file(db_path: &str) -> PathBuf {
-    super::discovery_file(db_path)
-}
-
-fn resolve(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path)
-        .unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
-}
+pub use super::discovery_file;
 
 /// URL of a live `okf serve` owning `db_path`, or `None` for a stale file.
 ///
@@ -30,21 +22,10 @@ fn resolve(path: &Path) -> PathBuf {
 /// same database. This also handles a stale pid whose process id was reused:
 /// either the old URL is dead, or it names a different graph.
 pub fn discover(db_path: &str, timeout: Duration) -> Option<String> {
-    let record = discovery_file(db_path);
-    let raw = std::fs::read_to_string(record).ok()?;
-    let data: Value = serde_json::from_str(&raw).ok()?;
-    let url = data.get("url")?.as_str()?.to_string();
-    // `pid` is provenance; `/health` is the liveness check. Keep the field
-    // required so a half-written record is ignored.
-    data.get("pid")?.as_u64()?;
+    let url = record_url(db_path)?;
     let client = OpHttpClient::with_timeout(&url, timeout).ok()?;
     let health = client.health().ok()?;
-    let served = health.get("db_path")?.as_str()?;
-    if resolve(Path::new(served)) == resolve(Path::new(db_path)) {
-        Some(url)
-    } else {
-        None
-    }
+    serves(&health, db_path).then_some(url)
 }
 
 /// HTTP/Unix client that returns an op's `data` or a typed `OKFError`.
@@ -182,32 +163,9 @@ impl OpHttpClient {
     }
 }
 
-fn unwrap_envelope(envelope: &Value) -> Result<Value> {
-    if envelope.get("ok") == Some(&Value::Bool(true)) {
-        return Ok(envelope.get("data").cloned().unwrap_or(Value::Null));
-    }
-    if let Some(error) = envelope.get("error") {
-        let mut err = OkfError::from_error_value(error);
-        // Outcome errors carry their report in the envelope's data slot.
-        err.data = envelope.get("data").cloned();
-        err.op = envelope
-            .get("op")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        return Err(err);
-    }
-    Err(OkfError::internal(
-        "server answered without an error envelope",
-        "okf serve",
-    ))
-}
-
 impl OpClient for OpHttpClient {
     fn call(&self, op: &str, params: &Map<String, Value>) -> Result<Value> {
-        if !OP_NAMES.contains(&op) && op != "lint" && op != "produce" {
-            return Err(OkfError::new("BAD_VALUE", format!("unknown op {op:?}"))
-                .field("op", Value::String(op.into())));
-        }
+        check_op(op)?;
         self.request(
             "POST",
             &format!("/ops/{op}"),

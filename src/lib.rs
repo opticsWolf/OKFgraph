@@ -18,29 +18,49 @@ pub fn schema_version() -> u16 {
     SCHEMA_VERSION
 }
 
-pub mod converters;
-pub mod detach;
-pub mod diagnostics;
+// `meta`: always compiled. Settings, model and space-pin metadata, the
+// op vocabulary, errors, markdown and ranking helpers.
 pub mod embed;
 pub mod error;
-pub mod export;
-pub mod image_ingest;
 pub mod markdown;
+pub mod meta;
 pub mod model;
-pub mod ops;
 pub mod pdf;
-pub mod producers;
-pub mod purge;
 pub mod pycompat;
 pub mod roots;
 pub mod search;
 pub mod settings;
-pub mod store;
 pub mod util;
+
+// `client`: the HTTP client and discovery, without a graph database.
+#[cfg(feature = "client")]
+pub mod client;
+
+// `store`: the graph database (LadybugDB) and everything that opens it.
+#[cfg(feature = "store")]
+pub mod converters;
+#[cfg(feature = "store")]
+pub mod detach;
+#[cfg(feature = "store")]
+pub mod diagnostics;
+#[cfg(feature = "store")]
+pub mod export;
+#[cfg(feature = "store")]
+pub mod image_ingest;
+#[cfg(feature = "store")]
+pub mod ingest;
+#[cfg(feature = "store")]
+pub mod ops;
+#[cfg(feature = "store")]
+pub mod purge;
+#[cfg(feature = "store")]
+pub mod store;
+// `produce`/`sync` need `producer-sqlite`; without it they refuse.
+#[cfg(feature = "store")]
+pub mod producers;
 
 #[cfg(feature = "cli")]
 pub mod cli;
-pub mod ingest;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 #[cfg(feature = "server")]

@@ -179,6 +179,42 @@ pub fn build_features() -> Vec<&'static str> {
     out
 }
 
+/// The ONNX Runtime release this build expects to load (OKF-10).
+///
+/// The runtime is not linked in (`ort`'s `load-dynamic`, as embroider uses):
+/// the process loads whatever `ORT_DYLIB_PATH` or embroider's locator finds.
+/// `ort 2.0.0-rc.13` compiles against ORT API version 27, so 1.27 and newer
+/// load; 1.31.1 is the release the `cpu`/`gpu` extras install and the one
+/// okfgraph's README pins. Keep this in step with the `ort` pin.
+pub const ORT_EXPECTED: &str = "1.31.1";
+
+/// `okf --version --json`: what a program checks before it uses a binary it
+/// found on `PATH` (OKF-10). Keys stay exactly these five.
+pub fn version_report() -> Json {
+    serde_json::json!({
+        "version": crate::version(),
+        "contract": CONTRACT,
+        "features": build_features(),
+        "ort": if cfg!(feature = "embed") {
+            Json::String(ORT_EXPECTED.to_string())
+        } else {
+            Json::Null
+        },
+        "lbug": lbug_version(),
+    })
+}
+
+/// The ladybug crate this build links, `null` without the `store` feature.
+#[cfg(feature = "store")]
+fn lbug_version() -> Json {
+    Json::String(lbug::VERSION.to_string())
+}
+
+#[cfg(not(feature = "store"))]
+fn lbug_version() -> Json {
+    Json::Null
+}
+
 /// The smallest surface the adapters (MCP/HTTP/Python) need. Keeping it a
 /// trait lets `okf-mcp --connect` proxy to `okf serve` without owning a DB.
 pub trait OpClient: Send + Sync {
@@ -221,6 +257,23 @@ mod tests {
             json,
             serde_json::json!({"name": "search", "kind": "read", "job": false})
         );
+    }
+
+    #[test]
+    fn the_version_report_has_the_five_keys() {
+        let report = version_report();
+        let keys: Vec<&str> = report
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["version", "contract", "features", "ort", "lbug"]);
+        assert_eq!(report["version"], crate::version());
+        assert_eq!(report["contract"], "okf-ops/1");
+        assert_eq!(report["features"], serde_json::json!(build_features()));
+        assert_eq!(report["ort"].is_string(), cfg!(feature = "embed"));
+        assert_eq!(report["lbug"].is_string(), cfg!(feature = "store"));
     }
 
     #[test]

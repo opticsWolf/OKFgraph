@@ -100,6 +100,175 @@ jobs:
           path: target/wheels/okfgraph-*.whl
           if-no-files-found: error
 
+  # OKF-10: the `okf` + `okf-mcp` pair Weave's installer ships as a sidecar.
+  # One build per platform, ORT loaded dynamically (`load-dynamic`), so a
+  # single asset serves CPU, CUDA and DirectML.
+  binaries:
+    name: binaries (${{ matrix.target }})
+    needs: guard
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+          - os: macos-15
+            target: aarch64-apple-darwin
+            ext: tar.gz
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Windows vcpkg
+        if: runner.os == 'Windows'
+        uses: lukka/run-vcpkg@v11
+        with:
+          runVcpkgInstall: false
+          vcpkgJsonGlob: vcpkg.json
+          doNotCache: true
+      - name: Windows OpenSSL
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          echo "VCPKG_ROOT=${RUNVCPKG_VCPKG_ROOT}" >> "$GITHUB_ENV"
+          echo "VCPKGRS_DYNAMIC=1" >> "$GITHUB_ENV"
+          echo "VCPKG_DEFAULT_TRIPLET=x64-windows" >> "$GITHUB_ENV"
+          echo "${VCPKG_INSTALLATION_ROOT}/installed/x64-windows/bin" >> "$GITHUB_PATH"
+          vcpkg install --classic openssl:x64-windows
+      - name: macOS OpenSSL 3
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          brew install openssl@3
+          echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=13.3" >> "$GITHUB_ENV"
+          echo "CMAKE_OSX_DEPLOYMENT_TARGET=13.3" >> "$GITHUB_ENV"
+      - name: Name the asset
+        shell: bash
+        run: |
+          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          echo "ASSET=okfgraph-${GITHUB_REF_NAME#v}-${{ matrix.target }}" >> "$GITHUB_ENV"
+      # `pdf` is a feature of okfgraph, but the core never links bobine: the
+      # converter is the `okfgraph-pdf` plugin, loaded with `libloading`. Build
+      # that plugin too — it is what the wheel bundles — and ship it beside
+      # the binaries, where `pdf::candidate_paths` looks for it.
+      - name: Build okf, okf-mcp and the PDF plugin
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cargo build --release --locked --target "$TARGET" \
+            --bin okf --bin okf-mcp \
+            --features server,cli,mcp,embed,vision,pdf,producer-sqlite
+          cargo build --release --locked --target "$TARGET" -p okfgraph-pdf
+      - name: Smoke --version --json
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: python scripts/check_binary_version.py "target/$TARGET/release/okf"
+      - name: Stage the files
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -eu
+          stage="dist/$ASSET"
+          mkdir -p "$stage"
+          built="target/$TARGET/release"
+          cp "$built/okf" "$built/okf-mcp" "$stage/"
+          for lib in okfgraph_pdf.dll libokfgraph_pdf.so libokfgraph_pdf.dylib; do
+            if [ -f "$built/$lib" ]; then cp "$built/$lib" "$stage/"; fi
+          done
+          cp LICENSE "$stage/"
+          cp LICENSES/Apache-2.0.txt LICENSES/MIT.txt "$stage/"
+          cp docs/binaries-README.txt "$stage/README.txt"
+          # Windows links OpenSSL 3 through vcpkg (VCPKGRS_DYNAMIC=1) and
+          # the MSVC C/C++ runtime; Linux uses the system libssl.so.3 and
+          # macOS bundles it in lib/ below. All copies are app-local
+          # deployments of files Windows would otherwise have to provide.
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            for dll in libssl-3-x64.dll libcrypto-3-x64.dll; do
+              from="${VCPKG_INSTALLATION_ROOT:-/c/vcpkg}/installed/x64-windows/bin/$dll"
+              if [ -f "$from" ]; then cp "$from" "$stage/"; fi
+            done
+            for dll in vcruntime140.dll vcruntime140_1.dll msvcp140.dll; do
+              from="${SYSTEMROOT:-/c/Windows}/System32/$dll"
+              if [ -f "$from" ]; then cp "$from" "$stage/"; fi
+            done
+          fi
+          ls -l "$stage"
+      # Homebrew's openssl@3 records absolute install names; point every file
+      # in the archive at the copy inside it instead.
+      - name: Bundle and relocate the macOS OpenSSL dylibs
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -eu
+          prefix="$(brew --prefix openssl@3)"
+          stage="dist/$ASSET"
+          mkdir -p "$stage/lib"
+          cp "$prefix/lib/libssl.3.dylib" "$prefix/lib/libcrypto.3.dylib" "$stage/lib/"
+          for lib in "$stage"/okf "$stage"/okf-mcp "$stage"/libokfgraph_pdf.dylib "$stage"/lib/*.dylib; do
+            [ -f "$lib" ] || continue
+            case "$lib" in
+              "$stage"/lib/*) loader="@loader_path" ;;
+              *) loader="@loader_path/lib" ;;
+            esac
+            otool -L "$lib" | awk '/openssl/ {print $1}' |
+            while read -r old; do
+              install_name_tool -change "$old" "$loader/$(basename "$old")" "$lib"
+            done
+            codesign --force --sign - "$lib"
+          done
+      - name: Pack the archive
+        shell: bash
+        run: |
+          set -eu
+          python scripts/pack_binaries.py "dist/$ASSET" "dist/$ASSET.${{ matrix.ext }}"
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.target }}
+          path: |
+            dist/okfgraph-*.zip
+            dist/okfgraph-*.zip.sha256
+            dist/okfgraph-*.tar.gz
+            dist/okfgraph-*.tar.gz.sha256
+          if-no-files-found: error
+
+  binaries-sums:
+    name: one SHA256SUMS for the binaries
+    needs: binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binaries-*
+          merge-multiple: true
+          path: dist
+      - name: Write and check SHA256SUMS
+        run: |
+          cd dist
+          cat okfgraph-*.sha256 | sort > SHA256SUMS
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-sums
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+
   publish-crate:
     name: publish okfgraph to crates.io
     needs: build
@@ -133,8 +302,8 @@ jobs:
           skip-existing: true
 
   github-release:
-    name: attach wheels to the GitHub release
-    needs: build
+    name: attach wheels and binaries to the GitHub release
+    needs: [build, binaries-sums]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -144,7 +313,27 @@ jobs:
           pattern: wheel-*
           merge-multiple: true
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binaries*
+          merge-multiple: true
+          path: dist
       - uses: softprops/action-gh-release@v2
         with:
-          files: dist/okfgraph-*.whl
+          files: |
+            dist/okfgraph-*.whl
+            dist/okfgraph-*.zip
+            dist/okfgraph-*.zip.sha256
+            dist/okfgraph-*.tar.gz
+            dist/okfgraph-*.tar.gz.sha256
+            dist/SHA256SUMS
           generate_release_notes: true
+          append_body: true
+          body: |
+            **Standalone binaries** (OKF-10): `okf` and `okf-mcp` for Windows
+            x64 (zip), Linux x64 and macOS arm64 (tar.gz), each with the
+            `okfgraph_pdf` plugin, the licence files and a short README.
+            Verify a download with `SHA256SUMS`. They link no ONNX Runtime:
+            the runtime is loaded dynamically and these builds expect
+            **ONNX Runtime 1.31.1** (`ort` in `okf --version --json`); any
+            1.27 or newer loads.

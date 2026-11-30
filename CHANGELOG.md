@@ -6,6 +6,24 @@ commit history, newest first.
 
 ## [Unreleased]
 
+### Added
+
+- **Release binaries** (OKF-10). Every tagged release now attaches `okf` and
+  `okf-mcp` for Windows x64 (zip), Linux x64 and macOS arm64 (tar.gz), named
+  `okfgraph-<version>-<target-triple>.<ext>`, built with
+  `server, cli, mcp, embed, vision, pdf, producer-sqlite`. Each archive holds
+  both binaries, the `okfgraph_pdf` plugin (which is what PDF/Office import
+  loads — the `pdf` feature only adds the dependency), the licence files and
+  a short README; the workflow also writes a `.sha256` per archive and one
+  `SHA256SUMS` for the release. ONNX Runtime stays dynamic: the assets state
+  that they expect ONNX Runtime 1.31.1, any 1.27 or newer loads.
+- **`okf --version --json`** (OKF-10): `{version, contract, features, ort,
+  lbug}` — the op contract (`okf-ops/1`), the same `features` list `GET
+  /health` reports, the ONNX Runtime release the build expects and the ladybug
+  crate version. `null` where the engine is not compiled in. Plain `okf
+  --version` keeps its one-line output. `scripts/check_binary_version.py` is
+  the release smoke.
+
 ## [0.18.0] — 2026-11-30
 
 **Breaking: `okf serve` now wants a bearer token** on every route but

@@ -499,6 +499,20 @@ where
     let matches = match command().try_get_matches_from(let_args.clone()) {
         Ok(m) => m,
         Err(err) => {
+            // `okf --version --json` (OKF-10): clap answers `--version` with
+            // its own display error and exit, so the JSON form is printed
+            // here. Plain `okf --version` keeps clap's line — the parity and
+            // wheel checks parse it.
+            if matches!(err.kind(), clap::error::ErrorKind::DisplayVersion)
+                && let_args.iter().any(|arg| arg.to_str() == Some("--json"))
+            {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&crate::meta::ops::version_report())
+                        .expect("json")
+                );
+                return 0;
+            }
             let code = if err.use_stderr() { 2 } else { 0 };
             err.print().expect("clap output");
             return code;

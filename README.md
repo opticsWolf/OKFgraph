@@ -177,6 +177,32 @@ contract, errors and an async HTTP client, with no LadybugDB, SQLite, ONNX
 Runtime, bobine or image codecs (CI checks the tree). Other features: `meta`,
 `client-blocking`, `cli`, `server`, `mcp`, `pdf`.
 
+### Standalone binaries
+
+Every release also attaches `okf` and `okf-mcp` built for Windows x64 (zip),
+Linux x64 and macOS arm64 (tar.gz), named
+`okfgraph-<version>-<target-triple>.<ext>` with a `SHA256SUMS` file and one
+`.sha256` per archive. Each archive carries the two binaries, the
+`okfgraph_pdf` plugin (`pdf` and Office import loads it from the binary's own
+directory), the licence files and a short README.
+
+They do not link ONNX Runtime: it is loaded dynamically (`load-dynamic`), so
+one build serves CPU, CUDA and DirectML. These builds expect **ONNX Runtime
+1.31.1** — the release `pip install onnxruntime==1.31.1` installs, and what
+`okf --version --json` reports as `ort`; any 1.27 or newer loads. Set
+`ORT_DYLIB_PATH` when the runtime is not where the locator looks.
+
+```bash
+okf --version --json    # {version, contract, features, ort, lbug}
+okf --version           # okf 0.18.0, unchanged
+```
+
+`contract` is the op contract (`okf-ops/1`), `features` is the same list
+`GET /health` reports, `ort` the ONNX Runtime release the build expects and
+`lbug` the ladybug crate it links. A program that found the binary on `PATH`
+checks that line before it runs it; `scripts/check_binary_version.py` does
+the same check.
+
 ---
 
 ## Quick start

@@ -72,13 +72,49 @@ never equals an embroider one, so a graph embedded by embroider refuses a
 declared host and the reverse (`SPACE_PIN_MISMATCH`, `differs: "host"`),
 even with the same model id and width: a GGUF and the ONNX export are not
 the same vectors. `okf reembed` moves a graph from one to the other.
-Within declared hosts the pin covers family, model id and width only, so
-serving another GGUF (other quantization) under the same names is not
-caught. Keep one graph per model file.
+Within plain declared hosts (TEI, vLLM) the pin covers family, model id and
+width only, so serving other weights under the same names is not caught.
+Keep one graph per model file.
 
-A declared text host also turns the vision route off: image vectors live in
-an embroider text space its queries cannot reach, so images are ingested on
-captions.
+### GGUF hosts (llama.cpp)
+
+llama-server answers `GET /v1/models` with a `meta` object per model, and
+okfgraph uses it to pin the model file itself. The space is
+`gguf/<stem>+p<6hex>:<dim>`, for example
+`gguf/jina-v5-text-nano-f16+p2514fb:768`:
+
+- `<stem>` is the row's `id` without its folder and `.gguf` (the file
+  name, or the `--alias`); a `:` becomes `-`.
+- `<6hex>` is the first 6 hex digits of SHA-256 over the UTF-8 text
+  `okf-gguf-pin:v1\n` followed by one `key=value\n` line for each of
+  `n_vocab`, `n_ctx_train`, `n_embd`, `n_params`, `size` and `ftype`, in
+  that order. Numbers are written as JSON writes them. `ftype` is empty
+  when the host omits it; a row missing any other field is not used.
+- `<dim>` is `embedding_dim`.
+
+So another quantization (another `size` and `ftype`) or another model under
+the same file name gets another space and is refused (`differs: "space"`).
+A renamed file is refused too: the stem is part of the pin. A gguf space is
+its own kind of host, so it never matches an embroider or a plain declared
+space (`differs: "host"`).
+
+When the host lists several models, okfgraph uses the one whose `id` or
+alias equals `model_id`; with none, it falls back to the declared space.
+`embed_family`, `embed_prefixes` and the width are still declared, and a
+known family whose native width is not the GGUF's `n_embd` (or an
+`embedding_dim` above it) is `CONFIG_INVALID`.
+
+Pooling is a server flag (`--pooling`) that `/v1/models` does not report,
+so the pin cannot see it. Keep it fixed per graph.
+
+A graph a llama.cpp host filled under 0.17.0 carries
+`declared/<family>@<model_id>:<dim>`. The same host accepts that pin, and
+the graph's next write replaces it with the gguf space; no re-embed is
+needed.
+
+A declared or GGUF text host also turns the vision route off: image vectors
+live in an embroider text space its queries cannot reach, so images are
+ingested on captions.
 
 For a declared host, `embed_family` names a family okfgraph knows
 (`okfgraph::meta::models::external_families()`), or you declare

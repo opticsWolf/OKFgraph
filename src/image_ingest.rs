@@ -700,7 +700,7 @@ pub fn ingest_concept_images(
         // vectors could never reach image vectors: captions only.
         let declared_text = engine
             .space()
-            .is_some_and(|space| space.starts_with("declared/"));
+            .is_some_and(|space| crate::embed::host_kind(&space) != "embroider");
         if declared_text {
             tracing::warn!(
                 "image ingestion: the text lane is a declared host, whose queries cannot reach embroider image vectors; using captions"

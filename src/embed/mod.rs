@@ -52,6 +52,11 @@ pub trait Embedder: Send + Sync + fmt::Debug {
     fn space(&self) -> Option<String> {
         None
     }
+    /// Older pins that name this engine's space; the next write upgrades
+    /// them to [`Embedder::space`].
+    fn space_aliases(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Effective token counter reported by `embed` (`crate` for embroider).
     fn counter(&self) -> String {
         "crate".into()
@@ -924,6 +929,18 @@ fn space_differences(pinned: &[&str; 7], landed: &[&str; 7]) -> Vec<&'static str
         .collect()
 }
 
+/// Which kind of host made a space: `gguf/` (llama.cpp reporting its GGUF),
+/// `declared/` (any other identity-less host), else embroider.
+pub fn host_kind(space: &str) -> &'static str {
+    if space.starts_with("gguf/") {
+        "gguf"
+    } else if space.starts_with("declared/") {
+        "declared"
+    } else {
+        "embroider"
+    }
+}
+
 /// Check pins against the **loaded** engine as well as the settings. The
 /// settings-only [`check_pins`] cannot see an engine's landed precision or
 /// vector-space identity; every caller that has an engine should use this.
@@ -962,7 +979,6 @@ pub fn check_engine_pins(settings: &Settings, pins: &Json, engine: &dyn Embedder
     if let (Some(pinned), Some(landed)) = (pinned_space, engine.space()) {
         let pinned_fields = space_fields(pinned);
         let landed_fields = space_fields(&landed);
-        let declared = |space: &str| space.starts_with("declared/");
         let mismatch = match (pinned_fields, landed_fields) {
             (Some(pinned_fields), Some(landed_fields)) => {
                 let differ = space_differences(&pinned_fields, &landed_fields);
@@ -972,11 +988,13 @@ pub fn check_engine_pins(settings: &Settings, pins: &Json, engine: &dyn Embedder
                     Some(differ.join(", "))
                 }
             }
-            // Declared spaces are opaque: equal or not.
+            // Declared and GGUF spaces are opaque: equal or not.
             _ if pinned == landed => None,
-            // One side is an embroider engine, the other a declared host
-            // (llama.cpp, TEI, ...): never the same vectors.
-            _ if declared(pinned) != declared(&landed) => Some("host".into()),
+            // A pin an older release wrote for this very engine.
+            _ if engine.space_aliases().iter().any(|alias| alias == pinned) => None,
+            // Different kinds of host (embroider, llama.cpp GGUF, declared):
+            // never the same vectors.
+            _ if host_kind(pinned) != host_kind(&landed) => Some("host".into()),
             _ => Some("space".into()),
         };
         if let Some(detail) = mismatch {
@@ -1224,6 +1242,78 @@ mod tests {
         };
         let err = check_engine_pins(&settings, &pins("fp32", Some(gguf)), &other).unwrap_err();
         assert_eq!(err.fields["differs"], "space");
+    }
+
+    /// A llama.cpp host that reports its GGUF, with the declared pin 0.17.0
+    /// wrote for it as an alias.
+    #[derive(Debug)]
+    struct GgufEngine {
+        space: String,
+        alias: String,
+    }
+
+    impl Embedder for GgufEngine {
+        fn encode(&self, _text: &str, _task: Task) -> Result<Vec<f32>> {
+            Ok(vec![0.0; 512])
+        }
+        fn encode_many(&self, texts: &[String], _task: Task) -> Result<Vec<Vec<f32>>> {
+            Ok(texts.iter().map(|_| vec![0.0; 512]).collect())
+        }
+        fn count_tokens(&self, text: &str) -> Result<usize> {
+            Ok(text.split_whitespace().count())
+        }
+        fn dim(&self) -> usize {
+            512
+        }
+        fn model_id(&self) -> &str {
+            "google/embeddinggemma-2"
+        }
+        fn used_cuda(&self) -> bool {
+            false
+        }
+        fn precision(&self) -> &str {
+            "external"
+        }
+        fn max_len(&self) -> usize {
+            2048
+        }
+        fn space(&self) -> Option<String> {
+            Some(self.space.clone())
+        }
+        fn space_aliases(&self) -> Vec<String> {
+            vec![self.alias.clone()]
+        }
+    }
+
+    /// The GGUF pin: another GGUF is another space, an embroider or plain
+    /// declared graph is another host, and the 0.17.0 declared pin of the
+    /// same family, model and width is accepted.
+    #[test]
+    fn gguf_spaces_pin_the_file_and_accept_the_old_declared_pin() {
+        let settings = Settings::default();
+        let engine = GgufEngine {
+            space: "gguf/embeddinggemma-2-bf16+pa1b2c3:512".into(),
+            alias: "declared/embeddinggemma-2@google/embeddinggemma-2:512".into(),
+        };
+        let check = |space: &str| check_engine_pins(&settings, &pins("fp32", Some(space)), &engine);
+
+        assert!(check("gguf/embeddinggemma-2-bf16+pa1b2c3:512").is_ok());
+        assert!(check("declared/embeddinggemma-2@google/embeddinggemma-2:512").is_ok());
+
+        let err = check("gguf/embeddinggemma-2-q8_0+p0f0f0f:512").unwrap_err();
+        assert_eq!(err.code, "SPACE_PIN_MISMATCH");
+        assert_eq!(err.fields["differs"], "space");
+
+        let err = check("declared/nomic-v1.5@nomic-ai/nomic-embed-text-v1.5:512").unwrap_err();
+        assert_eq!(err.fields["differs"], "host");
+
+        let onnx = "embroider/google/embeddinggemma-2@rev:fp32:512:2048:text_embed:v1";
+        let err = check(onnx).unwrap_err();
+        assert_eq!(err.fields["differs"], "host");
+
+        assert_eq!(host_kind(onnx), "embroider");
+        assert_eq!(host_kind(&engine.space), "gguf");
+        assert_eq!(host_kind(&engine.alias), "declared");
     }
 
     /// OKF-8: a pin refusal names both pins and both ways out.

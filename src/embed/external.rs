@@ -201,21 +201,105 @@ impl Identity {
     }
 }
 
-fn probe_identity(
-    client: &Client,
-    endpoint: &str,
-    headers: &HeaderMap,
-) -> Result<Option<Identity>> {
+/// The `meta` fields of a llama.cpp `GET /v1/models` row that the GGUF
+/// space pin hashes, in this order. `ftype` is optional (older builds).
+pub const GGUF_PIN_FIELDS: [&str; 6] = [
+    "n_vocab",
+    "n_ctx_train",
+    "n_embd",
+    "n_params",
+    "size",
+    "ftype",
+];
+
+/// What a llama.cpp host publishes about its GGUF (`data[].meta`). It
+/// fingerprints the file without reading it, so it works for remote hosts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GgufMeta {
+    /// The model file name without `.gguf` (or the `--alias`).
+    pub stem: String,
+    /// The first 6 hex digits of SHA-256 over [`GGUF_PIN_FIELDS`].
+    pub fingerprint: String,
+    pub n_embd: usize,
+}
+
+impl GgufMeta {
+    pub fn from_row(row: &Map<String, Json>) -> Option<Self> {
+        let meta = row.get("meta")?.as_object()?;
+        let id = row.get("id")?.as_str()?;
+        let mut canon = String::from("okf-gguf-pin:v1\n");
+        for key in GGUF_PIN_FIELDS {
+            let value = match meta.get(key) {
+                Some(Json::Number(n)) => n.to_string(),
+                Some(Json::String(s)) => s.clone(),
+                None if key == "ftype" => String::new(),
+                _ => return None,
+            };
+            canon.push_str(&format!("{key}={value}\n"));
+        }
+        let n_embd = usize::try_from(meta.get("n_embd")?.as_u64()?).ok()?;
+        let digest = <sha2::Sha256 as sha2::Digest>::digest(canon.as_bytes());
+        let fingerprint = digest.iter().take(3).map(|b| format!("{b:02x}")).collect();
+        Some(Self {
+            stem: gguf_stem(id),
+            fingerprint,
+            n_embd,
+        })
+    }
+}
+
+/// `C:/models/foo-f16.gguf` → `foo-f16`. `:` becomes `-`, since it ends a space.
+fn gguf_stem(id: &str) -> String {
+    let name = id.rsplit(['/', '\\']).next().unwrap_or(id);
+    let name = name
+        .strip_suffix(".gguf")
+        .or_else(|| name.strip_suffix(".GGUF"))
+        .unwrap_or(name);
+    name.replace(':', "-")
+}
+
+/// The GGUF a llama.cpp host serves for `model_id`: its only `meta` row, or
+/// the one whose id or alias is `model_id`.
+fn select_gguf(rows: &[Map<String, Json>], model_id: &str) -> Option<GgufMeta> {
+    let with_meta: Vec<&Map<String, Json>> =
+        rows.iter().filter(|row| row.contains_key("meta")).collect();
+    let row = match with_meta.as_slice() {
+        [only] => *only,
+        many => *many.iter().find(|row| {
+            row.get("id").and_then(Json::as_str) == Some(model_id)
+                || row
+                    .get("aliases")
+                    .and_then(Json::as_array)
+                    .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(model_id)))
+        })?,
+    };
+    GgufMeta::from_row(row)
+}
+
+/// What `GET /v1/models` told us: an embroider identity, and every row.
+#[derive(Debug, Default)]
+struct Probe {
+    identity: Option<Identity>,
+    rows: Vec<Map<String, Json>>,
+}
+
+fn probe_identity(client: &Client, endpoint: &str, headers: &HeaderMap) -> Result<Probe> {
     let url = format!("{}/models", normalize_endpoint(endpoint));
     match get_json(client, &url, headers) {
         Ok(body) => {
-            let rows = body.get("data").and_then(Json::as_array);
-            Ok(rows
+            let rows: Vec<Map<String, Json>> = body
+                .get("data")
+                .and_then(Json::as_array)
                 .into_iter()
                 .flatten()
                 .filter_map(Json::as_object)
+                .cloned()
+                .collect();
+            let identity = rows
+                .iter()
                 .find(|row| row.get("engine").and_then(Json::as_str) == Some("embroider"))
-                .map(|row| Identity::from_row(&Json::Object(row.clone()))))
+                .map(|row| Identity::from_row(&Json::Object(row.clone())));
+            Ok(Probe { identity, rows })
         }
         // Identity is optional for text/rerank: a server without the route
         // or with a non-JSON answer keeps the declared contract. A refused
@@ -227,7 +311,7 @@ fn probe_identity(
                 || message.contains(" refused 501")
                 || message.contains("invalid JSON response") =>
         {
-            Ok(None)
+            Ok(Probe::default())
         }
         Err(Refusal(message)) if message.starts_with("EXTERNAL_UNAVAILABLE|") => {
             Err(OkfError::new(
@@ -445,6 +529,13 @@ pub fn declared_space(family: &str, model_id: &str, dim: usize) -> String {
     format!("declared/{family}@{model_id}:{dim}")
 }
 
+/// The space a llama.cpp host writes: `gguf/<stem>+p<6hex>:<dim>`, where
+/// `<6hex>` fingerprints the GGUF the host reports ([`GgufMeta`]). Another
+/// file or quantization under the same name gets another space.
+pub fn gguf_space(meta: &GgufMeta, dim: usize) -> String {
+    format!("gguf/{}+p{}:{dim}", meta.stem, meta.fingerprint)
+}
+
 fn parse_prefixes(settings: &Settings) -> Result<Map<String, Json>> {
     let raw = settings.embed_prefixes.trim();
     if raw.is_empty() || raw == "none" {
@@ -507,6 +598,8 @@ pub struct ExternalEmbedder {
     counter_gguf: String,
     chars_per_token: f64,
     identity: Option<Identity>,
+    /// The GGUF a declared llama.cpp host reported; pins `gguf/...`.
+    gguf: Option<GgufMeta>,
     batch_size: usize,
     state: Mutex<ExternalEmbedState>,
 }
@@ -536,9 +629,15 @@ impl ExternalEmbedder {
         let client = http_client(DEFAULT_TIMEOUT)?;
         let headers = auth_headers(&settings.api_key_env, "embedding")?;
         let mut identity = None;
+        let mut gguf = None;
         if settings.embed_identity == "auto" {
             match probe_identity(&client, &base, &headers) {
-                Ok(row) => identity = row,
+                Ok(probe) => {
+                    if probe.identity.is_none() {
+                        gguf = select_gguf(&probe.rows, &settings.model_id);
+                    }
+                    identity = probe.identity;
+                }
                 Err(err) if !settings.embed_family.is_empty() => {
                     tracing::warn!(
                         "[embedding] identity probe failed ({err}); using the declared '{}' contract",
@@ -656,6 +755,18 @@ impl ExternalEmbedder {
                         ),
                     ));
                 }
+                if let Some(meta) = &gguf {
+                    let known = crate::meta::models::external_family(&family);
+                    if known.is_some_and(|k| k.native_dim != meta.n_embd) || dim > meta.n_embd {
+                        return Err(OkfError::new(
+                            "CONFIG_INVALID",
+                            format!(
+                                "[embedding] {base} serves {} ({}-wide), which does not fit embed_family='{family}' at embedding_dim={dim}: point endpoint_url at the right GGUF, or fix the family and width",
+                                meta.stem, meta.n_embd
+                            ),
+                        ));
+                    }
+                }
                 (
                     family,
                     dim,
@@ -686,6 +797,7 @@ impl ExternalEmbedder {
             counter_gguf: settings.embed_counter_gguf.clone(),
             chars_per_token: settings.embed_chars_per_token,
             identity,
+            gguf,
             batch_size: (settings.batch_size.max(1) as usize).min(256),
             state: Mutex::new(state),
         })
@@ -958,6 +1070,11 @@ impl ExternalEmbedder {
                 .map_or(Json::Null, Json::String);
             report["device"] = Json::String(identity.device.clone());
         }
+        if let Some(meta) = &self.gguf {
+            report["gguf"] =
+                json!({"stem": meta.stem, "fingerprint": meta.fingerprint, "n_embd": meta.n_embd});
+            report["space"] = self.space().map_or(Json::Null, Json::String);
+        }
         Ok(report)
     }
 
@@ -996,10 +1113,22 @@ impl ExternalEmbedder {
     /// A declared host gets `declared/<family>@<model_id>:<dim>`: its
     /// numerics are the owner's, but it is never the in-process engine's
     /// space, so the space pin keeps the two from mixing either way.
+    /// A llama.cpp host that reports its GGUF gets `gguf/<stem>+p<6hex>:<dim>`.
     pub fn space(&self) -> Option<String> {
-        match &self.identity {
-            Some(row) => row.space.clone(),
-            None => Some(declared_space(&self.family, &self.model_id, self.dim)),
+        match (&self.identity, &self.gguf) {
+            (Some(row), _) => row.space.clone(),
+            (None, Some(meta)) => Some(gguf_space(meta, self.dim)),
+            (None, None) => Some(declared_space(&self.family, &self.model_id, self.dim)),
+        }
+    }
+
+    /// Older pins this session's space accepts and upgrades: a GGUF host
+    /// accepts the `declared/...` pin 0.17.0 wrote for the same family,
+    /// model id and width.
+    pub fn space_aliases(&self) -> Vec<String> {
+        match (&self.identity, &self.gguf) {
+            (None, Some(_)) => vec![declared_space(&self.family, &self.model_id, self.dim)],
+            _ => Vec::new(),
         }
     }
 
@@ -1064,7 +1193,7 @@ impl ExternalReranker {
         let mut identity = None;
         if settings.rerank_identity == "auto" {
             match probe_identity(&client, &base, &headers) {
-                Ok(row) => identity = row,
+                Ok(probe) => identity = probe.identity,
                 Err(err) if !settings.rerank_family.is_empty() => {
                     tracing::warn!(
                         "[rerank] identity probe failed ({err}); using the declared '{}' contract",
@@ -1735,6 +1864,10 @@ impl Embedder for ExternalEmbedder {
         ExternalEmbedder::space(self)
     }
 
+    fn space_aliases(&self) -> Vec<String> {
+        ExternalEmbedder::space_aliases(self)
+    }
+
     fn counter(&self) -> String {
         ExternalEmbedder::counter(self).unwrap_or_else(|_| self.counter_declared.clone())
     }
@@ -2041,5 +2174,71 @@ mod tests {
         let engine = ExternalEmbedder::open(&settings).unwrap();
         let err = engine.encode_one("fox", "Document").unwrap_err();
         assert_eq!(err.code, "EXTERNAL_UNAVAILABLE");
+    }
+
+    /// A `GET /v1/models` row as llama-server b10715 answers it.
+    fn llama_row(id: &str, size: u64, ftype: &str) -> Map<String, Json> {
+        json!({
+            "id": id, "aliases": [id], "object": "model", "owned_by": "llamacpp",
+            "meta": {"vocab_type": true, "n_vocab": 128256, "n_ctx": 8192,
+                     "n_ctx_train": 8192, "n_embd": 768, "n_params": 211766016,
+                     "size": size, "ftype": ftype}
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    #[test]
+    fn gguf_meta_fingerprints_the_file_the_host_reports() {
+        let f16 = llama_row("C:/models/jina-v5-text-nano-f16.gguf", 423570432, "F16");
+        let meta = GgufMeta::from_row(&f16).unwrap();
+        assert_eq!(meta.stem, "jina-v5-text-nano-f16");
+        assert_eq!(meta.n_embd, 768);
+        assert_eq!(meta.fingerprint.len(), 6);
+        // Stable: the pin is part of the graph, so this value must not drift.
+        assert_eq!(GgufMeta::from_row(&f16).unwrap(), meta);
+        assert_eq!(
+            gguf_space(&meta, 768),
+            format!("gguf/jina-v5-text-nano-f16+p{}:768", meta.fingerprint)
+        );
+
+        // Another quantization: another size and ftype, another fingerprint.
+        let q8 = llama_row("C:/models/jina-v5-text-nano-f16.gguf", 227000000, "Q8_0");
+        assert_ne!(
+            GgufMeta::from_row(&q8).unwrap().fingerprint,
+            meta.fingerprint
+        );
+
+        // The path and the `:` of an -hf id never reach the space.
+        let hf = llama_row("ggml-org/embeddinggemma-2-GGUF:BF16", 1, "BF16");
+        assert_eq!(
+            GgufMeta::from_row(&hf).unwrap().stem,
+            "embeddinggemma-2-GGUF-BF16"
+        );
+
+        // A row without the hashed fields is not a GGUF identity.
+        let mut bare = f16.clone();
+        bare["meta"].as_object_mut().unwrap().remove("n_params");
+        assert!(GgufMeta::from_row(&bare).is_none());
+        let mut old = f16.clone();
+        old["meta"].as_object_mut().unwrap().remove("ftype");
+        assert!(GgufMeta::from_row(&old).is_some(), "ftype is optional");
+    }
+
+    #[test]
+    fn select_gguf_takes_the_only_row_or_the_named_one() {
+        let a = llama_row("a.gguf", 1, "F16");
+        let b = llama_row("b.gguf", 2, "F16");
+        let plain = json!({"id": "x", "object": "model"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let one = [plain.clone(), a.clone()];
+        assert_eq!(select_gguf(&one, "anything").unwrap().stem, "a");
+        let two = [a, b];
+        assert_eq!(select_gguf(&two, "b.gguf").unwrap().stem, "b");
+        assert!(select_gguf(&two, "c.gguf").is_none());
+        assert!(select_gguf(&[plain], "x").is_none());
     }
 }

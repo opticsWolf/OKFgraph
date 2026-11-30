@@ -937,8 +937,15 @@ pub(crate) fn pin_graph(store: &Store, settings: &Settings, engine: &dyn Embedde
     if empty || store.meta_text("embedding_model")?.is_none() {
         store.set_meta_text("embedding_model", engine.model_id())?;
     }
-    if empty || store.meta_text("embedding_space")?.is_none() {
-        if let Some(space) = engine.space() {
+    let pinned_space = store.meta_text("embedding_space")?;
+    if let Some(space) = engine.space() {
+        // An empty graph, a graph without a space pin, or a pin an older
+        // release wrote for this engine (accepted by check_engine_pins):
+        // write this engine's space.
+        let upgrade = pinned_space
+            .as_ref()
+            .is_some_and(|pinned| *pinned != space && engine.space_aliases().contains(pinned));
+        if empty || pinned_space.is_none() || upgrade {
             store.set_meta_text("embedding_space", &space)?;
         }
     }

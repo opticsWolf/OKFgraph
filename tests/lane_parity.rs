@@ -1,8 +1,8 @@
 //! OKF-8 acceptance: lane A (in-process embroider), lane B (an embroider
 //! host over HTTP) and lane C (a declared host such as llama-server) on
 //! copies of one bundle. A and B must pin the same space and store the same
-//! vectors (`abs = 0`); C pins a declared space, and the pins keep the
-//! lanes apart.
+//! vectors (`abs = 0`); C pins `gguf/<stem>+p<6hex>:<dim>` (llama.cpp) or a
+//! declared space (other hosts), and the pins keep the lanes apart.
 //!
 //! Needs running hosts, so it is ignored by default:
 //!
@@ -246,9 +246,39 @@ fn lanes_a_b_c_pin_and_match() {
     import(&c, &c_settings);
     let gc = read_graph(&c.db());
     println!("lane C: {} vectors, space {}", gc.vectors.len(), gc.space);
-    assert_eq!(gc.space, format!("declared/{c_family}@{c_model}:{c_dim}"));
+    let declared = format!("declared/{c_family}@{c_model}:{c_dim}");
     assert_eq!(gc.vectors.len(), ga.vectors.len(), "C stores the same rows");
     assert!(gc.vectors.values().all(|v| v.len() as u64 == c_dim));
+    if gc.space.starts_with("gguf/") {
+        // llama.cpp reported its GGUF: `gguf/<stem>+p<6hex>:<dim>`.
+        let (_, rest) = gc.space.split_once("+p").expect("gguf space has +p");
+        let (hex, dim) = rest.split_once(':').expect("gguf space has :dim");
+        assert!(hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(dim, c_dim.to_string());
+
+        // A 0.17.0 graph pinned the declared space: accepted, and the next
+        // write upgrades it to the GGUF pin.
+        {
+            let settings = Settings {
+                db_path: c.db().to_string_lossy().into_owned(),
+                ..Default::default()
+            };
+            let store = Store::open_writable(&settings).unwrap();
+            store.set_meta_text("embedding_space", &declared).unwrap();
+        }
+        let old = search(&c, &c_settings);
+        assert_eq!(
+            old["ok"], true,
+            "the 0.17.0 declared pin is accepted: {old}"
+        );
+        std::fs::write(c.bundle().join("added.md"), "# Added\n\nA new note.\n").unwrap();
+        import(&c, &c_settings);
+        let upgraded = read_graph(&c.db()).space;
+        println!("lane C: {declared} upgraded to {upgraded}");
+        assert_eq!(upgraded, gc.space, "the next write upgrades the pin");
+    } else {
+        assert_eq!(gc.space, declared);
+    }
 
     // The pins keep the lanes apart, both ways.
     let a_via_c = search(

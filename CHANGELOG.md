@@ -8,16 +8,33 @@ commit history, newest first.
 
 ### Added
 
+- **The GGUF space pin.** A llama.cpp host that reports its model at
+  `GET /v1/models` (`data[].meta`) now writes the space
+  `gguf/<stem>+p<6hex>:<dim>`: the file name plus a SHA-256 fingerprint of
+  `n_vocab`, `n_ctx_train`, `n_embd`, `n_params`, `size` and `ftype`. Another
+  quantization or model under the same name is refused
+  (`SPACE_PIN_MISMATCH`, `differs: "space"`); embroider, GGUF and plain
+  declared spaces never mix (`differs: "host"`). A known `embed_family`
+  whose native width is not the GGUF's `n_embd` is `CONFIG_INVALID`.
+  `docs/external-api.md` describes the hash exactly.
+- `Embedder::space_aliases()`: pins an older release wrote for the same
+  engine. A llama.cpp graph from 0.17.0 (`declared/...`) is accepted and
+  its next write upgrades the pin to the gguf space, with no re-embed.
 - `tests/lane_parity.rs`, the OKF-8 lane test (ignored by default; needs
   running hosts). It imports one bundle through lane A (in-process
   embroider), lane B (`python -m embroider.serve`) and lane C (a declared
   host such as llama-server), then checks that A and B pin one space and
-  store identical vectors (`abs = 0`), that C pins
-  `declared/<family>@<model_id>:<dim>`, and that a graph refuses the other
-  kind of host. First run (0.17.0, CPU, fp32, 512 dims): 42 rows, max
-  |A − B| = 0; lane C on a jina-embeddings-v5-text-nano GGUF (llama.cpp
-  b10715). On Windows set `ORT_DYLIB_PATH` to an ONNX Runtime 1.31 DLL, or
-  a system `onnxruntime.dll` (1.17) aborts lane A.
+  store identical vectors (`abs = 0`), C's gguf (or declared) pin and its
+  upgrade from a 0.17.0 pin, and that a graph refuses the other kind of
+  host. First run (CPU, fp32, 512 dims): 42 rows, max |A − B| = 0; lane C
+  on a jina-embeddings-v5-text-nano GGUF (llama.cpp b10715). On Windows
+  set `ORT_DYLIB_PATH` to an ONNX Runtime 1.31 DLL, or a system
+  `onnxruntime.dll` (1.17) aborts lane A.
+
+### Changed
+
+- A GGUF text host turns image ingestion to captions, as a declared host
+  does.
 
 ## [0.17.0] — 2026-11-30
 

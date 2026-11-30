@@ -1,4 +1,4 @@
-# OKFgraph 0.17.0
+# OKFgraph 0.18.0
 
 [![PyPI](https://img.shields.io/badge/pypi-okfgraph-blue)](https://pypi.org/project/okfgraph/)
 [![crates.io](https://img.shields.io/crates/v/okfgraph.svg)](https://crates.io/crates/okfgraph)
@@ -22,15 +22,18 @@ Since 0.16.0 the implementation has been **Rust**. One native core powers the
 CLI, MCP server, HTTP owner and Python facade. Python is a thin PyO3 layer with
 the same public API as 0.15; there is no Python core and no Python fallback.
 
-0.17.0 makes okfgraph something other programs can build on. It adds a
-client-only Rust build with no database or ONNX Runtime, a typed and versioned
-op contract (`okf-ops/1`), an async client with typed jobs, a daemon lifecycle
-a manager can rely on, settings by file plus a JSON Schema, and per-lane vector
-space pins on `/health`. It also moves to ladybug 0.23. **The first open of a
-graph upgrades its storage (one way):** read
-[Upgrading ladybug](#upgrading-ladybug-023-okfgraph-017) first. The Python API
-and the CLI, MCP and HTTP ops are unchanged. See
-[`docs/release-notes-0.17.0.md`](docs/release-notes-0.17.0.md).
+0.18.0 breaks one thing on purpose. **`okf serve` now wants a bearer token on
+every route but `GET /health`, `/mcp` included.** The owner writes 64 hex
+characters to `<db>.serve.token` (readable only by its user) and names the
+file in the discovery record, so `OkfClient::connect`, Python
+`okfgraph.connect`, `okf` and `okf-mcp --connect` pick the token up
+themselves; any other client passes `token=` or `OKFGRAPH_TOKEN`, or the owner
+runs with `--no-auth`. The same release runs the long ops as cancellable jobs
+with Server-Sent Event progress, adds client leases, `--idle-exit` and
+`POST /admin/shutdown` so an owner can be managed by another program, and pins
+a llama.cpp host by the GGUF file it serves. `okf serve` also binds loopback
+only and refuses a non-loopback `Host` unless you pass `--allow-remote`. See
+[`docs/release-notes-0.18.0.md`](docs/release-notes-0.18.0.md).
 
 Design stance: **one wheel, few dependencies, no legacy fallbacks.** Embeddings
 run through the `embroider` Rust crate (ONNX Runtime, no torch / transformers /
@@ -56,7 +59,7 @@ inside the wheel. What isn't needed isn't installed.
 | **Export** | OKF round-trip with See Also / Cited By enrichment and index files, or `--flavor obsidian` (`[[Title]]` wikilinks, no index files, edge-lossless re-import) |
 | **Images** | Caption-based (`mode=text`) or image-content (`mode=optional`/`omni`) with content-hash dedup and the `okf-asset://` protocol; unsafe asset ids are refused |
 | **Surfaces** | Python (`OKFRouter`, `OKFClient`), 30-command `okf` CLI (29 from 0.15 plus `settings`), 11 MCP tools over stdio or `/mcp`, and one `okf serve` owner over TCP or POSIX UDS |
-| **Jobs** | In-memory HTTP job lane; `reembed` is job-capable and claims the active slot before it is queued |
+| **Jobs** | In-memory HTTP job lane; `reembed`, `import_files`, `import_bundle`, `sync`, `produce`, `reindex` and `export_bundle` run as jobs, one at a time, with progress over `GET /jobs/<id>/events` (SSE) and cooperative cancel |
 
 ---
 
@@ -164,8 +167,8 @@ with embroider's, in either direction. The known families are `embeddinggemma-2`
 ### Rust crate
 
 ```toml
-okfgraph = "0.17"                                   # everything, as the wheel
-okfgraph = { version = "0.17", default-features = false, features = ["client"] }
+okfgraph = "0.18"                                   # everything, as the wheel
+okfgraph = { version = "0.18", default-features = false, features = ["client"] }
 ```
 
 The defaults (`store`, `producer-sqlite`, `embed`, `external`, `vision`) build
@@ -492,7 +495,11 @@ Write/ingest (17):
 - v10 databases and bundles remain compatible. Rust opens and writes them
   without conversion.
 - Older or schema-less databases are refused with `CONFIG_INVALID`. Migrate
-  once with Python 0.15, then reopen with 0.17.
+  once with Python 0.15, then reopen with 0.18.
+- A 0.17 client that calls a 0.18 `okf serve` directly gets 401
+  `AUTH_REQUIRED` on every route but `GET /health`; it cannot read the token
+  file. Use a 0.18 client's `connect`, pass the token, or run the owner with
+  `--no-auth`.
 - 0.17's first open upgrades a graph's ladybug storage (49 → 53). After that,
   0.16 and Python 0.15 cannot open it; back it up first.
 - Do not run a Python 0.15 core and the Rust core in one process. The

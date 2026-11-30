@@ -4,7 +4,7 @@ This is the executable form of §5 of `docs/plan-rust-core.md`. Every unchecked
 item is a release blocker for its stage. Status values: `open`, `wip`,
 `covered`, `waived` (waivers require the parity report).
 
-**Status note (0.17.0):** sections A–D keep their M0–M3 planning granularity;
+**Status note (0.18.0):** sections A–D keep their M0–M3 planning granularity;
 they are exercised end-to-end by the differential matrix, semantic DB dumps
 and fuzz properties rather than by ticking each box. Sections E–J record the
 binding contract for the shipped release.
@@ -66,7 +66,20 @@ Command and environment lookup: [`docs/quickref.md`](quickref.md).
 - [x] `okf serve` routes `/health`, `/ops`, `/ops/{op}`, `/jobs*`, discovery
       file, and in-memory jobs with submit/poll/list/cancel (`check_jobs.py`),
       plus the 11 MCP tools on `/mcp` (`check_mcp_http.py`). Job records use
-      the Python field names/statuses and cooperative reembed cancellation.
+      the Python field names/statuses and cooperative cancellation.
+- [x] 0.18: `JOB_OPS` covers `reembed`, `import_files`, `import_bundle`, `sync`,
+      `produce`, `reindex` and `export_bundle`; one job at a time, 409
+      `JOB_IN_PROGRESS` for a second job or a write meanwhile, and
+      `GET /jobs/{id}/events` streams `progress` then one terminal event
+      (`check_jobs.py`).
+- [x] 0.18: the owner wants `Authorization: Bearer` on every route but
+      `GET /health` (401 `AUTH_REQUIRED`, `/mcp` included), refuses a
+      non-loopback `Host` (421 `HOST_REFUSED`) and binds loopback only; a 0.17
+      client gets 401. `check_mcp_http.py`, `check_mcp_connect.py` and
+      `check_client.py` send the token.
+- [x] 0.18: `POST /leases`, renew, release, `--idle-exit`, `POST
+      /admin/shutdown`; `/health` reports `auth`, `leases`, `jobs`,
+      `idle_exit`, and `okf` / `okf-mcp --connect` hold a lease.
 - [x] Concurrent callers are serialised by one per-owner `op_lock`
       (`check_client.py`).
 - [x] CLI/mcp proxy borrow a live owner via `server::client` discovery;
@@ -91,8 +104,8 @@ Command and environment lookup: [`docs/quickref.md`](quickref.md).
 - [x] `okfgraph.errors`: classes, codes, `envelope()`
 - [x] `okfgraph.models`: `ConceptModel`, `ChunkModel`, `ImageAssetModel`
 - [x] `okfgraph.client`: `OKFClient`, `OPS`, `discover`, `serve_file_for`,
-      including `reembed_job()` through the HTTP job lane (`check_client.py`,
-      `check_jobs.py`).
+      `token_for`, `connect` (0.18), including `reembed_job()` through the HTTP
+      job lane (`check_client.py`, `check_jobs.py`).
 - [x] `okfgraph.settings` constants and 52-row table view (`check_facade.py`)
 - [x] `okf`, `okf-mcp`, `-m okfgraph.cli`, `-m okfgraph.mcp_server` (all
       delegate to the Rust binaries/functions).
@@ -107,6 +120,9 @@ Command and environment lookup: [`docs/quickref.md`](quickref.md).
 - [x] missing/incompatible PDF plugin = `CONVERSION_FAILED` + install hint (was `INTERNAL`)
 - [x] Python README's advanced component access intentionally gone
 - [x] free-threaded Python builds out of scope for first release
+- [x] 0.18: `okf serve` wants a bearer token on every route but `GET /health`
+      and binds loopback only. A 0.17 client that calls it directly gets 401
+      `AUTH_REQUIRED`; the fix is a 0.18 client, the token, or `--no-auth`.
 
 ## H. On-disk / native pins
 
@@ -157,6 +173,7 @@ Command and environment lookup: [`docs/quickref.md`](quickref.md).
 - [x] BibTeX brace unwrapping/trimming and export See Also matching follow
       Python.
 - [x] CLI PDF batches expand files, folders and globs with per-file reports.
-- [x] `JOB_OPS = ["reembed"]` claims the active slot at submit; job views keep
-      Python phase, elapsed and kwargs.
+- [x] `JOB_OPS` spans `reembed`, `import_files`, `import_bundle`, `sync`,
+      `produce`, `reindex`, `export_bundle`; job views keep Python phase,
+      elapsed and kwargs, plus `progress` and `cancellable`.
 - [x] MCP HTTP tools acquire the owner `op_lock`, matching HTTP ops and jobs.

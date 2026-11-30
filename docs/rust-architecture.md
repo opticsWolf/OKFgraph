@@ -1,4 +1,4 @@
-# Rust architecture (0.17.0)
+# Rust architecture (0.18.0)
 
 This is the architecture of the shipped implementation. The older
 `docs/architecture.md` is retained as historical Python 0.15 design evidence.
@@ -15,15 +15,60 @@ is verified against `GET /health` before use.
 All ops run through `Router::call`. The server serializes them with one
 per-owner `op_lock`; writes additionally take a 300 s inter-process
 `<db>.lock` compatible with Python `fasteners`. Cancellation stays lock-free
-and cooperative. HTTP ops, reembed jobs and the MCP tools all pass through
-that same `op_lock`; only `reembed` is accepted as a job, and it claims the
-active reembed slot before the queued record is published.
+and cooperative. HTTP ops, jobs and the MCP tools all pass through that same
+`op_lock`. Every op in `JOB_OPS` (`reembed`, `import_files`,
+`import_bundle`, `sync`, `produce`, `reindex`, `export_bundle`) is accepted
+only while no job runs, and a `reembed` job claims its slot before the queued
+record is published.
 
-`okf serve` writes the versioned discovery file (`format: 1`, with `version`
-and `contract`) atomically, only after the database is open and locked, and
-removes it on a clean exit; Ctrl+C, SIGTERM and the Windows console signals
-cancel running jobs first. A database held by another process exits 3 with
-one JSON line naming the holder.
+`okf serve` writes the versioned discovery file (`format: 1`, with `version`,
+`contract`, `auth` and `token_file`) atomically, only after the database is
+open and locked, and removes it with the token file on a clean exit; Ctrl+C,
+SIGTERM and the Windows console signals cancel running jobs first. A database
+held by another process exits 3 with one JSON line naming the holder.
+
+## HTTP surface: access, jobs and lifetime
+
+One axum app, one middleware (`guard`), one `AppState` holding the router, the
+`op_lock`, `Access`, `JobManager`, `LeaseManager`, `Activity` and the stop
+notify.
+
+**Access (OKF-7).** `Access { token, allow_remote }` carries the bearer token.
+`guard` answers 421 `HOST_REFUSED` when the `Host` header is not loopback
+(`localhost`, `*.localhost`, a loopback IP), `--allow-remote` excepted; then it
+lets `GET /health` through and compares `Authorization: Bearer` byte by byte
+in constant time on every other route, `/mcp` included, answering 401
+`AUTH_REQUIRED` with `WWW-Authenticate: Bearer`. `okf serve` binds loopback
+only; another address is `CONFIG_INVALID` without `--allow-remote`. Before the
+discovery record is written it writes the token: 64 random hex characters to
+`<db>.serve.token`, mode 0600, or on Windows an ACL for the current user
+instead, set before the token lands. `--no-auth` writes no token, sets
+`auth: false` and warns on stderr.
+
+**Jobs (OKF-5).** `JobManager` keeps job views in memory next to the cancel
+flags. Submitting a job while another runs, or a write over `POST /ops/<op>`
+while any job runs, is refused at once with 409 `JOB_IN_PROGRESS`
+(`REEMBED_IN_PROGRESS` during a reembed) and `fields.job`; reads keep working.
+A view carries `progress {fraction, done, total, message}` and `cancellable`.
+`GET /jobs/<id>/events` serialises the same view as Server-Sent Events over
+`futures_util::stream`: one `progress` event per change, then exactly one
+`done`, `failed` or `cancelled` with the final view. Cancellation is
+cooperative: a reembed and a job-lane `import_files` (batches of 16,
+`ops::IMPORT_JOB_BATCH`) stop at their next batch and commit what finished; a
+cancelled import reports `resumable` and `imported {files, total}`, and
+rerunning it finishes the work. Other job ops stop only while still queued.
+
+**Lifetime (OKF-6).** `LeaseManager` holds `lease_id -> {client, pid,
+expires}` with a 60 s `LEASE_TTL`. `POST /leases`, `POST /leases/<id>/renew`
+and `DELETE /leases/<id>` take, extend and drop one. `Activity` counts
+in-flight requests, so `--idle-exit SECONDS` can stop the owner once no live
+lease, no unfinished job and no request (`GET /health` aside) was seen for
+that long. `POST /admin/shutdown` fires the same stop notify as a signal; both
+run the graceful shutdown that cancels jobs, waits up to 60 s, then removes
+the discovery record, the token and a Unix socket. `/health` reports `auth`,
+`leases`, `jobs` and `idle_exit`. `okf` and `okf-mcp --connect` take a lease
+while they borrow an owner; the blocking client's `OpHttpClient::lease`
+renews it on a thread until its guard drops.
 
 ## Features and the client build
 
@@ -54,15 +99,25 @@ features and the op catalog, and `OkfClient::connect` refuses another major
 (`CONTRACT_MISMATCH`). The recorded fixtures in `tests/contract/okf-ops-1/`
 cannot change without a new major (`scripts/check_contract_fixtures.py`).
 
+`client::OkfClient` also reads the server side of the 0.18 surfaces: `connect`
+finds the owner and its token, `with_token` pins one by hand, `job_events`
+returns a `JobEvents` whose `next` yields one event, and `take_lease`,
+`renew_lease`, `release_lease` and `shutdown` cover the owner's lifetime.
+
 ## Vector spaces and pins
 
 A graph pins its embedding model, width, precision and vector space. The
 in-process engine and an embroider host name an embroider space
 (`embroider/<model>@<rev>:<precision>:<dim>:<max_len>:<tuning>:<contract>`);
-a declared external host (no `/v1/models` identity) names
-`declared/<family>@<model_id>:<dim>`. The two kinds never match, so a graph
-refuses the other kind with `SPACE_PIN_MISMATCH` (`differs: "host"`), and
-`okf reembed` is the only way across. `/health.pins` shows the graph's pin
+a llama.cpp host that reports its model on `GET /v1/models` names
+`gguf/<stem>+p<6hex>:<dim>` (file name plus a fingerprint of `n_vocab`,
+`n_ctx_train`, `n_embd`, `n_params`, `size` and `ftype`); a declared external
+host (no `/v1/models` identity) names `declared/<family>@<model_id>:<dim>`.
+The three kinds never match, so a graph refuses the other kind with
+`SPACE_PIN_MISMATCH` (`differs: "host"`), and `okf reembed` is the only way
+across. A 0.17.0 `declared/...` pin on a llama.cpp host is accepted and
+upgraded to the gguf space on the next write, with no re-embed.
+`/health.pins` shows the graph's pin
 next to the loaded engine's without loading one. A declared text lane sends
 images to captions, since image vectors share the embroider text space.
 

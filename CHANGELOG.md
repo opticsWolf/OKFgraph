@@ -6,11 +6,14 @@ commit history, newest first.
 
 ## [Unreleased]
 
+## [0.18.0] — 2026-11-30
+
 **Breaking: `okf serve` now wants a bearer token** on every route but
 `GET /health` (OKF-7). Clients that find the owner through its discovery
 record (`OkfClient::connect`, Python `okfgraph.connect`, `okf`, `okf-mcp
 --connect`) pick it up themselves; others pass `token=` or set
-`OKFGRAPH_TOKEN`, or the owner runs with `--no-auth`. This is 0.18.0.
+`OKFGRAPH_TOKEN`, or the owner runs with `--no-auth`. This is 0.18.0; see
+`docs/release-notes-0.18.0.md`.
 
 ### Added
 
@@ -47,6 +50,16 @@ record (`OkfClient::connect`, Python `okfgraph.connect`, `okf`, `okf-mcp
   `blocking::connect`; Python `OKFClient(..., token=)`, `token_for` and
   `connect`. `--no-auth` turns it off with a warning.
 - The `JOB_IN_PROGRESS`, `AUTH_REQUIRED` and `HOST_REFUSED` codes.
+- `tests/lane_parity.rs`, the OKF-8 lane test (ignored by default; needs
+  running hosts). It imports one bundle through lane A (in-process
+  embroider), lane B (`python -m embroider.serve`) and lane C (a declared
+  host such as llama-server), then checks that A and B pin one space and
+  store identical vectors (`abs = 0`), C's gguf (or declared) pin and its
+  upgrade from a 0.17.0 pin, and that a graph refuses the other kind of
+  host. First run (CPU, fp32, 512 dims): 42 rows, max |A − B| = 0; lane C
+  on a jina-embeddings-v5-text-nano GGUF (llama.cpp b10715). On Windows
+  set `ORT_DYLIB_PATH` to an ONNX Runtime 1.31 DLL, or a system
+  `onnxruntime.dll` (1.17) aborts lane A.
 
 ### Changed (breaking)
 
@@ -56,6 +69,8 @@ record (`OkfClient::connect`, Python `okfgraph.connect`, `okf`, `okf-mcp
 - Every route but `GET /health`, `/mcp` included, wants the token.
 - `server::serve_with(settings, &ServeOptions)` carries the new options;
   `serve(settings, listen)` keeps its signature with the defaults.
+
+### Changed
 
 - **The GGUF space pin.** A llama.cpp host that reports its model at
   `GET /v1/models` (`data[].meta`) now writes the space
@@ -69,19 +84,6 @@ record (`OkfClient::connect`, Python `okfgraph.connect`, `okf`, `okf-mcp
 - `Embedder::space_aliases()`: pins an older release wrote for the same
   engine. A llama.cpp graph from 0.17.0 (`declared/...`) is accepted and
   its next write upgrades the pin to the gguf space, with no re-embed.
-- `tests/lane_parity.rs`, the OKF-8 lane test (ignored by default; needs
-  running hosts). It imports one bundle through lane A (in-process
-  embroider), lane B (`python -m embroider.serve`) and lane C (a declared
-  host such as llama-server), then checks that A and B pin one space and
-  store identical vectors (`abs = 0`), C's gguf (or declared) pin and its
-  upgrade from a 0.17.0 pin, and that a graph refuses the other kind of
-  host. First run (CPU, fp32, 512 dims): 42 rows, max |A − B| = 0; lane C
-  on a jina-embeddings-v5-text-nano GGUF (llama.cpp b10715). On Windows
-  set `ORT_DYLIB_PATH` to an ONNX Runtime 1.31 DLL, or a system
-  `onnxruntime.dll` (1.17) aborts lane A.
-
-### Changed
-
 - A GGUF text host turns image ingestion to captions, as a declared host
   does.
 

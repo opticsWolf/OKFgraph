@@ -1,6 +1,6 @@
 # Documentation index
 
-OKFgraph 0.17.0 is Rust-first. This index separates current documentation
+OKFgraph 0.18.0 is Rust-first. This index separates current documentation
 from historical design and release records. When a historical document
 conflicts with a current one, the current one wins.
 
@@ -10,9 +10,10 @@ conflicts with a current one, the current one wins.
 | --- | --- |
 | [`../README.md`](../README.md) | Install, quick start, surfaces, architecture overview |
 | [`quickref.md`](quickref.md) | One-page CLI/Python/ops/settings/env/error reference |
-| [`rust-architecture.md`](rust-architecture.md) | Runtime model, store, locks, search, ingest, packaging |
+| [`rust-architecture.md`](rust-architecture.md) | Runtime model, server access/jobs/lifetime, store, search, ingest, packaging |
 | [`python-binding.md`](python-binding.md) | Supported Python public API and failure behavior |
 | [`migration-guide.md`](migration-guide.md) | Upgrading from Python 0.15 |
+| [`release-notes-0.18.0.md`](release-notes-0.18.0.md) | Bearer token on `okf serve`, jobs and events, leases, idle exit, GGUF pins |
 | [`release-notes-0.17.0.md`](release-notes-0.17.0.md) | Client build, op contract, lifecycle, settings schema, pins, ladybug 0.23 |
 | [`external-api.md`](external-api.md) | What an external embed, image or rerank host must answer |
 | [`release-notes-0.16.1.md`](release-notes-0.16.1.md) | Patch notes for the dependency refresh |

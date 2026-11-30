@@ -1,7 +1,54 @@
-# Migration guide — Python 0.15 and 0.16 to 0.17.0
+# Migration guide — Python 0.15 and 0.16 to 0.17.0, and 0.17 to 0.18.0
 
 See [`docs/README.md`](README.md) for the documentation map and
 [`quickref.md`](quickref.md) for the new command/op surface.
+
+## From 0.17 to 0.18
+
+- **The bearer token.** `okf serve` writes 64 random hex characters to
+  `<db>.serve.token` (0600, current-user ACL on Windows) and names the file in
+  the discovery record. Every route but `GET /health`, `/mcp` included, wants
+  it as `Authorization: Bearer <token>`; a missing or wrong token is 401
+  `AUTH_REQUIRED`.
+- **Which clients find it.** Anything that connects through the discovery
+  record reads the token itself: `OkfClient::connect`, `blocking::connect`,
+  Python `okfgraph.connect`, `okf` and `okf-mcp --connect`. Nothing changes
+  for them.
+- **Scripts that call the HTTP API.** Read `<db>.serve.token` (or the
+  `token_file` in `<db>.serve.json`) and pass it, or set `OKFGRAPH_TOKEN`;
+  Rust callers use `with_token(token)`, Python callers
+  `OKFClient(..., token=)`.
+- **`--no-auth`** serves without a token (with a warning on stderr). Use it
+  only where every local process is trusted.
+- **`--allow-remote`.** `okf serve` binds loopback only; another `--listen`
+  address is `CONFIG_INVALID`, and a request whose `Host` is not loopback is
+  421 `HOST_REFUSED` (DNS rebinding). `--allow-remote` allows both. The
+  default does not change.
+- **Long ops as jobs.** `reembed`, `import_files`, `import_bundle`, `sync`,
+  `produce`, `reindex` and `export_bundle` run as jobs, one at a time. A
+  second job, or a write over `POST /ops/<op>`, answers 409
+  `JOB_IN_PROGRESS` (`REEMBED_IN_PROGRESS` while a reembed runs) at once
+  instead of waiting on the owner lock; `fields.job` names the job. Reads keep
+  working. Callers that retried a write should treat 409 as "busy, retry"
+  rather than as a failure. `GET /jobs/<id>/events` streams progress and one
+  final `done` / `failed` / `cancelled`.
+- **Cancelling.** `reembed` and `import_files` stop at a batch boundary and
+  report `cancelled` plus `resumable`; rerunning an `import_files` job
+  finishes it. The other job ops can be cancelled only while queued.
+- **Managing owners.** Leases are new (OKF-6): `POST /leases {client, pid}`
+  → `{lease_id, ttl: 60}`, `POST /leases/<id>/renew`, `DELETE /leases/<id>`.
+  `okf serve --idle-exit SECONDS` exits once no lease, job or request was live
+  that long, so a supervisor that wants an owner to stay up takes a lease and
+  renews it. `POST /admin/shutdown` stops the owner like Ctrl+C (cancels jobs,
+  removes the discovery record, releases the database). `/health` reports
+  `auth`, `leases`, `jobs` and `idle_exit`.
+- **The GGUF space pin.** A llama.cpp host that reports its model at
+  `GET /v1/models` now pins `gguf/<stem>+p<6hex>:<dim>` instead of
+  `declared/<family>@<model_id>:<dim>`. A graph pinned by 0.17 is accepted and
+  takes the gguf pin on its next write, with no re-embed.
+- **Not changed:** storage (ladybug `=0.23.1` since v0.17.0, so no upgrade
+  step), schema v10, the Python API and the CLI verbs. Upgrade okf, okf-mcp
+  and every client together: a 0.17 client gets 401 from a 0.18 owner.
 
 ## From 0.16 to 0.17
 
@@ -32,13 +79,13 @@ See [`docs/README.md`](README.md) for the documentation map and
 - v10 databases and bundle trees are compatible. Rust opens and writes them
   without conversion.
 - Older or schema-less databases are refused with `CONFIG_INVALID`. Migrate
-  them once with Python 0.15, then reopen with 0.17.
+  them once with Python 0.15, then reopen with 0.17 or later.
 - Do not run a Python 0.15 core and the Rust core in one process. Use separate
   processes; the `<db>.lock` protocol excludes writers across both.
 
 ## Python API
 
-| 0.15 | 0.16 and 0.17 |
+| 0.15 | 0.16, 0.17 and 0.18 |
 | --- | --- |
 | `from okfgraph import OKFRouter` | unchanged |
 | `OKFRouter(...)` constructor kwargs | unchanged |
@@ -84,7 +131,8 @@ Errors keep the closed code set and envelope order
 - All writes refuse while a graph is detached; `detach` takes
   `rebuild=defer|force`.
 - `okf ingest --kind pdf --pdf-path` accepts several files, folders and globs.
-- HTTP jobs are in-memory and non-durable, and only `reembed` is job-capable.
+- HTTP jobs are in-memory and non-durable; seven ops run as jobs (see
+  **From 0.17 to 0.18**).
 - `wal_mode` is accepted for compatibility but is a no-op: `lbug` (0.22 and 0.23)
   always journals through WAL.
 

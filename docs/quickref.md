@@ -1,4 +1,4 @@
-# Quick reference — OKFgraph 0.17.0
+# Quick reference — OKFgraph 0.18.0
 
 One-page reference for the Rust-backed release. For explanation, see
 [`docs/rust-architecture.md`](rust-architecture.md) and
@@ -17,14 +17,20 @@ Use one of `cpu` or `gpu`, never both. Supported: Windows x64, Linux x86_64,
 macOS arm64; Python 3.12–3.14. One wheel carries the facade, the Rust core and
 the native PDF/Office plugin; `pdf` remains an accepted alias.
 
-**Upgrading from 0.16:** the first open upgrades a graph's ladybug storage
-(49 → 53, one way). Back up `graph.db` (and `graph.db.wal`) first.
+**Upgrading from 0.17 to 0.18:** `okf serve` wants a bearer token on every
+route but `GET /health` (401 `AUTH_REQUIRED`), binds loopback only, and
+refuses a non-loopback `Host` (421 `HOST_REFUSED`). The token is in
+`<db>.serve.token`, named by the discovery record; `connect` helpers read it
+for you. `--no-auth` turns it off.
+
+**Upgrading from 0.16 to 0.17:** the first open upgrades a graph's ladybug
+storage (49 → 53, one way). Back up `graph.db` (and `graph.db.wal`) first.
 
 Rust crate:
 
 ```toml
-okfgraph = "0.17"                      # store, producer-sqlite, embed, external, vision
-okfgraph = { version = "0.17", default-features = false, features = ["client"] }
+okfgraph = "0.18"                      # store, producer-sqlite, embed, external, vision
+okfgraph = { version = "0.18", default-features = false, features = ["client"] }
 ```
 
 Features: `meta` (settings, model metadata, ops, contract), `client` (async
@@ -110,13 +116,22 @@ okf serve --listen 0.0.0.0:8765 --allow-remote   # non-loopback: opt in
 from okfgraph import OKFClient, connect, discover, token_for
 
 client = connect("graph.db")      # discovery + token; None without an owner
-client = OKFClient("http://127.0.0.1:8765", token=token_for("graph.db"))
+client = client or OKFClient("http://127.0.0.1:8765", token=token_for("graph.db"))
 client.health()
 client.search("retrieval", limit=5)
 ```
 
 HTTP: `GET /health`, `GET /ops`, `POST /ops/<op>`, `/jobs`, `/leases`,
 `POST /admin/shutdown`, `/mcp`.
+
+```bash
+TOKEN=$(cat graph.db.serve.token)
+curl -s localhost:8765/health | jq .data        # no token on /health
+curl -s -H "Authorization: Bearer $TOKEN" localhost:8765/ops
+curl -s -H "Authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"query": "retrieval", "limit": 5}' localhost:8765/ops/search
+```
 
 **Auth (0.18).** `okf serve` writes a fresh bearer token to
 `<db>.serve.token` (mode 0600; on Windows an ACL for the current user only)
@@ -207,6 +222,7 @@ CLI flags override environment variables, which override TOML.
 | --- | --- |
 | `OKFGRAPH_DB`, `OKFGRAPH_DIM`, `OKFGRAPH_MODEL`, `OKFGRAPH_BUNDLE` | Common settings aliases |
 | `OKFGRAPH_NO_SERVER=1` | Force CLI/MCP to open the DB locally |
+| `OKFGRAPH_TOKEN` | Bearer token a client sends when the discovery record names no token file |
 | `OKFGRAPH_PDF_PLUGIN` | Override native PDF plugin path |
 | `OKFGRAPH_NO_CHUNKING` | Disable chunking (inverted `OKFGRAPH_ENABLE_CHUNKING`) |
 | `OKFGRAPH_WRITE_LOCK_TIMEOUT` | Test-only lock timeout override |
@@ -218,7 +234,7 @@ CLI flags override environment variables, which override TOML.
 
 ## Error codes
 
-Closed set shared with Python 0.15:
+Closed set shared with Python 0.15, plus the additions marked below:
 
 - Usage: `BAD_VALUE`, `MISSING_PARAM`, `FILE_NOT_FOUND`, `CONFIG_INVALID`
 - State: `UNKNOWN_CONCEPT`, `UNKNOWN_ASSET`, `NOT_RECOVERABLE`, `DETACHED`,
@@ -227,6 +243,9 @@ Closed set shared with Python 0.15:
   `PRECISION_PIN_MISMATCH`, `SPACE_PIN_MISMATCH`, `IMAGE_PIN_MISMATCH`,
   `VISION_INCOMPATIBLE`, `EXTERNAL_UNAVAILABLE`, `CONVERSION_FAILED`,
   `NO_ORT_RUNTIME`, `EMBROIDER_TOO_OLD`, `REEMBED_IN_PROGRESS`,
+  `JOB_IN_PROGRESS` (0.18: another job, or a write during a job, is running),
+  `AUTH_REQUIRED` (0.18: missing or wrong bearer token, 401),
+  `HOST_REFUSED` (0.18: `Host` is not loopback, 421),
   `FEATURE_DISABLED` (0.17: the build left out a feature the op needs),
   `CONTRACT_MISMATCH` (0.17: the database's owner speaks another op contract), `INTERNAL`
 - Outcome: `DOCTOR_FINDINGS`, `LINT_ERRORS`, `DIFF_DIFFERENT`
@@ -239,6 +258,7 @@ Unknown codes normalize to `INTERNAL`. Empty Python `fields` are `null`.
 | --- | --- |
 | `<db>.lock` | Inter-process write lock; compatible with Python `fasteners` |
 | `<db>.serve.json` | Live `okf serve` discovery record |
+| `<db>.serve.token` | The owner's bearer token, 0600 (Windows: an ACL for the current user); removed on a clean exit |
 | `<root>/.okf-trash/<stamp>/` | Trashed source files (recoverable for 24 h) |
 | `<root>/_assets/` | Bundled image assets |
 | `OKF_CRASH_DIR` or platform state dir | Redacted crash reports (newest 20) |

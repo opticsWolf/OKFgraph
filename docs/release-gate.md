@@ -1,4 +1,4 @@
-# Manual release gate — OKFgraph 0.17.0
+# Manual release gate — OKFgraph 0.18.0
 
 Documentation for the release is indexed in [`docs/README.md`](README.md);
 operators should use [`docs/quickref.md`](quickref.md) during sign-off.
@@ -11,7 +11,7 @@ CUDA/ORT environment required by the full differential matrix.
 The full GPU-dependent parity suite is a **manual release gate** run on the
 maintainer's CUDA workstation before publishing a stable release. It must be
 recorded in the release evidence. No self-hosted GitHub runner is required for
-0.17.0.
+0.18.0.
 
 ## Prerequisites
 
@@ -60,7 +60,7 @@ cargo test -p okfgraph --no-default-features --test fuzz_robustness
 ```
 
 Expected: 111 all-feature tests, 86 no-default tests and 9 fuzz properties
-pass.
+pass (0.17.0 figures; refresh at sign-off).
 
 ### Full differential matrix
 
@@ -74,6 +74,8 @@ Expected:
 ```text
 TOTAL:73 FAILS:0
 ```
+
+(0.17.0 figures; refresh at sign-off.)
 
 `ingest-pdf-no-plugin` remains the one intentional skipped divergence (72
 comparable scenarios, 73 reported total). Any other op diff or DB diff fails
@@ -95,6 +97,8 @@ Expected:
 ops: 30, success: 30, typed error: 21, documented waivers: 9
 outputs scanned: 78
 ```
+
+(0.17.0 figures; refresh at sign-off.)
 
 ### Oracle independence
 
@@ -142,7 +146,7 @@ Store a short release note beside the parity output, for example
 `parity/out/release-gate.md`, containing:
 
 ```text
-release: 0.17.0
+release: 0.18.0
 python-core-in-tree: false
 commit: <sha>
 oracle: python-oracle-0.15.0 via parity/tools/oracle.py
@@ -157,7 +161,7 @@ date: <UTC date>
 
 ## Release condition
 
-A stable 0.17.0 may be published only when:
+A stable 0.18.0 may be published only when:
 
 - hosted CI is green on Windows x64, Linux x86_64 and macOS arm64;
 - the manual GPU matrix above is green and recorded;

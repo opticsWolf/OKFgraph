@@ -7,14 +7,26 @@
 //! server. It must not be called inside a tokio runtime; use
 //! [`super::OkfClient`] there.
 
-use super::{check_op, record_url, serves, unwrap_envelope, DEFAULT_TIMEOUT};
+use super::{check_op, env_token, record_url, serves, token_for, unwrap_envelope, DEFAULT_TIMEOUT};
 use crate::error::{OkfError, Result};
 use crate::meta::ops::OpClient;
 use serde_json::{Map, Value};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
-pub use super::discovery_file;
+pub use super::{discovery_file, token_file};
+
+/// A client for the live owner of `db_path`, with its token, or `None`.
+pub fn connect(
+    db_path: &str,
+    discover_timeout: Duration,
+    timeout: Duration,
+) -> Option<OpHttpClient> {
+    let url = discover(db_path, discover_timeout)?;
+    let client = OpHttpClient::with_timeout(&url, timeout).ok()?;
+    Some(client.with_token(token_for(db_path)))
+}
 
 /// URL of a live `okf serve` owning `db_path`, or `None` for a stale file.
 ///
@@ -36,11 +48,49 @@ pub struct OpHttpClient {
     http: Option<reqwest::blocking::Client>,
     #[cfg(unix)]
     socket: Option<PathBuf>,
+    token: Option<String>,
 }
 
 impl OpHttpClient {
+    /// A client for `url`, with the token from `OKFGRAPH_TOKEN` if set.
     pub fn new(url: &str) -> Result<Self> {
         Self::with_timeout(url, DEFAULT_TIMEOUT)
+    }
+
+    /// The same client, sending `token` as `Authorization: Bearer` (OKF-7).
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token = token;
+        self
+    }
+
+    /// `POST /leases` and a thread that renews it until the guard drops
+    /// (then it is released). An owner without leases (0.17) is an error.
+    pub fn lease(self: &Arc<Self>, client: &str) -> Result<LeaseGuard> {
+        let body = serde_json::json!({"client": client, "pid": std::process::id()});
+        let data = self.request("POST", "/leases", Some(body))?;
+        let id = data
+            .get("lease_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| OkfError::internal("lease answer without lease_id", "okf serve"))?
+            .to_string();
+        let ttl = data.get("ttl").and_then(Value::as_f64).unwrap_or(60.0);
+        let every = Duration::from_secs_f64((ttl / 3.0).max(1.0));
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let owner = Arc::clone(self);
+        let renew_id = id.clone();
+        let thread = std::thread::spawn(move || {
+            // Ends on drop (Disconnected) or on an explicit stop.
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(every)
+            {
+                let _ = owner.request("POST", &format!("/leases/{renew_id}/renew"), None);
+            }
+            let _ = owner.request("DELETE", &format!("/leases/{renew_id}"), None);
+        });
+        Ok(LeaseGuard {
+            id,
+            stop: Some(stop),
+            thread: Some(thread),
+        })
     }
 
     pub fn with_timeout(url: &str, timeout: Duration) -> Result<Self> {
@@ -60,6 +110,7 @@ impl OpHttpClient {
                     timeout,
                     http: None,
                     socket: Some(socket_path),
+                    token: env_token(),
                 });
             }
             #[cfg(not(unix))]
@@ -87,6 +138,7 @@ impl OpHttpClient {
             http: Some(http),
             #[cfg(unix)]
             socket: None,
+            token: env_token(),
         })
     }
 
@@ -102,6 +154,9 @@ impl OpHttpClient {
                     format!("{}{}", self.base, path),
                 )
                 .header("Content-Type", "application/json");
+            if let Some(token) = &self.token {
+                request = request.bearer_auth(token);
+            }
             if let Some(body) = &body {
                 request = request.json(body);
             }
@@ -140,8 +195,13 @@ impl OpHttpClient {
         stream.set_read_timeout(Some(self.timeout)).ok();
         stream.set_write_timeout(Some(self.timeout)).ok();
         let payload = body.map_or_else(String::new, |value| value.to_string());
+        let auth = self
+            .token
+            .as_ref()
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
         let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
             payload.len()
         );
         stream
@@ -160,6 +220,34 @@ impl OpHttpClient {
         let body_start = split + 4;
         serde_json::from_slice(&raw[body_start..])
             .map_err(|err| OkfError::internal(err.to_string(), "serde_json"))
+    }
+}
+
+/// A live lease from [`OpHttpClient::lease`]; dropping it releases it.
+pub struct LeaseGuard {
+    id: String,
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LeaseGuard {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Drop for LeaseGuard {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl OpClient for Arc<OpHttpClient> {
+    fn call(&self, op: &str, params: &Map<String, Value>) -> Result<Value> {
+        self.as_ref().call(op, params)
     }
 }
 

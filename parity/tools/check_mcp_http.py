@@ -20,8 +20,11 @@ EXPECTED_TOOLS = {
 }
 
 
-async def probe(url: str) -> None:
-    async with streamable_http_client(f"{url}/mcp") as (read, write):
+async def probe(url: str, token: str) -> None:
+    import httpx
+
+    http = httpx.AsyncClient(headers={"Authorization": f"Bearer {token}"})
+    async with http, streamable_http_client(f"{url}/mcp", http_client=http) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
             listed = await session.list_tools()
@@ -78,7 +81,9 @@ def main() -> None:
                 raise SystemExit(f"serve exited: {owner.stderr.read()}")
             time.sleep(0.1)
         assert url, "serve did not write its discovery file"
-        asyncio.run(probe(url))
+        from okfgraph.client import token_for
+
+        asyncio.run(probe(url, token_for(db) or ""))
     finally:
         owner.terminate()
         try:

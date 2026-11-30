@@ -13,6 +13,7 @@ use crate::settings::{row, SettingKind, Settings, SETTINGS};
 use clap::{Arg, ArgAction, ArgMatches, Command, Id};
 use serde_json::{json, Map, Value};
 use std::ffi::OsString;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// All 29 public CLI verbs (the oracle's `_COMMANDS` keys).
@@ -440,6 +441,19 @@ fn command_specs() -> Vec<Spec> {
                     .value_parser(clap::value_parser!(u16))
                     .conflicts_with("listen")
                     .help("Serve on 127.0.0.1:PORT; 0 picks a free port (the discovery file has the real URL)"),
+                Arg::new("no_auth")
+                    .long("no-auth")
+                    .action(ArgAction::SetTrue)
+                    .help("Serve without the bearer token (any local process can call every op)"),
+                Arg::new("allow_remote")
+                    .long("allow-remote")
+                    .action(ArgAction::SetTrue)
+                    .help("Allow a non-loopback --listen address and any Host header"),
+                Arg::new("idle_exit")
+                    .long("idle-exit")
+                    .value_name("SECONDS")
+                    .value_parser(clap::value_parser!(u64))
+                    .help("Exit after SECONDS with no lease, no running job and no request"),
             ],
         ),
         (
@@ -549,14 +563,19 @@ where
 /// The CLI either owns the router or borrows a live `okf serve` owner.
 enum CliOpClient {
     Local(Box<Router>),
-    Remote(OpHttpClient),
+    /// A borrowed owner, and the lease (OKF-6) that keeps an `--idle-exit`
+    /// owner up while this command runs. 0.17 owners have no leases.
+    Remote(
+        Arc<OpHttpClient>,
+        #[allow(dead_code)] Option<crate::client::blocking::LeaseGuard>,
+    ),
 }
 
 impl CliOpClient {
     fn local(&self) -> Option<&Router> {
         match self {
             Self::Local(router) => Some(router.as_ref()),
-            Self::Remote(_) => None,
+            Self::Remote(..) => None,
         }
     }
 }
@@ -565,7 +584,7 @@ impl OpClient for CliOpClient {
     fn call(&self, op: &str, params: &Map<String, Value>) -> Result<Value> {
         match self {
             Self::Local(router) => router.call(op, params),
-            Self::Remote(client) => client.call(op, params),
+            Self::Remote(client, _) => client.call(op, params),
         }
     }
 }
@@ -598,7 +617,15 @@ fn execute(matches: &ArgMatches, json: bool, argv: &[OsString]) -> Result<(&'sta
                 .cloned()
                 .unwrap_or_else(|| "127.0.0.1:8765".into()),
         };
-        let discovery = crate::server::serve(&settings, &listen)?;
+        let options = crate::server::ServeOptions {
+            listen,
+            auth: !sub.get_flag("no_auth"),
+            allow_remote: sub.get_flag("allow_remote"),
+            idle_exit: sub
+                .get_one::<u64>("idle_exit")
+                .map(|secs| Duration::from_secs(*secs)),
+        };
+        let discovery = crate::server::serve_with(&settings, &options)?;
         return Ok((
             "serve",
             json!({"discovery": discovery.to_string_lossy(), "db_path": settings.db_path}),
@@ -710,13 +737,20 @@ fn execute(matches: &ArgMatches, json: bool, argv: &[OsString]) -> Result<(&'sta
     // second process never opens the same Ladybug file. `OKFGRAPH_NO_SERVER=1`
     // opts out (useful for testing the direct path).
     let discovered = if std::env::var("OKFGRAPH_NO_SERVER").as_deref() != Ok("1") {
-        crate::server::client::discover(&settings.db_path, Duration::from_secs(2))
-            .and_then(|url| OpHttpClient::with_timeout(&url, Duration::from_secs(600)).ok())
+        crate::server::client::connect(
+            &settings.db_path,
+            Duration::from_secs(2),
+            Duration::from_secs(600),
+        )
     } else {
         None
     };
     let router = match discovered {
-        Some(client) => CliOpClient::Remote(client),
+        Some(client) => {
+            let client = Arc::new(client);
+            let lease = client.lease("okf-cli").ok();
+            CliOpClient::Remote(client, lease)
+        }
         None => CliOpClient::Local(Box::new(Router::open(&settings)?)),
     };
     match name {

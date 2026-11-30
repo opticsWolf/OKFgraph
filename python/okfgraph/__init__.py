@@ -18,6 +18,8 @@ _EXPORTS = {
     "OKFClient": ("okfgraph.client", "OKFClient"),
     "discover": ("okfgraph.client", "discover"),
     "serve_file_for": ("okfgraph.client", "serve_file_for"),
+    "token_for": ("okfgraph.client", "token_for"),
+    "connect": ("okfgraph.client", "connect"),
     "SETTINGS": ("okfgraph.settings", "SETTINGS"),
     "DEFAULT_MODEL_ID": ("okfgraph.settings", "DEFAULT_MODEL_ID"),
     "DEFAULT_DB_PATH": ("okfgraph.settings", "DEFAULT_DB_PATH"),

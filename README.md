@@ -338,8 +338,16 @@ okf --settings lanes.json serve --port 0         # settings from a JSON file
 It exposes:
 
 - `GET /health`, `GET /ops`, `POST /ops/<op>`
-- `POST /jobs`, `GET /jobs`, `GET /jobs/<id>`, cancel
+- `POST /jobs`, `GET /jobs`, `GET /jobs/<id>`, `GET /jobs/<id>/events`
+  (Server-Sent Events), cancel
+- `POST /leases`, renew and release; `POST /admin/shutdown`
 - `/mcp` with all 11 annotated MCP tools
+
+Since 0.18 every route but `GET /health` wants the bearer token `okf serve`
+writes to `<db>.serve.token` (readable only by its user; the discovery record
+names it), and only loopback `Host`s are answered. `--no-auth` and
+`--allow-remote` opt out; `--idle-exit SECONDS` stops an owner nobody holds a
+lease on. See `docs/quickref.md`.
 
 `/health` names the op contract (`okf-ops/1`), version, built features, the op
 catalog and, per lane, the graph's pinned vector space next to the loaded
@@ -348,20 +356,21 @@ once the database is locked; a database another process holds makes `okf
 serve` exit 3 with one JSON line naming the holder. `okf settings --schema`
 prints the JSON Schema of every setting.
 
-Jobs are in-memory and non-durable, and only `reembed` is job-capable
-(`JOB_OPS`). Every HTTP op, job and MCP tool shares one owner lock.
+Jobs are in-memory and non-durable. `reembed`, `import_files`,
+`import_bundle`, `sync`, `produce`, `reindex` and `export_bundle` run as jobs
+(`JOB_OPS`), one at a time; writes over `/ops` are busy (409) meanwhile.
+Every HTTP op, job and MCP tool shares one owner lock.
 
 The public `OKFClient` is stdlib-only (`http://host:port` or
 `unix:///absolute/path`):
 
 ```python
-from okfgraph import OKFClient, discover, serve_file_for
+from okfgraph import OKFClient, connect, token_for
 
-url = discover("kb.db") or "http://127.0.0.1:8765"
-client = OKFClient(url)
+client = connect("kb.db")  # finds the owner and its token
+client = client or OKFClient("http://127.0.0.1:8765", token=token_for("kb.db"))
 client.health()
 client.search("retrieval", limit=5)
-print(serve_file_for("kb.db"))
 ```
 
 `okf-mcp` serves MCP over stdio, or proxies through a live owner:

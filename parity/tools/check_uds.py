@@ -65,7 +65,9 @@ def main() -> int:
         from okfgraph.errors import OKFError
 
         assert hasattr(okfgraph, "OKFClient")
-        client = OKFClient(url, timeout=10)
+        from okfgraph.client import token_for
+
+        client = OKFClient(url, timeout=10, token=token_for(db))
         health = client.health()
         assert health["pid"] == owner.pid, health
         assert health["ops"] and len(health["ops"]) == 30, health

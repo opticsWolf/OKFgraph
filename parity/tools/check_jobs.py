@@ -30,7 +30,7 @@ def main() -> int:
     ap.add_argument("--fixture", default="parity/fixtures/oracle-v10-import-minimal.db")
     ap.add_argument("--listen", default="127.0.0.1:8787")
     args = ap.parse_args()
-    from okfgraph.client import OKFClient, serve_file_for
+    from okfgraph.client import OKFClient, serve_file_for, token_for
     from okfgraph.errors import OKFError
 
     exe = Path(args.exe)
@@ -61,7 +61,7 @@ def main() -> int:
                 raise SystemExit(f"serve exited: {proc.stderr.read()}")
             time.sleep(0.1)
         assert url, "serve did not write its discovery file"
-        client = OKFClient(url)
+        client = OKFClient(url, token=token_for(db))
 
         bad_mode = client._request("POST", "/ops/reembed", {"mode": "bogus"})
         assert bad_mode["ok"] is False, bad_mode
@@ -70,7 +70,10 @@ def main() -> int:
         not_a_job = client._request("POST", "/jobs/search", {"query": "alpha"})
         assert not_a_job["ok"] is False, not_a_job
         assert not_a_job["error"]["code"] == "BAD_VALUE", not_a_job
-        assert not_a_job["error"]["fields"]["job_ops"] == ["reembed"], not_a_job
+        assert not_a_job["error"]["fields"]["job_ops"] == [
+            "reembed", "import_files", "import_bundle", "sync", "produce",
+            "reindex", "export_bundle",
+        ], not_a_job
 
         job_id = client.reembed_job(dry_run=True)
         queued = client.job(job_id)
@@ -81,6 +84,13 @@ def main() -> int:
             assert err.code == "REEMBED_IN_PROGRESS", err.code
         else:
             raise SystemExit("a second reembed job was accepted")
+        # OKF-5: a write over /ops is busy while a job is unfinished.
+        try:
+            client.update(concept_id="alpha", title="x")
+        except OKFError as err:
+            assert err.code == "REEMBED_IN_PROGRESS", err.code
+        else:
+            raise SystemExit("a write was accepted while a job ran")
 
         assert len(job_id) == 12 and all(c in "0123456789abcdef" for c in job_id), job_id
         listed = [row for row in client.jobs() if row["id"] == job_id]

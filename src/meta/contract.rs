@@ -61,6 +61,18 @@ pub struct Health {
     /// The graph's vector-space pin next to the engine's, per lane (0.17).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pins: Option<PinReport>,
+    /// Whether every route but `GET /health` wants the bearer token (0.18).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<bool>,
+    /// Live client leases (0.18, OKF-6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leases: Option<u64>,
+    /// Jobs not yet finished (0.18).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<u64>,
+    /// `--idle-exit` in seconds, `None` when the owner never exits on idle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_exit: Option<f64>,
     #[serde(flatten)]
     pub rest: Map<String, Value>,
 }
@@ -344,13 +356,62 @@ ops! {
     ]
 }
 
-/// An op that may run as a background job (`JOB_OPS`: today only `reembed`).
+/// An op that may run as a background job (`JOB_OPS`).
 ///
 /// [`crate::client::OkfClient::submit_job`] takes only these, so submitting
-/// an op the server would refuse does not compile.
+/// an op the server would refuse does not compile. `reembed` and
+/// `import_files` report progress and stop at a batch boundary when
+/// cancelled; the others can be cancelled only while queued.
 pub trait JobOp: Op {}
 
 impl JobOp for ReembedParams {}
+impl JobOp for ImportFilesParams {}
+impl JobOp for ImportBundleParams {}
+impl JobOp for SyncParams {}
+impl JobOp for ProduceParams {}
+impl JobOp for ReindexParams {}
+impl JobOp for ExportBundleParams {}
+
+/// `progress` in a job view: one object a progress bar can read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct JobProgress {
+    /// `done / total`, or `None` while the total is unknown.
+    #[serde(default)]
+    pub fraction: Option<f64>,
+    #[serde(default)]
+    pub done: u64,
+    #[serde(default)]
+    pub total: u64,
+    /// What the job is doing (its `phase`).
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// One Server-Sent Event of `GET /jobs/{id}/events` (OKF-5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobEvent {
+    /// `progress`, or the final `done` / `failed` / `cancelled`.
+    pub event: String,
+    /// The job's view when the event was sent (the final one has `result`).
+    pub job: JobStatus,
+}
+
+impl JobEvent {
+    /// Whether this is the last event of the stream.
+    pub fn is_final(&self) -> bool {
+        matches!(self.event.as_str(), "done" | "failed" | "cancelled")
+    }
+}
+
+/// `POST /leases` and its renewal (OKF-6).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Lease {
+    pub lease_id: String,
+    /// Seconds until the lease expires unless renewed.
+    pub ttl: f64,
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
+}
 
 /// A job's id, as `POST /jobs` returns it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -429,6 +490,13 @@ pub struct JobStatus {
     /// Seconds since the job started, to a tenth.
     #[serde(default)]
     pub elapsed: f64,
+    /// `phase`, `done` and `total` as one object (0.18).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<JobProgress>,
+    /// Whether a cancel can stop the job now: `reembed` and `import_files`
+    /// stop at their next batch; other jobs only before they start (0.18).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancellable: Option<bool>,
     #[serde(flatten)]
     pub rest: Map<String, Value>,
 }
@@ -544,7 +612,18 @@ mod tests {
         fn is_job_op<P: JobOp>() -> &'static str {
             P::NAME
         }
-        assert_eq!(crate::meta::ops::JOB_OPS, &[is_job_op::<ReembedParams>()]);
+        assert_eq!(
+            crate::meta::ops::JOB_OPS,
+            &[
+                is_job_op::<ReembedParams>(),
+                is_job_op::<ImportFilesParams>(),
+                is_job_op::<ImportBundleParams>(),
+                is_job_op::<SyncParams>(),
+                is_job_op::<ProduceParams>(),
+                is_job_op::<ReindexParams>(),
+                is_job_op::<ExportBundleParams>(),
+            ]
+        );
     }
 
     #[test]

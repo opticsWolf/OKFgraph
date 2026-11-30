@@ -104,6 +104,12 @@ impl EmbedderPool {
         Self::default()
     }
 
+    /// Test hook: serve `embedder` instead of loading one from settings.
+    #[cfg(all(test, feature = "server"))]
+    pub(crate) fn preload(&self, embedder: Arc<dyn Embedder>) {
+        *self.inner.lock().expect("embedder lock") = Some(embedder);
+    }
+
     pub fn get(&self, settings: &Settings) -> Result<Arc<dyn Embedder>> {
         if settings.backend == "external" {
             #[cfg(feature = "external")]

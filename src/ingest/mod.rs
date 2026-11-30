@@ -85,6 +85,50 @@ pub fn import_files_with_root(
     identity_root: Option<&str>,
     rebuild: RebuildPolicy,
 ) -> Result<Json> {
+    let explicit_root = check_import_paths(paths, identity_root)?;
+    let roots = crate::roots::Roots::from_settings(settings);
+    let engine = embedder.get(settings)?;
+    pin_graph(store, settings, engine.as_ref())?;
+    let mut parsed: Vec<Parsed> = Vec::new();
+    for path in paths {
+        let result = if let Some(base) = &explicit_root {
+            let alias = roots.alias_for_root(base);
+            parse_file_alias(Path::new(path), settings, Some(base), &alias)
+        } else {
+            let alias = roots.alias_for_path(&canonicalish(Path::new(path)));
+            let root = roots
+                .root_for_alias(&alias)
+                .map(Path::to_path_buf)
+                .or_else(|| settings.bundle_root.as_ref().map(PathBuf::from));
+            parse_file_alias(Path::new(path), settings, root.as_deref(), &alias)
+        };
+        match result {
+            Ok(item) => parsed.push(item),
+            Err(err) => {
+                tracing::warn!("parse failed {}: {}", path, err.message);
+            }
+        }
+    }
+    commit_parsed(
+        store,
+        settings,
+        engine.as_ref(),
+        pools,
+        &parsed,
+        None,
+        false,
+        rebuild != RebuildPolicy::Defer,
+    )?;
+    import_report(store, &parsed, Json::Null)
+}
+
+/// `import_files`' checks before anything is written: every path is a
+/// file, and every one lies under `identity_root` when one is given.
+/// Returns the canonical identity root.
+pub(crate) fn check_import_paths(
+    paths: &[String],
+    identity_root: Option<&str>,
+) -> Result<Option<PathBuf>> {
     let mut missing = Vec::new();
     for path in paths {
         if !Path::new(path).is_file() {
@@ -103,7 +147,6 @@ pub fn import_files_with_root(
         ));
     }
 
-    let roots = crate::roots::Roots::from_settings(settings);
     let explicit_root = match identity_root {
         Some(text) => {
             let base = PathBuf::from(text);
@@ -154,39 +197,7 @@ pub fn import_files_with_root(
         }
     }
 
-    let engine = embedder.get(settings)?;
-    pin_graph(store, settings, engine.as_ref())?;
-    let mut parsed: Vec<Parsed> = Vec::new();
-    for path in paths {
-        let result = if let Some(base) = &explicit_root {
-            let alias = roots.alias_for_root(base);
-            parse_file_alias(Path::new(path), settings, Some(base), &alias)
-        } else {
-            let alias = roots.alias_for_path(&canonicalish(Path::new(path)));
-            let root = roots
-                .root_for_alias(&alias)
-                .map(Path::to_path_buf)
-                .or_else(|| settings.bundle_root.as_ref().map(PathBuf::from));
-            parse_file_alias(Path::new(path), settings, root.as_deref(), &alias)
-        };
-        match result {
-            Ok(item) => parsed.push(item),
-            Err(err) => {
-                tracing::warn!("parse failed {}: {}", path, err.message);
-            }
-        }
-    }
-    commit_parsed(
-        store,
-        settings,
-        engine.as_ref(),
-        pools,
-        &parsed,
-        None,
-        false,
-        rebuild != RebuildPolicy::Defer,
-    )?;
-    import_report(store, &parsed, Json::Null)
+    Ok(explicit_root)
 }
 
 /// Index policy for one import call (Python's `--rebuild`).

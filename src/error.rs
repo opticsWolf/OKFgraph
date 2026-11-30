@@ -52,6 +52,12 @@ pub const STATE_CODES: &[&str] = &[
     "FEATURE_DISABLED",
     // 0.17: the owner of a database speaks another op contract major.
     "CONTRACT_MISMATCH",
+    // 0.18: a write while a write job runs (OKF-5); `fields.job` names it.
+    "JOB_IN_PROGRESS",
+    // 0.18: `okf serve` wants its bearer token (OKF-7), HTTP 401.
+    "AUTH_REQUIRED",
+    // 0.18: a request whose `Host` is not loopback (OKF-7), HTTP 421.
+    "HOST_REFUSED",
     "INTERNAL",
 ];
 
@@ -116,14 +122,18 @@ pub fn category_of(code: &str) -> Option<ErrorCategory> {
         | "IMAGE_PIN_MISMATCH"
         | "VISION_INCOMPATIBLE" => SpaceMismatch,
         "WRITE_LOCK_TIMEOUT" | "DB_LOCKED" => Locked,
-        "REEMBED_IN_PROGRESS" => Busy,
+        "REEMBED_IN_PROGRESS" | "JOB_IN_PROGRESS" => Busy,
         "FEATURE_DISABLED" => FeatureDisabled,
         "SEARCH_UNAVAILABLE"
         | "EXTERNAL_UNAVAILABLE"
         | "NO_ORT_RUNTIME"
         | "EMBROIDER_TOO_OLD"
         | "CONTRACT_MISMATCH" => Unavailable,
-        "DETACHED" | "DETACH_REFUSED" | "PURGE_REFUSED_ABSENT_ROOT" => Refused,
+        "DETACHED"
+        | "DETACH_REFUSED"
+        | "PURGE_REFUSED_ABSENT_ROOT"
+        | "AUTH_REQUIRED"
+        | "HOST_REFUSED" => Refused,
         "CONVERSION_FAILED" => Io,
         "DOCTOR_FINDINGS" | "LINT_ERRORS" | "DIFF_DIFFERENT" => Outcome,
         "INTERNAL" => Internal,

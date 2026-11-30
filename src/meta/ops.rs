@@ -79,8 +79,21 @@ pub const WRITE_OPS: &[&str] = &[
     "ingest",
 ];
 
-/// Python's `JOB_OPS`: only `reembed` may be submitted as a background job.
-pub const JOB_OPS: &[&str] = &["reembed"];
+/// The ops `POST /jobs` runs in the background (0.18, OKF-5; Python 0.15
+/// had only `reembed`). Every one writes, so one job runs at a time.
+pub const JOB_OPS: &[&str] = &[
+    "reembed",
+    "import_files",
+    "import_bundle",
+    "sync",
+    "produce",
+    "reindex",
+    "export_bundle",
+];
+
+/// Job ops that report progress and stop at a batch boundary when
+/// cancelled. The others can be cancelled only while queued.
+pub const COOPERATIVE_JOB_OPS: &[&str] = &["reembed", "import_files"];
 
 /// The op contract this build speaks. A client accepts a daemon with the
 /// same major (`okf-ops/<major>`); new ops and new optional fields are minor.

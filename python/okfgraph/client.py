@@ -17,7 +17,11 @@ from urllib.parse import urlparse
 
 from .errors import OKFError
 
-__all__ = ["OKFClient", "OPS", "serve_file_for", "discover"]
+__all__ = ["OKFClient", "OPS", "serve_file_for", "discover", "token_for", "connect"]
+
+#: The environment variable a client reads its bearer token from when it
+#: was given only a URL (okfgraph 0.18).
+TOKEN_ENV = "OKFGRAPH_TOKEN"
 
 OPS = (
     "search", "read", "traverse", "embed",
@@ -81,6 +85,38 @@ def discover(db_path: str | os.PathLike, timeout: float = 2.0) -> Optional[str]:
     return url if Path(health.get("db_path", "")).resolve() == expected else None
 
 
+def token_for(db_path: str | os.PathLike) -> Optional[str]:
+    """The bearer token of the ``okf serve`` owning ``db_path`` (0.18).
+
+    Read from the file the discovery record names (``<db>.serve.token``,
+    readable only by the user who started the owner); ``None`` for an owner
+    started with ``--no-auth``. Falls back to ``$OKFGRAPH_TOKEN``.
+    """
+    try:
+        info = json.loads(serve_file_for(db_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        info = {}
+    if info.get("auth") is False:
+        return None
+    path = info.get("token_file")
+    if not path:
+        p = Path(db_path).expanduser().resolve()
+        path = p.with_name(p.name + ".serve.token")
+    try:
+        token = Path(path).read_text(encoding="utf-8").strip()
+    except OSError:
+        token = ""
+    return token or os.environ.get(TOKEN_ENV) or None
+
+
+def connect(db_path: str | os.PathLike, timeout: float = 600.0) -> Optional["OKFClient"]:
+    """A client for the live owner of ``db_path``, with its token, or None."""
+    url = discover(db_path)
+    if url is None:
+        return None
+    return OKFClient(url, timeout=timeout, token=token_for(db_path))
+
+
 class _UnixHTTPConnection(http.client.HTTPConnection):
     def __init__(self, path: str, timeout: float):
         super().__init__("localhost", timeout=timeout)
@@ -96,9 +132,11 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
 class OKFClient:
     """Router-shaped client for an ``okf serve`` owner."""
 
-    def __init__(self, url: str, timeout: float = 600.0):
+    def __init__(self, url: str, timeout: float = 600.0, token: Optional[str] = None):
         self.url = url
         self.timeout = timeout
+        # okfgraph 0.18: `okf serve` wants this on every route but /health.
+        self._token = token or os.environ.get(TOKEN_ENV) or None
         parsed = urlparse(url)
         if parsed.scheme == "unix":
             self._unix = parsed.path or parsed.netloc
@@ -121,11 +159,14 @@ class OKFClient:
         conn = self._conn()
         try:
             body = json.dumps(payload or {}, default=str).encode("utf-8")
+            headers = {"Content-Type": "application/json"}
+            if self._token:
+                headers["Authorization"] = f"Bearer {self._token}"
             conn.request(
                 method,
                 path,
                 body=body if method == "POST" else None,
-                headers={"Content-Type": "application/json"},
+                headers=headers,
             )
             resp = conn.getresponse()
             raw = resp.read().decode("utf-8")

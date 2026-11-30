@@ -66,12 +66,25 @@ impl Router {
             pin_checked: std::sync::Arc::new(AtomicBool::new(false)),
         }
     }
+
+    /// Test hook: embed with `embedder` instead of the configured model.
+    #[cfg(all(test, feature = "server"))]
+    pub(crate) fn preload_embedder(&self, embedder: Arc<dyn Embedder>) {
+        self.embedder.preload(embedder);
+    }
 }
 
 /// Cooperative hooks for a long-running op. The job lane passes these so a
 /// cancel can stop at a batch boundary instead of waiting for the whole op.
 type ProgressFn = Arc<dyn Fn(&str, usize, usize) + Send + Sync>;
 type CancelledFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Files per batch of a job-lane `import_files`: the cancel and progress
+/// granularity.
+pub const IMPORT_JOB_BATCH: usize = 16;
+
+/// The hooks of any cooperative job (`reembed`, `import_files`).
+pub type JobControl = ReembedControl;
 
 #[derive(Clone, Default)]
 pub struct ReembedControl {
@@ -185,6 +198,117 @@ impl Router {
             }
             None => Ok(crate::ingest::RebuildPolicy::Auto),
         }
+    }
+
+    /// Job-lane `import_files` (OKF-5): the files go in batches of
+    /// [`IMPORT_JOB_BATCH`], each a whole import (concepts, links,
+    /// directories, images), so a cancel between batches leaves every
+    /// imported concept complete. Progress is `("files", done, total)`. A
+    /// cancelled import rebuilds the search indexes (unless `rebuild` is
+    /// `defer`) and reports `cancelled`, `resumable` and `imported`.
+    pub fn import_files_with_control(
+        &self,
+        params: &Map<String, Json>,
+        control: ReembedControl,
+    ) -> Result<Json> {
+        self.with_write_lock("import_files", || {
+            self.import_files_batched(params, control)
+        })
+    }
+
+    fn import_files_batched(
+        &self,
+        params: &Map<String, Json>,
+        control: ReembedControl,
+    ) -> Result<Json> {
+        use crate::ingest::RebuildPolicy;
+        let paths = match params.get("paths") {
+            Some(Json::Array(items)) => items
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_string))
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        if paths.is_empty() {
+            return self.import_files(params);
+        }
+        let settings = self.import_settings(params)?;
+        let rebuild = self.import_policy(params)?;
+        let identity_root = opt_str(params, "identity_root")?;
+        let force = params.get("force").and_then(Json::as_bool).unwrap_or(false);
+        let guard_root = identity_root
+            .as_deref()
+            .or(settings.bundle_root.as_deref())
+            .map(Path::new);
+        // Refuse a bad path before the first batch commits anything.
+        crate::ingest::check_import_paths(&paths, identity_root.as_deref())
+            .map_err(|err| err.op("import_files"))?;
+        let reattach = crate::detach::require_attached(&self.store, &settings, force, guard_root)?;
+        let total = paths.len();
+        let progress = |done: usize| {
+            if let Some(progress) = &control.progress {
+                progress("files", done, total);
+            }
+        };
+        let cancelled = || control.cancelled.as_ref().is_some_and(|check| check());
+        let batches: Vec<&[String]> = paths.chunks(IMPORT_JOB_BATCH).collect();
+        let last = batches.len() - 1;
+        let mut concept_ids = Vec::new();
+        let mut images = Map::new();
+        let mut done = 0usize;
+        let mut stopped = false;
+        progress(0);
+        for (index, part) in batches.into_iter().enumerate() {
+            if cancelled() {
+                stopped = true;
+                break;
+            }
+            // Indexes are built once, after the last batch.
+            let policy = if index == last {
+                rebuild
+            } else {
+                RebuildPolicy::Defer
+            };
+            let report = crate::ingest::import_files_with_root(
+                &self.store,
+                &settings,
+                &self.embedder,
+                &self.pools,
+                part,
+                identity_root.as_deref(),
+                policy,
+            )
+            .map_err(|err| err.op("import_files"))?;
+            if let Some(Json::Array(ids)) = report.get("concept_ids") {
+                concept_ids.extend(ids.iter().cloned());
+            }
+            if let Some(Json::Object(counts)) = report.get("images") {
+                images.extend(counts.clone());
+            }
+            done += part.len();
+            progress(done);
+        }
+        if stopped && done > 0 && rebuild != RebuildPolicy::Defer {
+            crate::ingest::finish_indexes(&self.store)?;
+        }
+        if reattach && done > 0 {
+            crate::detach::clear_detached(&self.store)?;
+        }
+        let mut report = serde_json::json!({
+            "concept_ids": concept_ids,
+            "images": images,
+        });
+        if stopped {
+            if let Some(object) = report.as_object_mut() {
+                object.insert("cancelled".into(), Json::Bool(true));
+                object.insert("resumable".into(), Json::Bool(true));
+                object.insert(
+                    "imported".into(),
+                    serde_json::json!({"files": done, "total": total}),
+                );
+            }
+        }
+        Ok(report)
     }
 
     fn import_files(&self, params: &Map<String, Json>) -> Result<Json> {

@@ -6,7 +6,56 @@ commit history, newest first.
 
 ## [Unreleased]
 
+**Breaking: `okf serve` now wants a bearer token** on every route but
+`GET /health` (OKF-7). Clients that find the owner through its discovery
+record (`OkfClient::connect`, Python `okfgraph.connect`, `okf`, `okf-mcp
+--connect`) pick it up themselves; others pass `token=` or set
+`OKFGRAPH_TOKEN`, or the owner runs with `--no-auth`. This is 0.18.0.
+
 ### Added
+
+- **Long ops as jobs** (OKF-5). `JOB_OPS` grows from `reembed` to
+  `import_files`, `import_bundle`, `sync`, `produce`, `reindex` and
+  `export_bundle`. One job runs at a time; another job, or a write over
+  `POST /ops/<op>`, answers 409 `JOB_IN_PROGRESS` (`REEMBED_IN_PROGRESS`
+  while a reembed runs) at once instead of waiting on the owner lock. Reads
+  keep working.
+- `GET /jobs/<id>/events`: the job as Server-Sent Events, `progress` on
+  each change, then one `done`, `failed` or `cancelled`. Job views gain
+  `progress {fraction, done, total, message}` and `cancellable`.
+  `OkfClient::job_events` reads them (`JobEvents::next`).
+- A job-lane `import_files` runs in batches of 16 files
+  (`ops::IMPORT_JOB_BATCH`), reporting progress after each; a cancel stops
+  at the next batch, rebuilds the indexes and reports `cancelled`,
+  `resumable` and `imported {files, total}`. Rerunning the import finishes
+  it. Other job ops can be cancelled only while queued (documented).
+- **Leases and idle exit** (OKF-6). `POST /leases {client, pid}` →
+  `{lease_id, ttl: 60}`, `POST /leases/<id>/renew`, `DELETE /leases/<id>`.
+  `okf serve --idle-exit SECONDS` exits once no lease, job or request
+  (`GET /health` aside) was live that long. `POST /admin/shutdown` stops the
+  owner like Ctrl+C. `/health` reports `auth`, `leases`, `jobs` and
+  `idle_exit`. `okf` and `okf-mcp --connect` hold a lease while they use an
+  owner; the blocking client's `OpHttpClient::lease` renews one on a thread
+  until its guard drops. Async: `take_lease`, `renew_lease`,
+  `release_lease`, `shutdown`.
+- **The bearer token** (OKF-7). `okf serve` writes 64 random hex characters
+  to `<db>.serve.token` (mode 0600; on Windows an ACL for the current user
+  only, set before the token is written) and names it in the discovery
+  record (`token_file`, `auth`). A missing or wrong token is 401
+  `AUTH_REQUIRED` with `WWW-Authenticate: Bearer`. `client::token_for`,
+  `client::env_token`, `with_token` on both Rust clients,
+  `blocking::connect`; Python `OKFClient(..., token=)`, `token_for` and
+  `connect`. `--no-auth` turns it off with a warning.
+- The `JOB_IN_PROGRESS`, `AUTH_REQUIRED` and `HOST_REFUSED` codes.
+
+### Changed (breaking)
+
+- `okf serve` binds loopback only; another address is `CONFIG_INVALID`
+  unless `--allow-remote`. Requests whose `Host` is not loopback are 421
+  `HOST_REFUSED` (DNS rebinding) unless `--allow-remote`.
+- Every route but `GET /health`, `/mcp` included, wants the token.
+- `server::serve_with(settings, &ServeOptions)` carries the new options;
+  `serve(settings, listen)` keeps its signature with the defaults.
 
 - **The GGUF space pin.** A llama.cpp host that reports its model at
   `GET /v1/models` (`data[].meta`) now writes the space

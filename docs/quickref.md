@@ -101,19 +101,56 @@ hold.
 okf serve --listen 127.0.0.1:8765                 # TCP
 okf serve --port 0                               # 127.0.0.1, a free port
 okf serve --listen unix:///tmp/okfgraph.sock     # POSIX UDS
+okf serve --port 0 --idle-exit 600               # exit after 10 idle minutes
+okf serve --no-auth                              # no bearer token (warns)
+okf serve --listen 0.0.0.0:8765 --allow-remote   # non-loopback: opt in
 ```
 
 ```python
-from okfgraph import OKFClient, discover, serve_file_for
+from okfgraph import OKFClient, connect, discover, token_for
 
-url = discover("graph.db") or "http://127.0.0.1:8765"
-client = OKFClient(url)
+client = connect("graph.db")      # discovery + token; None without an owner
+client = OKFClient("http://127.0.0.1:8765", token=token_for("graph.db"))
 client.health()
 client.search("retrieval", limit=5)
-print(serve_file_for("graph.db"))
 ```
 
-HTTP: `GET /health`, `GET /ops`, `POST /ops/<op>`, `/jobs`, `/mcp`.
+HTTP: `GET /health`, `GET /ops`, `POST /ops/<op>`, `/jobs`, `/leases`,
+`POST /admin/shutdown`, `/mcp`.
+
+**Auth (0.18).** `okf serve` writes a fresh bearer token to
+`<db>.serve.token` (mode 0600; on Windows an ACL for the current user only)
+and names it in the discovery record (`token_file`, `auth: true`). Every
+route but `GET /health` wants `Authorization: Bearer <token>`, else 401
+`AUTH_REQUIRED` (with `WWW-Authenticate: Bearer`); `/mcp` too. Requests whose
+`Host` is not loopback (`localhost`, `*.localhost`, a loopback IP) get 421
+`HOST_REFUSED` (DNS rebinding). `okf serve` binds loopback only: another
+address is `CONFIG_INVALID` without `--allow-remote`, which also drops the
+`Host` check. `--no-auth` writes no token (`auth: false`). Clients read the
+token from the record's file, else from `$OKFGRAPH_TOKEN`; the Rust
+`OkfClient::connect`, `okf` (borrowing a live owner) and `okf-mcp --connect`
+do this themselves.
+
+**Jobs (0.18).** `JOB_OPS`: `reembed`, `import_files`, `import_bundle`, `sync`,
+`produce`, `reindex`, `export_bundle` (`POST /jobs/<op>`). One job at a time:
+a second one, or a write over `POST /ops/<op>`, is 409 `JOB_IN_PROGRESS`
+(`REEMBED_IN_PROGRESS` while a reembed runs) naming `fields.job`; reads keep
+working. `GET /jobs/<id>/events` streams Server-Sent Events: `progress` on
+each change, then one `done`, `failed` or `cancelled` with the final view.
+A view has `progress {fraction, done, total, message}` and `cancellable`.
+`reembed` and `import_files` (16 files per batch) report progress and stop at
+the next batch on `POST /jobs/<id>/cancel`; a cancelled import reports
+`imported {files, total}` and `resumable: true` (rerun it to finish). Other
+job ops can be cancelled only while queued.
+
+**Lifetime (0.18).** `POST /leases {client, pid}` gives `{lease_id, ttl: 60}`;
+renew with `POST /leases/<id>/renew` before `ttl`, release with
+`DELETE /leases/<id>`. `--idle-exit SECONDS` stops the owner once it had no
+live lease, no unfinished job and no request (`GET /health` does not count)
+for that long. `POST /admin/shutdown` stops it like Ctrl+C. `/health` adds
+`auth`, `leases`, `jobs` and `idle_exit`. `okf` and `okf-mcp --connect` hold
+a lease while they use an owner.
+
 `/health` names the op contract (`contract: "okf-ops/1"`), the crate
 `version`, the build's optional `features` and an `op_catalog` (each op's
 `read`/`write` kind and whether it can run as a job). A client accepts an
@@ -122,12 +159,12 @@ owner with the same contract major (0.17). `pins` shows, per lane (`embed`,
 (`engine_pin`), `engine_loaded` and `match`, without loading an engine; a pin
 refusal carries the same `db_pin` / `engine_pin` in `fields`. What an
 `external` host must answer: `docs/external-api.md`.
-Jobs are in-memory and non-durable, and only `reembed` is job-capable
-(`JOB_OPS`). A reembed job claims the active slot before it is queued; every
-HTTP op, job and MCP tool shares one owner lock.
+Jobs are in-memory and non-durable. A reembed job claims the active slot
+before it is queued; every HTTP op, job and MCP tool shares one owner lock.
 
 Discovery file `<db>.serve.json` (format 1): `{format, url, pid, db_path
-(canonical), started_at (Unix seconds), version, contract}`. It is written
+(canonical), started_at (Unix seconds), version, contract, auth, token_file}`.
+It is written
 atomically, only after the database is open and locked, so "the file exists"
 means "ready". A clean exit removes it; a killed owner leaves it stale, and the
 next owner replaces it (clients check `/health` before trusting it).

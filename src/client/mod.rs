@@ -13,6 +13,7 @@ pub mod blocking;
 
 use crate::error::{OkfError, Result};
 use crate::meta::contract::{Health, JobId, JobOp, JobStatus, JobTicket, Op};
+pub use crate::meta::contract::{JobEvent, Lease};
 use crate::meta::ops::{contract_compatible, is_op, CONTRACT};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -31,6 +32,57 @@ pub fn discovery_file(db_path: &str) -> PathBuf {
     path.with_file_name(format!("{name}.serve.json"))
 }
 
+/// Location of the bearer-token file an owner writes next to its database
+/// (OKF-7). Only the user who started `okf serve` can read it.
+pub fn token_file(db_path: &str) -> PathBuf {
+    let path = Path::new(db_path);
+    let name = path
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    path.with_file_name(format!("{name}.serve.token"))
+}
+
+/// The environment variable a client reads its token from when it was
+/// given a URL and no database (`okf-mcp --connect URL`).
+pub const TOKEN_ENV: &str = "OKFGRAPH_TOKEN";
+
+/// The bearer token of the owner serving `db_path`: the file its discovery
+/// record names (or the default [`token_file`]), else [`TOKEN_ENV`].
+/// `None` for an owner started with `--no-auth`.
+pub fn token_for(db_path: &str) -> Option<String> {
+    let record: Option<Value> = std::fs::read_to_string(discovery_file(db_path))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+    if record
+        .as_ref()
+        .and_then(|r| r.get("auth"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return None;
+    }
+    let named = record
+        .as_ref()
+        .and_then(|r| r.get("token_file"))
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| token_file(db_path));
+    std::fs::read_to_string(named)
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+        .or_else(env_token)
+}
+
+/// [`TOKEN_ENV`], when set and not empty.
+pub fn env_token() -> Option<String> {
+    std::env::var(TOKEN_ENV)
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+}
+
 fn resolve(path: &Path) -> PathBuf {
     std::fs::canonicalize(path)
         .unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
@@ -40,7 +92,7 @@ fn resolve(path: &Path) -> PathBuf {
 ///
 /// `pid` is provenance; `/health` is the liveness check. The field stays
 /// required so a half-written record is ignored.
-fn record_url(db_path: &str) -> Option<String> {
+pub(crate) fn record_url(db_path: &str) -> Option<String> {
     let raw = std::fs::read_to_string(discovery_file(db_path)).ok()?;
     let data: Value = serde_json::from_str(&raw).ok()?;
     data.get("pid")?.as_u64()?;
@@ -92,16 +144,35 @@ fn http_error(err: reqwest::Error) -> OkfError {
 /// The async client: one `okf serve` over HTTP.
 ///
 /// Unix-socket owners (`unix://`) are reached with the blocking client only.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OkfClient {
     base: String,
     http: reqwest::Client,
+    token: Option<String>,
+}
+
+impl std::fmt::Debug for OkfClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print the token.
+        f.debug_struct("OkfClient")
+            .field("base", &self.base)
+            .field("token", &self.token.as_ref().map(|_| "<set>"))
+            .finish()
+    }
 }
 
 impl OkfClient {
-    /// A client for the owner at `url`, with [`DEFAULT_TIMEOUT`].
+    /// A client for the owner at `url`, with [`DEFAULT_TIMEOUT`] and the
+    /// token from [`TOKEN_ENV`] if set. [`Self::connect`] finds the token
+    /// on its own; [`Self::with_token`] sets one.
     pub fn at(url: &str) -> Result<Self> {
         Self::with_timeout(url, DEFAULT_TIMEOUT)
+    }
+
+    /// The same client, sending `token` as `Authorization: Bearer` (OKF-7).
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token = token;
+        self
     }
 
     pub fn with_timeout(url: &str, timeout: Duration) -> Result<Self> {
@@ -117,7 +188,11 @@ impl OkfClient {
             .timeout(timeout)
             .build()
             .map_err(http_error)?;
-        Ok(Self { base, http })
+        Ok(Self {
+            base,
+            http,
+            token: env_token(),
+        })
     }
 
     /// The live owner of `db_path`, `Ok(None)` when no daemon serves it.
@@ -134,6 +209,7 @@ impl OkfClient {
         let Ok(client) = Self::with_timeout(&url, timeout) else {
             return Ok(None);
         };
+        let client = client.with_token(token_for(db_path));
         let Ok(health) = client.health_raw().await else {
             return Ok(None);
         };
@@ -220,16 +296,105 @@ impl OkfClient {
         decode(data, "jobs")
     }
 
+    /// `GET /jobs/{id}/events`: the job's live progress as Server-Sent
+    /// Events (OKF-5). Read them with [`JobEvents::next`]; the last one is
+    /// `done`, `failed` or `cancelled`. The stream has no timeout of its own.
+    pub async fn job_events(&self, id: &JobId) -> Result<JobEvents> {
+        let response = self
+            .authorize(
+                self.http
+                    .get(format!("{}/jobs/{id}/events", self.base))
+                    .header("Accept", "text/event-stream"),
+            )
+            // A long import streams for hours; the client's timeout is for
+            // one answer, not for watching.
+            .timeout(Duration::from_secs(60 * 60 * 24 * 30))
+            .send()
+            .await
+            .map_err(http_error)?;
+        let is_stream = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("text/event-stream"));
+        if !is_stream {
+            let envelope = response
+                .json::<Value>()
+                .await
+                .map_err(|err| OkfError::internal(err.to_string(), "serde_json"))?;
+            unwrap_envelope(&envelope)?;
+            return Err(OkfError::internal(
+                "the server answered job events without an event stream",
+                "okf serve",
+            ));
+        }
+        Ok(JobEvents {
+            response,
+            buffer: String::new(),
+            finished: false,
+        })
+    }
+
+    /// `POST /leases`: tell the owner this client needs it (OKF-6). An owner
+    /// started with `--idle-exit` stays up while any lease is live. Renew
+    /// before `ttl` runs out ([`Self::renew_lease`]) and release when done.
+    pub async fn take_lease(&self, client: &str) -> Result<Lease> {
+        let body = serde_json::json!({"client": client, "pid": std::process::id()});
+        let data = self
+            .request(reqwest::Method::POST, "/leases", Some(body))
+            .await?;
+        decode(data, "leases")
+    }
+
+    /// `POST /leases/{id}/renew`. An expired or unknown lease is
+    /// `BAD_VALUE` with `fields.lease`; take a new one.
+    pub async fn renew_lease(&self, lease: &Lease) -> Result<Lease> {
+        let data = self
+            .request(
+                reqwest::Method::POST,
+                &format!("/leases/{}/renew", lease.lease_id),
+                None,
+            )
+            .await?;
+        decode(data, "leases")
+    }
+
+    /// `DELETE /leases/{id}`.
+    pub async fn release_lease(&self, lease: &Lease) -> Result<()> {
+        self.request(
+            reqwest::Method::DELETE,
+            &format!("/leases/{}", lease.lease_id),
+            None,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// `POST /admin/shutdown`: the owner cancels its running jobs, waits for
+    /// them (up to a minute) and exits, removing its discovery record.
+    pub async fn shutdown(&self) -> Result<Value> {
+        self.request(reqwest::Method::POST, "/admin/shutdown", None)
+            .await
+    }
+
+    fn authorize(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.token {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        }
+    }
+
     async fn request(
         &self,
         method: reqwest::Method,
         path: &str,
         body: Option<Value>,
     ) -> Result<Value> {
-        let mut request = self
-            .http
-            .request(method, format!("{}{}", self.base, path))
-            .header("Content-Type", "application/json");
+        let mut request = self.authorize(
+            self.http
+                .request(method, format!("{}{}", self.base, path))
+                .header("Content-Type", "application/json"),
+        );
         if let Some(body) = &body {
             request = request.json(body);
         }
@@ -240,6 +405,73 @@ impl OkfClient {
             .map_err(|err| OkfError::internal(err.to_string(), "serde_json"))?;
         unwrap_envelope(&envelope)
     }
+}
+
+/// A job's live events, from [`OkfClient::job_events`].
+///
+/// Pull them with [`Self::next`] (this crate has no stream runtime of its
+/// own); it returns `None` after the final event or when the server closes.
+pub struct JobEvents {
+    response: reqwest::Response,
+    buffer: String,
+    finished: bool,
+}
+
+impl JobEvents {
+    /// The next event: `progress` while the job runs, then one of `done`,
+    /// `failed` or `cancelled`.
+    pub async fn next(&mut self) -> Option<Result<JobEvent>> {
+        loop {
+            while let Some(frame) = take_frame(&mut self.buffer) {
+                if let Some(event) = parse_frame(&frame) {
+                    if event.as_ref().is_ok_and(JobEvent::is_final) {
+                        self.finished = true;
+                    }
+                    return Some(event);
+                }
+            }
+            if self.finished {
+                return None;
+            }
+            match self.response.chunk().await {
+                // Frames are ASCII-delimited JSON; a chunk never splits a
+                // multi-byte character in practice, and a lossy one only
+                // touches a message string.
+                Ok(Some(bytes)) => self
+                    .buffer
+                    .push_str(&String::from_utf8_lossy(&bytes).replace("\r\n", "\n")),
+                Ok(None) => return None,
+                Err(err) => return Some(Err(http_error(err))),
+            }
+        }
+    }
+}
+
+/// Split the first whole SSE frame (up to a blank line) off `buffer`.
+fn take_frame(buffer: &mut String) -> Option<String> {
+    let end = buffer.find("\n\n")?;
+    let frame = buffer[..end].to_string();
+    buffer.drain(..end + 2);
+    Some(frame)
+}
+
+/// One SSE frame as a job event; `None` for a comment or keep-alive.
+fn parse_frame(frame: &str) -> Option<Result<JobEvent>> {
+    let mut event = "message".to_string();
+    let mut data = Vec::new();
+    for line in frame.lines() {
+        if let Some(value) = line.strip_prefix("event:") {
+            event = value.trim().to_string();
+        } else if let Some(value) = line.strip_prefix("data:") {
+            data.push(value.strip_prefix(' ').unwrap_or(value));
+        }
+    }
+    if data.is_empty() {
+        return None;
+    }
+    let job = serde_json::from_str::<JobStatus>(&data.join("\n"))
+        .map_err(|err| OkfError::internal(err.to_string(), "serde_json").op("jobs"));
+    Some(job.map(|job| JobEvent { event, job }))
 }
 
 /// The async counterpart of [`blocking::discover`]: the URL of a live owner.
@@ -565,5 +797,49 @@ mod tests {
             assert_eq!(err.fields["contract"], contract);
             assert!(err.remedy.is_some());
         }
+    }
+
+    /// OKF-5: SSE frames split on blank lines; comments are skipped.
+    #[test]
+    fn sse_frames_become_job_events() {
+        let view = serde_json::json!({
+            "id": "abc", "op": "import_files", "status": "running", "kwargs": {},
+            "phase": "files", "done": 16, "total": 64, "submitted": 1, "started": 1,
+            "finished": null, "result": null, "error": null, "elapsed": 0.5,
+            "progress": {"fraction": 0.25, "done": 16, "total": 64},
+            "cancellable": true,
+        });
+        let mut buffer = format!(": keep-alive\n\nevent: progress\ndata: {view}\n\nevent: do");
+        let comment = take_frame(&mut buffer).unwrap();
+        assert!(parse_frame(&comment).is_none());
+        let frame = take_frame(&mut buffer).unwrap();
+        let event = parse_frame(&frame).unwrap().unwrap();
+        assert_eq!(event.event, "progress");
+        assert!(!event.is_final());
+        assert_eq!((event.job.done, event.job.total), (16, 64));
+        assert_eq!(event.job.cancellable, Some(true));
+        assert_eq!(event.job.progress.as_ref().unwrap().fraction, Some(0.25));
+        assert!(take_frame(&mut buffer).is_none(), "half a frame waits");
+        assert_eq!(buffer, "event: do");
+        let bad = parse_frame("event: done\ndata: {not json").unwrap();
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn tokens_come_from_the_record_then_the_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("graph.db").to_string_lossy().into_owned();
+        std::fs::write(token_file(&db), "  secret-token\n").unwrap();
+        assert_eq!(token_for(&db).as_deref(), Some("secret-token"));
+        std::fs::write(
+            discovery_file(&db),
+            serde_json::json!({"url": "http://127.0.0.1:1", "auth": false}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(token_for(&db), None, "--no-auth owner");
+        let client = OkfClient::at("http://127.0.0.1:1")
+            .unwrap()
+            .with_token(Some("hidden".into()));
+        assert!(!format!("{client:?}").contains("hidden"), "Debug hides it");
     }
 }

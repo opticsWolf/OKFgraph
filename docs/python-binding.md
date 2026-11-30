@@ -22,7 +22,10 @@ from okfgraph import (
 
 Also available:
 
-- `okfgraph.client.OPS`, `OKFClient`, `discover`, `serve_file_for`
+- `okfgraph.client.OPS`, `OKFClient(url, timeout=600.0, token=None)`,
+  `discover`, `serve_file_for`, `token_for(db_path)` and `connect(db_path)`
+  (0.18: the owner's bearer token; `OKFClient` falls back to
+  `$OKFGRAPH_TOKEN`)
 - `okfgraph.errors` exception classes and `envelope()`
 - `okfgraph.models` Pydantic models
 - `okfgraph.settings` constants and a read-only settings view

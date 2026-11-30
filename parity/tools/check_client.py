@@ -19,7 +19,7 @@ def main() -> int:
     ap.add_argument("--fixture", default="parity/fixtures/oracle-v10.db")
     ap.add_argument("--listen", default="127.0.0.1:8787")
     args = ap.parse_args()
-    from okfgraph.client import OPS, OKFClient, discover, serve_file_for
+    from okfgraph.client import OPS, OKFClient, connect, discover, serve_file_for, token_for
     from okfgraph.errors import OKFError
 
     exe = Path(args.exe)
@@ -49,11 +49,26 @@ def main() -> int:
                 raise SystemExit(f"serve exited: {proc.stderr.read()}")
             time.sleep(0.1)
         assert url, "serve did not write its discovery file"
-        client = OKFClient(url)
+        # 0.18 (OKF-7): /health is open, every other route wants the token.
+        record = json.loads(disc.read_text(encoding="utf-8"))
+        assert record["auth"] is True and record["token_file"], record
+        token = token_for(db)
+        assert token and len(token) == 64, token
+        anonymous = OKFClient(url)
+        anonymous._token = None
+        assert anonymous.health()["auth"] is True
+        try:
+            anonymous.get_by_id("alpha")
+        except OKFError as err:
+            assert err.code == "AUTH_REQUIRED", err.code
+        else:
+            raise SystemExit("a request without the token was served")
+        client = OKFClient(url, token=token)
         health = client.health()
         assert health["pid"] == proc.pid, health
         assert len(health["ops"]) == 30
         assert discover(db) == url
+        assert connect(db).get_by_id("alpha")["id"] == "alpha"
         concept = client.get_by_id("alpha")
         assert concept["id"] == "alpha"
         assert client.call("get_by_id", concept_id="alpha")["id"] == "alpha"

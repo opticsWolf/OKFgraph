@@ -503,26 +503,45 @@ pub fn run(argv: Vec<String>) -> i32 {
             return 2;
         }
     };
+    // Held for the whole session: an `--idle-exit` owner stays up while
+    // this proxy runs (OKF-6). Dropped (released) when `run` returns.
+    let mut _lease = None;
     let client: Arc<dyn OpClient> = if let Some(url) = matches.get_one::<String>("connect") {
-        match HttpOpClient::new(url).and_then(|client| {
-            let health = client.health()?;
-            let served = health
-                .get("db_path")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if !served.is_empty() {
-                let expected = std::path::absolute(&settings.db_path)
-                    .unwrap_or_else(|_| std::path::PathBuf::from(&settings.db_path));
-                if std::path::Path::new(served) != expected {
-                    return Err(OkfError::new(
-                        "CONFIG_INVALID",
-                        format!("serve owns {served}, not {}", settings.db_path),
-                    ));
+        // The owner's token (OKF-7): from its discovery record when that
+        // record names this URL, else from OKFGRAPH_TOKEN. A token is never
+        // sent to a URL another database's record does not name.
+        let same_owner = crate::client::record_url(&settings.db_path)
+            .is_some_and(|recorded| recorded.trim_end_matches('/') == url.trim_end_matches('/'));
+        let token = if same_owner {
+            crate::client::token_for(&settings.db_path)
+        } else {
+            crate::client::env_token()
+        };
+        match HttpOpClient::new(url)
+            .map(|c| c.with_token(token))
+            .and_then(|client| {
+                let health = client.health()?;
+                let served = health
+                    .get("db_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !served.is_empty() {
+                    let expected = std::path::absolute(&settings.db_path)
+                        .unwrap_or_else(|_| std::path::PathBuf::from(&settings.db_path));
+                    if std::path::Path::new(served) != expected {
+                        return Err(OkfError::new(
+                            "CONFIG_INVALID",
+                            format!("serve owns {served}, not {}", settings.db_path),
+                        ));
+                    }
                 }
+                Ok(client)
+            }) {
+            Ok(client) => {
+                let client = Arc::new(client);
+                _lease = client.lease("okf-mcp").ok();
+                client
             }
-            Ok(client)
-        }) {
-            Ok(client) => Arc::new(client),
             Err(err) => {
                 eprintln!(
                     "[ERROR] CONFIG_INVALID: cannot reach okf serve at {url} ({})",

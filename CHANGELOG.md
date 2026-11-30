@@ -36,6 +36,16 @@ commit history, newest first.
 - A GGUF text host turns image ingestion to captions, as a declared host
   does.
 
+### Fixed
+
+- `okf produce --sync` always failed with `MISSING_PARAM` (`producer is
+  required`): the `--from` value never reached `producer`. It now does, and
+  plain `okf produce` still sends it as `source_type`.
+- A `sync` whose cursor matches no longer counts `log.md` in `files`, so the
+  count matches the run that wrote the bundle.
+- A lib test runs SQLite produce, an unchanged-cursor sync and a changed
+  source in CI's `store,producer-sqlite` build.
+
 ## [0.17.0] — 2026-11-30
 
 **The first open of a graph upgrades its ladybug storage (49 → 53, one

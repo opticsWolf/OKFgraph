@@ -555,6 +555,10 @@ fn run_sqlite(
     if cursor == Some(digest.as_str()) {
         let mut existing = Vec::new();
         markdown_files(&output_dir.join(&prefix), &mut existing);
+        // Count what a fresh run counts: the tables and the overview, not
+        // the appended log.
+        let log = output_dir.join(&prefix).join("log.md");
+        existing.retain(|p| *p != log);
         existing.sort();
         return Ok(ProducedBundle {
             root: output_dir.to_path_buf(),
@@ -679,5 +683,59 @@ mod tests {
             err.fields["feature"],
             Json::String("producer-sqlite".into())
         );
+    }
+
+    /// OKF-9: the default build produces a bundle from SQLite, a matching
+    /// cursor writes nothing, and a changed database writes again.
+    #[cfg(feature = "producer-sqlite")]
+    #[test]
+    fn sqlite_produces_and_the_cursor_skips_an_unchanged_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("shop.sqlite");
+        std::fs::copy("parity/fixtures/producers.sqlite", &db).unwrap();
+        let source = db.to_str().unwrap();
+        let out = dir.path().join("out");
+
+        let first = run("sqlite", Some(source), &out, None, false, None, "sync").unwrap();
+        assert_eq!(first.producer, "sqlite");
+        assert_eq!(first.files, 4, "three tables and the overview");
+        assert_eq!(first.written.len(), 4);
+        assert!(out.join("database/log.md").is_file());
+        for name in ["authors", "books", "notes"] {
+            assert!(out.join(format!("database/tables/{name}.md")).is_file());
+        }
+        assert!(out.join("database/overview.md").is_file());
+
+        let again = run(
+            "sqlite",
+            Some(source),
+            &out,
+            None,
+            true,
+            Some(&first.cursor),
+            "sync",
+        )
+        .unwrap();
+        assert!(again.written.is_empty(), "same cursor: nothing to write");
+        assert_eq!(again.cursor, first.cursor);
+        assert_eq!(again.files, 4, "the log is not counted");
+
+        {
+            let con = rusqlite::Connection::open(&db).unwrap();
+            con.execute("INSERT INTO notes (body) VALUES ('restock')", [])
+                .unwrap();
+        }
+        let changed = run(
+            "sqlite",
+            Some(source),
+            &out,
+            None,
+            true,
+            Some(&first.cursor),
+            "sync",
+        )
+        .unwrap();
+        assert_ne!(changed.cursor, first.cursor);
+        assert!(!changed.written.is_empty(), "a changed source writes again");
     }
 }

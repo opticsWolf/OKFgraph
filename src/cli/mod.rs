@@ -916,28 +916,20 @@ fn execute(matches: &ArgMatches, json: bool, argv: &[OsString]) -> Result<(&'sta
         }
         "produce" | "sync" => {
             let mut params = Map::new();
-            let (op, producer_key) = if sub.get_flag("sync") {
-                ("sync", "from_")
+            let op = if sub.get_flag("sync") {
+                "sync"
             } else {
-                ("produce", "from_")
+                "produce"
             };
-            put_str(&mut params, sub, producer_key);
-            if op == "sync" {
-                if let Some(value) = params
-                    .get("from_")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                {
-                    params.remove("from_");
-                    params.insert("producer".into(), Value::String(value));
-                }
-            } else if let Some(value) = params
-                .get("from_")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-            {
-                params.remove("from_");
-                params.insert("source_type".into(), Value::String(value));
+            // `--from` names the producer: `producer` for sync,
+            // `source_type` for produce.
+            if let Some(from) = sub.get_one::<String>("from_") {
+                let key = if op == "sync" {
+                    "producer"
+                } else {
+                    "source_type"
+                };
+                params.insert(key.into(), Value::String(from.clone()));
             }
             put_str(&mut params, sub, "source");
             if op == "sync" && params.contains_key("source") {

@@ -20,7 +20,7 @@ def main() -> int:
     ap.add_argument("--db", required=True)
     args = ap.parse_args()
 
-    assert okfgraph.version().startswith("0.17.")
+    assert okfgraph.version().startswith("0.18.")
     assert len(OPS) == 30
     assert len(SETTINGS) == 52
     assert DEFAULT_MODEL_ID == "google/embeddinggemma-2"

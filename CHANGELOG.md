@@ -24,6 +24,23 @@ commit history, newest first.
   --version` keeps its one-line output. `scripts/check_binary_version.py` is
   the release smoke.
 
+### Pins
+
+The exact pins Silk checks (`OKFGRAPH_INTEGRATION_PLAN.md` OKF-11;
+`cargo xtask pins --okfgraph` in Silk's CI compares them with what Silk
+resolves). A bump of any of these is announced here, under this heading, in
+the release that makes it, so Silk moves in the same cycle:
+
+- `embroider =0.16.0` — lane B parity: `silk-onnx-serve` and okfgraph's embed
+  lane load the same models and write the same vectors.
+- `ort =2.0.0-rc.13` — the ONNX Runtime ABI embroider links (2.0.0-rc.15 does
+  not compile against embroider 0.16).
+- `bobine =0.10.1` — PDF and Office import produces the same documents on
+  both sides.
+- `mordant =0.11.0` — the converter engine bobine drives.
+- `rmcp =3.11.0` — `silk-mcp` and `okf-mcp` speak the same protocol.
+- `image =0.25.10` — the vision lane decodes the same pixels.
+
 ## [0.18.0] — 2026-11-30
 
 **Breaking: `okf serve` now wants a bearer token** on every route but

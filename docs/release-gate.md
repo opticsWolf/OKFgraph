@@ -13,6 +13,18 @@ maintainer's CUDA workstation before publishing a stable release. It must be
 recorded in the release evidence. No self-hosted GitHub runner is required for
 0.18.0.
 
+## Pins announced in the CHANGELOG
+
+OKFgraph and Silk share a handful of exact dependency pins — `embroider`,
+`ort`, `bobine`, `mordant`, `rmcp` and `image` — because `silk-onnx-serve`
+and okfgraph's embed lane must produce the same vectors, and `silk-mcp` the
+same protocol. Weave's `OKFGRAPH_INTEGRATION_PLAN.md` (OKF-11) has Silk's CI
+compare them with `cargo xtask pins --okfgraph <this Cargo.toml>` at the
+release tag Silk targets, and the comparison fails when the two disagree. A
+release that bumps one of these lists it under a `### Pins` heading in
+`CHANGELOG.md`, in the same release that makes the bump, so Silk moves in the
+same cycle; never fold such a bump into a silent `cargo update`.
+
 ## Prerequisites
 
 - Clean checkout of the release commit on the CUDA workstation.

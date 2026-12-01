@@ -7,40 +7,64 @@
 #
 # The GPU parity matrix is a documented manual release gate; hosted CI is the
 # build/smoke gate. See docs/release-gate.md.
+#
+# A manual run (`workflow_dispatch`) is the dry run for the OKF-10 binaries: it
+# builds `okf`/`okf-mcp` on all three platforms, runs the version smoke (and,
+# on macOS, the relocation checks) and stops there, leaving the archives as
+# workflow artifacts. Every job that publishes needs both a push event and a
+# `v*` tag ref, so no manual run can reach crates.io, PyPI or a GitHub release
+# — not even one dispatched at an existing tag.
 name: release
 
 on:
   push:
     tags: ["v*"]
+  # Build the binaries (and only the binaries) on demand: what a release does,
+  # minus everything that publishes.
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  # Resolves the version the whole run names. On a tag push it also keeps the
+  # pre-OKF-10 gate: the tag must be `v<version>` and the three manifests must
+  # agree. On a manual run there is no tag to compare, so it only resolves.
   guard:
-    name: tag matches crate version
+    name: release version
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v5
       - name: Compare release tag with workspace versions
+        id: version
         run: |
           python -c "
           import os, tomllib
           tag = os.environ['TAG']
+          ref = os.environ['REF']
           root = tomllib.load(open('Cargo.toml','rb'))['package']['version']
           py = tomllib.load(open('bindings/python/Cargo.toml','rb'))['package']['version']
           pdf = tomllib.load(open('addons/pdf/Cargo.toml','rb'))['package']['version']
           assert root == py == pdf, (root, py, pdf)
-          want = 'v' + root
-          assert tag == want, f'release tag {tag} != version {want}'
-          print('version ok:', tag)
+          if ref.startswith('refs/tags/'):
+              want = 'v' + root
+              assert tag == want, f'release tag {tag} != version {want}'
+              print('version ok:', tag)
+          else:
+              print('manual run on', ref, 'at version', root)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write(f'version={root}\n')
           "
         env:
           TAG: ${{ github.ref_name }}
+          REF: ${{ github.ref }}
 
   build:
     name: wheel (${{ matrix.os }})
     needs: guard
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -102,7 +126,8 @@ jobs:
 
   # OKF-10: the `okf` + `okf-mcp` pair Weave's installer ships as a sidecar.
   # One build per platform, ORT loaded dynamically (`load-dynamic`), so a
-  # single asset serves CPU, CUDA and DirectML.
+  # single asset serves CPU, CUDA and DirectML. Runs on both paths: the tag
+  # push (assets go to the release) and `workflow_dispatch` (artifacts only).
   binaries:
     name: binaries (${{ matrix.target }})
     needs: guard
@@ -154,11 +179,18 @@ jobs:
           echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
           echo "MACOSX_DEPLOYMENT_TARGET=13.3" >> "$GITHUB_ENV"
           echo "CMAKE_OSX_DEPLOYMENT_TARGET=13.3" >> "$GITHUB_ENV"
+      # Same names on both paths: the guard job resolved the version (and, on
+      # a tag push, already asserted the tag is `v<version>`), so an asset cut
+      # from a tag is `okfgraph-<tag>-<target>` exactly as before.
       - name: Name the asset
         shell: bash
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
         run: |
-          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
-          echo "ASSET=okfgraph-${GITHUB_REF_NAME#v}-${{ matrix.target }}" >> "$GITHUB_ENV"
+          set -eu
+          [ -n "$VERSION" ] || { echo "::error::the guard job returned no version" >&2; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "ASSET=okfgraph-$VERSION-${{ matrix.target }}" >> "$GITHUB_ENV"
       # `pdf` is a feature of okfgraph, but the core never links bobine: the
       # converter is the `okfgraph-pdf` plugin, loaded with `libloading`. Build
       # that plugin too — it is what the wheel bundles — and ship it beside
@@ -172,11 +204,25 @@ jobs:
             --bin okf --bin okf-mcp \
             --features server,cli,mcp,embed,vision,pdf,producer-sqlite
           cargo build --release --locked --target "$TARGET" -p okfgraph-pdf
+      # What Weave's installer reads before it trusts a sidecar: the JSON keys
+      # and, because this run is named after a version, that the binary was
+      # built from it. `okf-mcp` is a clap app too, so it names the same one.
       - name: Smoke --version --json
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-        run: python scripts/check_binary_version.py "target/$TARGET/release/okf"
+        run: |
+          set -eu
+          built="target/$TARGET/release"
+          python scripts/check_binary_version.py "$built/okf" --expect-version "$VERSION"
+          mcp="$built/okf-mcp"
+          [ -f "$mcp" ] || mcp="$mcp.exe"
+          line="$("$mcp" --version)"
+          echo "$line"
+          [ "$line" = "okf-mcp $VERSION" ] || {
+            echo "::error::okf-mcp reports '$line', expected 'okf-mcp $VERSION'" >&2
+            exit 1
+          }
       - name: Stage the files
         shell: bash
         env:
@@ -231,6 +277,35 @@ jobs:
             done
             codesign --force --sign - "$lib"
           done
+      # The relocation above only ever ran as part of a real release, so a
+      # broken install_name is first seen by downloaders. Prove it here, while
+      # the staged files are still there: no OpenSSL reference may leave the
+      # archive, and the relocated `okf` must run from the staging directory
+      # with nothing from Homebrew on the loader path.
+      - name: Verify the relocated macOS binaries
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -eu
+          stage="dist/$ASSET"
+          bad=0
+          for file in "$stage/okf" "$stage/okf-mcp" "$stage/libokfgraph_pdf.dylib" "$stage"/lib/*.dylib; do
+            [ -f "$file" ] || continue
+            echo "== $file"
+            otool -L "$file"
+            if otool -L "$file" | grep -E '(libssl|libcrypto)\.3\.dylib' | grep -v '@loader_path/'; then
+              echo "::error::$file still names an OpenSSL dylib outside the archive" >&2
+              bad=1
+            fi
+          done
+          [ "$bad" -eq 0 ] || exit 1
+          python scripts/check_binary_version.py "$stage/okf" --expect-version "$VERSION"
+          line="$("$stage/okf-mcp" --version)"
+          echo "$line"
+          [ "$line" = "okf-mcp $VERSION" ] || {
+            echo "::error::the relocated okf-mcp reports '$line', expected 'okf-mcp $VERSION'" >&2
+            exit 1
+          }
       - name: Pack the archive
         shell: bash
         run: |
@@ -272,6 +347,9 @@ jobs:
   publish-crate:
     name: publish okfgraph to crates.io
     needs: build
+    # A push of a `v*` tag only: a manual run builds and smokes, it never
+    # publishes, even when it is dispatched at a tag ref.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -286,6 +364,9 @@ jobs:
   publish-okfgraph:
     name: publish okfgraph to PyPI
     needs: build
+    # A push of a `v*` tag only: a manual run builds and smokes, it never
+    # publishes, even when it is dispatched at a tag ref.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       id-token: write # OIDC trusted publishing
@@ -301,9 +382,15 @@ jobs:
           packages-dir: dist
           skip-existing: true
 
+  # The release is created from the wheels alone. `needs: build` and nothing
+  # else: a failed binary build must not keep the published wheels off the
+  # release page, and a failed wheel build must leave no release at all (the
+  # `if` below adds the push/tag-ref gate on top of the implicit success() of
+  # the need).
   github-release:
-    name: attach wheels and binaries to the GitHub release
-    needs: [build, binaries-sums]
+    name: GitHub release with the wheels
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -313,6 +400,25 @@ jobs:
           pattern: wheel-*
           merge-multiple: true
           path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/okfgraph-*.whl
+          generate_release_notes: true
+
+  # Binaries attach to the release above, in their own job: that is what
+  # decouples the two. Both results are named explicitly (a named status check
+  # replaces the implicit success()), so this job runs only when the wheel
+  # release exists and every binary was built and summed — otherwise it skips,
+  # the release keeps its wheels and the red `binaries` job is the signal.
+  release-binaries:
+    name: attach the binaries to the GitHub release
+    needs: [github-release, binaries-sums]
+    if: ${{ !cancelled() && needs.github-release.result == 'success' && needs.binaries-sums.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
       - uses: actions/download-artifact@v4
         with:
           pattern: binaries*
@@ -321,13 +427,11 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/okfgraph-*.whl
             dist/okfgraph-*.zip
             dist/okfgraph-*.zip.sha256
             dist/okfgraph-*.tar.gz
             dist/okfgraph-*.tar.gz.sha256
             dist/SHA256SUMS
-          generate_release_notes: true
           append_body: true
           body: |
             **Standalone binaries** (OKF-10): `okf` and `okf-mcp` for Windows

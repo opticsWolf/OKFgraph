@@ -5,13 +5,18 @@ The release job runs this on the binary it just built; anyone who downloads an
 asset can run it too::
 
     python scripts/check_binary_version.py okf
+    python scripts/check_binary_version.py okf --expect-version 0.18.0
 
 It checks the five keys Silk reads before it uses a binary it found on `PATH`:
-`version`, `contract`, `features`, `ort`, `lbug`.
+`version`, `contract`, `features`, `ort`, `lbug`. `--expect-version` adds the
+release gate: the binary must name the version this run is publishing, which on
+a tag push is the tag without its `v` (`.github/workflows/release.yml` checks
+that tag/version pair in its guard job before anything builds).
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
@@ -30,8 +35,24 @@ def binary(argument: str) -> Path:
     raise SystemExit(f"no binary at {argument}")
 
 
+def parse(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        allow_abbrev=False,
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("binary", nargs="?", default="okf", help="path to okf")
+    parser.add_argument(
+        "--expect-version",
+        metavar="VERSION",
+        help="assert the binary was built from this version",
+    )
+    return parser.parse_args(argv[1:])
+
+
 def main(argv: list[str]) -> int:
-    path = binary(argv[1] if len(argv) > 1 else "okf")
+    args = parse(argv)
+    path = binary(args.binary)
     done = subprocess.run(
         [str(path), "--version", "--json"],
         check=True,
@@ -42,6 +63,10 @@ def main(argv: list[str]) -> int:
     assert list(report) == KEYS, f"keys {list(report)} != {KEYS}"
     assert report["contract"] == CONTRACT, f"contract {report['contract']} != {CONTRACT}"
     assert isinstance(report["version"], str) and report["version"], "no version"
+    if args.expect_version is not None:
+        assert report["version"] == args.expect_version, (
+            f"version {report['version']} != expected {args.expect_version}"
+        )
     assert isinstance(report["features"], list), f"features {report['features']}"
     missing = REQUIRED_FEATURES - set(report["features"])
     assert not missing, f"features missing {sorted(missing)}"

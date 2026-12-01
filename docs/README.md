@@ -1,6 +1,6 @@
 # Documentation index
 
-OKFgraph 0.18.0 is Rust-first. This index separates current documentation
+OKFgraph 0.18.1 is Rust-first. This index separates current documentation
 from historical design and release records. When a historical document
 conflicts with a current one, the current one wins.
 

@@ -1,4 +1,4 @@
-# Quick reference — OKFgraph 0.18.0
+# Quick reference — OKFgraph 0.18.1
 
 One-page reference for the Rust-backed release. For explanation, see
 [`docs/rust-architecture.md`](rust-architecture.md) and
@@ -76,7 +76,8 @@ usage, `1` state/outcome error.
 `producer-sqlite` among them), `ort` is the ONNX Runtime release the build
 expects (`1.31.1`; the runtime is loaded dynamically) and `lbug` the ladybug
 crate version. `null` means the engine is not compiled in. Plain
-`okf --version` still prints `okf 0.18.0` on one line.
+`okf --version` still prints `okf 0.18.1` on one line, and
+`okf --version --json` is the form a program parses.
 
 `okf ingest --kind pdf --pdf-path` takes one or more files, folders, or
 `*?` patterns. Multiple matches are deduplicated and sorted; the result is a

@@ -6,6 +6,14 @@ commit history, newest first.
 
 ## [Unreleased]
 
+## [0.18.1] — 2026-12-01
+
+One build carries one `embroider`, one `ort` and one `reqwest`: a crate that
+links okfgraph and Silk's crates resolves no duplicate of any of the three,
+and a fresh `cargo update` cannot drift the ONNX Runtime API under the embed
+lane. It is also the first release that ships standalone `okf` and `okf-mcp`
+archives beside the wheel.
+
 ### Added
 
 - **Release binaries** (OKF-10). Every tagged release now attaches `okf` and
@@ -23,13 +31,6 @@ commit history, newest first.
   crate version. `null` where the engine is not compiled in. Plain `okf
   --version` keeps its one-line output. `scripts/check_binary_version.py` is
   the release smoke.
-
-## [0.18.1] — 2026-12-01
-
-One build carries one `embroider`, one `ort` and one `reqwest`: a crate that
-links okfgraph and Silk's crates resolves no duplicate of any of the three,
-and a fresh `cargo update` cannot drift the ONNX Runtime API under the embed
-lane.
 
 ### Changed
 

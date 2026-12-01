@@ -1,4 +1,4 @@
-# OKFgraph 0.18.0
+# OKFgraph 0.18.1
 
 [![PyPI](https://img.shields.io/badge/pypi-okfgraph-blue)](https://pypi.org/project/okfgraph/)
 [![crates.io](https://img.shields.io/crates/v/okfgraph.svg)](https://crates.io/crates/okfgraph)
@@ -34,6 +34,11 @@ with Server-Sent Event progress, adds client leases, `--idle-exit` and
 a llama.cpp host by the GGUF file it serves. `okf serve` also binds loopback
 only and refuses a non-loopback `Host` unless you pass `--allow-remote`. See
 [`docs/release-notes-0.18.0.md`](docs/release-notes-0.18.0.md).
+
+0.18.1 is a dependency and binaries release: `embroider =0.16.1` with the exact
+`ort` pin it carries, `reqwest 0.13` for the `client` and `external` features,
+and the standalone `okf` / `okf-mcp` archives. What moved is listed under
+[`CHANGELOG.md`](CHANGELOG.md).
 
 Design stance: **one wheel, few dependencies, no legacy fallbacks.** Embeddings
 run through the `embroider` Rust crate (ONNX Runtime, no torch / transformers /
@@ -194,7 +199,7 @@ one build serves CPU, CUDA and DirectML. These builds expect **ONNX Runtime
 
 ```bash
 okf --version --json    # {version, contract, features, ort, lbug}
-okf --version           # okf 0.18.0, unchanged
+okf --version           # okf 0.18.1, unchanged
 ```
 
 `contract` is the op contract (`okf-ops/1`), `features` is the same list

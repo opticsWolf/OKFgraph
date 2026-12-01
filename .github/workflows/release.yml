@@ -300,7 +300,11 @@ jobs:
             [ -f "$file" ] || continue
             echo "== $file"
             otool -L "$file"
-            if otool -L "$file" | grep -E '(libssl|libcrypto)\.3\.dylib' | grep -v '@loader_path/'; then
+            # `otool -L` prints the file's own name as its first line and each
+            # dependency after it. Skip that header: it carries the filename
+            # the pattern below looks for, so it would always match.
+            if otool -L "$file" | tail -n +2 |
+               grep -E '(libssl|libcrypto)\.3\.dylib' | grep -v '@loader_path/'; then
               echo "::error::$file still names an OpenSSL dylib outside the archive" >&2
               bad=1
             fi

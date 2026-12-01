@@ -1444,9 +1444,9 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "embroider"
-version = "0.16.0"
+version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06d66ede62a5a3515b020c959fce88984561a16cb6024bacded4a46427cc2a7f"
+checksum = "f2a79cedbe263782d438cf7174d2bda3d59c2a54b4d53fc770f67b7be3ad9761"
 dependencies = [
  "anyhow",
  "hf-hub",
@@ -2096,7 +2096,7 @@ dependencies = [
  "hyper",
  "pathdiff",
  "percent-encoding",
- "reqwest 0.13.5",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -2235,7 +2235,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots",
 ]
 
 [[package]]
@@ -3374,7 +3373,7 @@ dependencies = [
 
 [[package]]
 name = "okfgraph"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "assert_cmd",
  "axum",
@@ -3393,7 +3392,7 @@ dependencies = [
  "mordant",
  "ort",
  "proptest",
- "reqwest 0.12.28",
+ "reqwest",
  "rmcp",
  "rusqlite",
  "self_cell",
@@ -3413,7 +3412,7 @@ dependencies = [
 
 [[package]]
 name = "okfgraph-pdf"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "bobine",
  "serde_json",
@@ -3421,7 +3420,7 @@ dependencies = [
 
 [[package]]
 name = "okfgraph-py"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "okfgraph",
  "pyo3",
@@ -4428,46 +4427,6 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "reqwest"
-version = "0.12.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "futures-channel",
- "futures-core",
- "futures-util",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-rustls",
- "hyper-util",
- "js-sys",
- "log",
- "percent-encoding",
- "pin-project-lite",
- "quinn",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sync_wrapper",
- "tokio",
- "tokio-rustls",
- "tower",
- "tower-http",
- "tower-service",
- "url",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "webpki-roots",
-]
-
-[[package]]
-name = "reqwest"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
@@ -4475,6 +4434,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "encoding_rs",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "h2",
@@ -4520,7 +4480,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "http",
- "reqwest 0.13.5",
+ "reqwest",
  "thiserror",
  "tower-service",
 ]
@@ -4689,7 +4649,6 @@ checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -6333,15 +6292,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "webpki-roots"
-version = "1.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
-dependencies = [
- "rustls-pki-types",
-]
-
-[[package]]
 name = "weezl"
 version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6724,7 +6674,7 @@ dependencies = [
  "more-asserts",
  "rand 0.10.4",
  "redb",
- "reqwest 0.13.5",
+ "reqwest",
  "reqwest-middleware",
  "serde",
  "serde_json",
@@ -6830,7 +6780,7 @@ dependencies = [
  "oneshot",
  "pin-project",
  "rand 0.10.4",
- "reqwest 0.13.5",
+ "reqwest",
  "serde",
  "serde_json",
  "shellexpand",

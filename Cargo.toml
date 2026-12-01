@@ -11,7 +11,7 @@ esaxx-rs = { path = "vendor/esaxx-rs" }
 
 [package]
 name = "okfgraph"
-version = "0.18.0"
+version = "0.18.1"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0 OR MIT"
@@ -40,16 +40,19 @@ tracing = "0.1"
 glob = "0.3"
 
 # Optional core capabilities. Pins track the parity oracle dependency set.
-# ort must match embroider 0.16.0's API; rc.15 breaks Session::builder().
+# ort must match embroider 0.16.1's own exact pin (`=2.0.0-rc.13`); rc.15
+# takes `&Environment` in `Session::builder()` and does not compile here.
 ort = { version = "=2.0.0-rc.13", optional = true, default-features = false }
 # The registry alone for `meta` (no ORT, tokenizers, hf-hub or ndarray);
 # `embed` adds the runtime (OKF-2).
-embroider = { version = "=0.16.0", optional = true, default-features = false, features = ["registry"] }
+embroider = { version = "=0.16.1", optional = true, default-features = false, features = ["registry"] }
 image = { version = "=0.25.10", optional = true, default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 bobine = { version = "=0.10.1", optional = true }
 # 0.11 enables every engine by default; keep the 0.16 engine set explicitly.
 mordant = { version = "=0.11.0", default-features = false, features = ["std", "html-entities", "chunker", "linter", "meta", "math", "footnotes", "emoji"] }
-reqwest = { version = "0.12", optional = true, default-features = false, features = ["json", "rustls-tls"] }
+# 0.13 renamed the TLS feature (`rustls-tls` → `rustls`) and made `query`
+# and `form` opt-in; the client builds its URLs itself, so neither is here.
+reqwest = { version = "0.13", optional = true, default-features = false, features = ["json", "rustls"] }
 clap = { version = "4", optional = true, features = ["derive"] }
 axum = { version = "0.8", optional = true, default-features = false, features = ["json", "query", "tokio", "http1"] }
 tokio = { version = "1", optional = true, features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }

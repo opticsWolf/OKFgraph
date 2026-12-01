@@ -24,6 +24,40 @@ commit history, newest first.
   --version` keeps its one-line output. `scripts/check_binary_version.py` is
   the release smoke.
 
+## [0.18.1] — 2026-12-01
+
+One build carries one `embroider`, one `ort` and one `reqwest`: a crate that
+links okfgraph and Silk's crates resolves no duplicate of any of the three,
+and a fresh `cargo update` cannot drift the ONNX Runtime API under the embed
+lane.
+
+### Changed
+
+- **`embroider =0.16.1`** (was `=0.16.0`). 0.16.1 pins `ort` exactly at
+  `=2.0.0-rc.13`; 0.16.0 wrote a bare `2.0.0-rc.13`, which cargo reads as a
+  caret range, so a downstream workspace that resolved fresh took
+  `2.0.0-rc.15` and stopped compiling. bobine 0.10.1 accepts
+  `>=0.15, <0.17`, so `embed` and `pdf` in one build link a single embroider.
+  Same models, same vectors, no code changes.
+- **`reqwest 0.13`** for the `client` and `external` features (was 0.12).
+  0.13 renames the TLS feature (`rustls-tls` → `rustls`, now the default
+  backend) and makes `query`/`form` opt-in; okfgraph keeps `json` and `rustls`
+  only, builds its own URLs, and the `client`, `client-blocking` and `external`
+  wiring (`reqwest/blocking`) is unchanged. Nothing in `src/client` or
+  `src/embed/external.rs` needed an API change. The client now trusts the
+  platform verifier instead of bundled webpki roots — the same root store
+  `hf-hub`'s 0.13 build already used — so `reqwest 0.12.28` and `webpki-roots`
+  leave the lock and one `reqwest` remains for every crate in the graph.
+
+### Fixed
+
+- **The macOS release archives relocate cleanly** (OKF-10). The staged
+  `lib/libssl.3.dylib` and `lib/libcrypto.3.dylib` are re-identified with
+  `install_name_tool -id` before their dependencies are rewritten, so no file
+  in the archive names `/opt/homebrew/opt/openssl@3/lib` — not even the first
+  line `otool -L` prints — and the "Verify the relocated macOS binaries" step
+  now reads dependency lines only instead of matching that header.
+
 ### Pins
 
 The exact pins Silk checks (`OKFGRAPH_INTEGRATION_PLAN.md` OKF-11;
@@ -31,15 +65,18 @@ The exact pins Silk checks (`OKFGRAPH_INTEGRATION_PLAN.md` OKF-11;
 resolves). A bump of any of these is announced here, under this heading, in
 the release that makes it, so Silk moves in the same cycle:
 
-- `embroider =0.16.0` — lane B parity: `silk-onnx-serve` and okfgraph's embed
-  lane load the same models and write the same vectors.
-- `ort =2.0.0-rc.13` — the ONNX Runtime ABI embroider links (2.0.0-rc.15 does
-  not compile against embroider 0.16).
-- `bobine =0.10.1` — PDF and Office import produces the same documents on
-  both sides.
-- `mordant =0.11.0` — the converter engine bobine drives.
-- `rmcp =3.11.0` — `silk-mcp` and `okf-mcp` speak the same protocol.
-- `image =0.25.10` — the vision lane decodes the same pixels.
+- `embroider =0.16.1` — lane B parity: `silk-onnx-serve` and okfgraph's embed
+  lane load the same models and write the same vectors. It is also the crate
+  that pins `ort`.
+- `ort =2.0.0-rc.13` — the ONNX Runtime ABI embroider 0.16.1 links
+  (`2.0.0-rc.15` takes an `&Environment` in `Session::builder()` and does not
+  compile against it).
+- `bobine =0.10.1` — unchanged; PDF and Office import produces the same
+  documents on both sides.
+- `mordant =0.11.0` — unchanged; the converter engine bobine drives.
+- `rmcp =3.11.0` — unchanged; `silk-mcp` and `okf-mcp` speak the same
+  protocol.
+- `image =0.25.10` — unchanged; the vision lane decodes the same pixels.
 
 ## [0.18.0] — 2026-11-30
 

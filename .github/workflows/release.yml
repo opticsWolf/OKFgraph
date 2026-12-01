@@ -268,7 +268,14 @@ jobs:
           for lib in "$stage"/okf "$stage"/okf-mcp "$stage"/libokfgraph_pdf.dylib "$stage"/lib/*.dylib; do
             [ -f "$lib" ] || continue
             case "$lib" in
-              "$stage"/lib/*) loader="@loader_path" ;;
+              "$stage"/lib/*)
+                loader="@loader_path"
+                # A dylib's own name is the first line of `otool -L`, but it is
+                # its LC_ID_DYLIB, not a dependency: `-change` refuses to touch
+                # it ("would not do anything") and the archive keeps naming
+                # /opt/homebrew. Only `-id` rewrites it.
+                install_name_tool -id "$loader/$(basename "$lib")" "$lib"
+                ;;
               *) loader="@loader_path/lib" ;;
             esac
             otool -L "$lib" | awk '/openssl/ {print $1}' |

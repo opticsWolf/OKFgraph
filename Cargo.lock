@@ -507,9 +507,9 @@ dependencies = [
 
 [[package]]
 name = "bobine"
-version = "0.10.1"
+version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fa4a07b27573ffa3cb60d849c5f3fb0274d6fed5dcd1c1d588ccc9c5b9eea5f"
+checksum = "81a992cef65dd7f9d0cff5d943a6fd9966ec2634f6d370e45a4805aa5db4265c"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1444,9 +1444,9 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "embroider"
-version = "0.16.1"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2a79cedbe263782d438cf7174d2bda3d59c2a54b4d53fc770f67b7be3ad9761"
+checksum = "ee2f97f3b6a53cf24288080814d29aeff74169d88764bdcd51843644098ec65b"
 dependencies = [
  "anyhow",
  "hf-hub",
@@ -3373,7 +3373,7 @@ dependencies = [
 
 [[package]]
 name = "okfgraph"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "assert_cmd",
  "axum",
@@ -3412,7 +3412,7 @@ dependencies = [
 
 [[package]]
 name = "okfgraph-pdf"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "bobine",
  "serde_json",
@@ -3420,7 +3420,7 @@ dependencies = [
 
 [[package]]
 name = "okfgraph-py"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "okfgraph",
  "pyo3",

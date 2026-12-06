@@ -3,8 +3,8 @@
 
 The release job calls it once per platform::
 
-    python scripts/pack_binaries.py dist/okfgraph-0.18.1-x86_64-pc-windows-msvc \\
-        dist/okfgraph-0.18.1-x86_64-pc-windows-msvc.zip
+    python scripts/pack_binaries.py dist/okfgraph-0.18.2-x86_64-pc-windows-msvc \\
+        dist/okfgraph-0.18.2-x86_64-pc-windows-msvc.zip
 
 `.zip` is written for Windows, `.tar.gz` everywhere else; the archive holds the
 staged directory by name.

@@ -1,4 +1,4 @@
-# OKFgraph 0.18.1
+# OKFgraph 0.18.2
 
 [![PyPI](https://img.shields.io/badge/pypi-okfgraph-blue)](https://pypi.org/project/okfgraph/)
 [![crates.io](https://img.shields.io/crates/v/okfgraph.svg)](https://crates.io/crates/okfgraph)
@@ -35,9 +35,11 @@ a llama.cpp host by the GGUF file it serves. `okf serve` also binds loopback
 only and refuses a non-loopback `Host` unless you pass `--allow-remote`. See
 [`docs/release-notes-0.18.0.md`](docs/release-notes-0.18.0.md).
 
-0.18.1 is a dependency and binaries release: `embroider =0.16.1` with the exact
-`ort` pin it carries, `reqwest 0.13` for the `client` and `external` features,
-and the standalone `okf` / `okf-mcp` archives. What moved is listed under
+0.18.2 is a dependency pin release: `embroider =0.17.0` and `bobine =0.10.3`,
+neither of which changes an API, so no code moved with them. `embroider 0.17.0`
+still pins `ort` exactly at `=2.0.0-rc.13`, and `bobine 0.10.3` accepts
+`embroider >=0.15, <0.18`, so a build with `embed` and `pdf` keeps one
+`embroider` and one `ort`. What moved is listed under
 [`CHANGELOG.md`](CHANGELOG.md).
 
 Design stance: **one wheel, few dependencies, no legacy fallbacks.** Embeddings
@@ -199,7 +201,7 @@ one build serves CPU, CUDA and DirectML. These builds expect **ONNX Runtime
 
 ```bash
 okf --version --json    # {version, contract, features, ort, lbug}
-okf --version           # okf 0.18.1, unchanged
+okf --version           # okf 0.18.2, unchanged
 ```
 
 `contract` is the op contract (`okf-ops/1`), `features` is the same list

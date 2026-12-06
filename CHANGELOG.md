@@ -6,6 +6,40 @@ commit history, newest first.
 
 ## [Unreleased]
 
+## [0.18.2] — 2026-12-06
+
+A dependency pin release. `embroider` and `bobine` both moved and neither
+published an API change, so the source tree is untouched: what moved is the
+two pins, the lock, and the versions the site, the release gate and the
+packaging scripts state.
+
+### Changed
+
+- **`embroider =0.17.0`** (was `=0.16.1`) and **`bobine =0.10.3`** (was
+  `=0.10.1`). No code moves with them. 0.17.0 still pins `ort` exactly at
+  `=2.0.0-rc.13`, and bobine 0.10.3 accepts `embroider >=0.15, <0.18`, so a
+  build with `embed` and `pdf` keeps a single `embroider` and a single `ort`
+  in the graph. `cargo update -p embroider -p bobine` moves two lock lines and
+  nothing else.
+
+### Removed
+
+- **`uv.lock`**, and the site test that cross-checked it
+  (`tests/test_pages.py::test_pages_published_stack_matches_pins`). The root
+  `pyproject.toml` was deleted in the 0.16.0 Rust-core cutover, so `uv lock`
+  refuses to run and the file pinned bobine 0.9.1 / embroider 0.15.1 two
+  trains behind the crates. Nothing read it: the Python package is the
+  maturin-built wheel in `bindings/python`, whose only dependency is pydantic.
+
+### Pins
+
+- `embroider =0.17.0` — was `=0.16.1`. Same models, same vector space; it is
+  still the crate that pins `ort`.
+- `bobine =0.10.3` — was `=0.10.1`. PDF and Office import produces the same
+  documents.
+- `ort =2.0.0-rc.13`, `mordant =0.11.0`, `rmcp =3.11.0`, `image =0.25.10` —
+  unchanged.
+
 ## [0.18.1] — 2026-12-01
 
 One build carries one `embroider`, one `ort` and one `reqwest`: a crate that

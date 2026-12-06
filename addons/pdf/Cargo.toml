@@ -1,6 +1,6 @@
 [package]
 name = "okfgraph-pdf"
-version = "0.18.1"
+version = "0.18.2"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0 OR MIT"
@@ -11,5 +11,5 @@ name = "okfgraph_pdf"
 crate-type = ["cdylib"]
 
 [dependencies]
-bobine = "=0.10.1"
+bobine = "=0.10.3"
 serde_json = "1"

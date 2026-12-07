@@ -105,7 +105,9 @@ impl EmbedderPool {
     }
 
     /// Test hook: serve `embedder` instead of loading one from settings.
-    #[cfg(all(test, feature = "server"))]
+    /// Available to every test build, not only `server` ones: the op tests
+    /// run without that feature and still need a stub engine.
+    #[cfg(test)]
     pub(crate) fn preload(&self, embedder: Arc<dyn Embedder>) {
         *self.inner.lock().expect("embedder lock") = Some(embedder);
     }
@@ -552,6 +554,23 @@ pub fn default_image_model_id(text_model_id: &str) -> String {
 #[cfg(not(feature = "embed"))]
 pub fn default_image_model_id(text_model_id: &str) -> String {
     format!("{text_model_id}-vision")
+}
+
+/// The text model whose space a builtin vision model writes into, if the
+/// registry names one. A vision vector is only searchable by queries from
+/// this partner.
+#[cfg(feature = "embed")]
+pub fn builtin_text_partner(image_model_id: &str) -> Option<String> {
+    embroider::builtin_models()
+        .iter()
+        .find(|spec| spec.id == image_model_id)
+        .and_then(|spec| spec.text_partner)
+        .map(str::to_string)
+}
+
+#[cfg(not(feature = "embed"))]
+pub fn builtin_text_partner(_image_model_id: &str) -> Option<String> {
+    None
 }
 
 #[cfg(feature = "vision")]

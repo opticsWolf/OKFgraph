@@ -1220,6 +1220,57 @@ impl Store {
         self.write(sql, vec![("id", Value::String(id.into())), ("v", value)])
     }
 
+    /// `(caption, vision)` row counts for the images a reembed has to think
+    /// about. It reads routes, never `data` or the vectors: a row on the
+    /// `text` route holds a caption encoded by the text engine, and every
+    /// other row holds a vector from some vision space.
+    pub fn count_image_routes(&self) -> Result<(i64, i64)> {
+        let total = self.count_image_assets()?;
+        let caption = self
+            .scalar(
+                "MATCH (i:ImageAsset) WHERE i.embed_route = 'text' RETURN count(i) AS n",
+                vec![],
+            )?
+            .and_then(|value| value.as_i64())
+            .unwrap_or(0);
+        Ok((caption, total - caption))
+    }
+
+    /// `(id, caption)` of every ImageAsset on the text route. Never selects
+    /// `data`: a caption reembed encodes text, not bytes.
+    pub fn reembed_image_captions(&self) -> Result<Vec<(String, String)>> {
+        let rows = self.query(
+            "MATCH (i:ImageAsset) WHERE i.embed_route = 'text' \
+             RETURN i.id AS id, i.caption AS caption ORDER BY i.id",
+            vec![],
+        )?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let id = row.get("id")?.as_str()?.to_string();
+                let caption = row
+                    .get("caption")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                (!caption.trim().is_empty()).then_some((id, caption))
+            })
+            .collect())
+    }
+
+    /// Write one ImageAsset vector. Vision rows are written by the vision
+    /// lane, never here: a reembed only re-encodes captions.
+    pub fn set_reembedded_image_vector(&self, id: &str, vector: &[f32]) -> Result<()> {
+        let value = Value::List(
+            LogicalType::Float,
+            vector.iter().copied().map(Value::Float).collect(),
+        );
+        self.write(
+            "MATCH (i:ImageAsset {id: $id}) SET i.embedding = $v",
+            vec![("id", Value::String(id.into())), ("v", value)],
+        )
+    }
+
     pub fn drop_text_vector_indexes(&self) -> Result<()> {
         self.with_write_conn(|conn| {
             for sql in [
@@ -1228,6 +1279,15 @@ impl Store {
             ] {
                 let _ = conn.query(sql);
             }
+            Ok(())
+        })
+    }
+
+    /// Drop only the image index: a caption reembed rewrites vectors the
+    /// `image_omni_idx` HNSW graph was built from.
+    pub fn drop_image_vector_index(&self) -> Result<()> {
+        self.with_write_conn(|conn| {
+            let _ = conn.query("CALL DROP_VECTOR_INDEX('ImageAsset', 'image_omni_idx')");
             Ok(())
         })
     }

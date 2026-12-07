@@ -384,7 +384,14 @@ fn command_specs() -> Vec<Spec> {
             "Rebuild vector and FTS indexes",
             vec![toggle("if-dirty")],
         ),
-        ("reembed", "Rebuild every vector", vec![toggle("dry-run")]),
+        (
+            "reembed",
+            "Rebuild every vector",
+            vec![
+                toggle("dry-run"),
+                choices("images", &["strict", "reembed", "demote"], "strict"),
+            ],
+        ),
         ("deleted-list", "List soft-deleted concepts", vec![]),
         (
             "deleted-recover",
@@ -1000,6 +1007,7 @@ fn execute(matches: &ArgMatches, json: bool, argv: &[OsString]) -> Result<(&'sta
         "reembed" => {
             let mut params = Map::new();
             put_bool(&mut params, sub, "dry-run");
+            put_str(&mut params, sub, "images");
             Ok(("reembed", router.call("reembed", &params)?))
         }
         "deleted-list" => Ok(("list_deleted", router.call("list_deleted", &Map::new())?)),

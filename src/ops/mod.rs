@@ -68,7 +68,9 @@ impl Router {
     }
 
     /// Test hook: embed with `embedder` instead of the configured model.
-    #[cfg(all(test, feature = "server"))]
+    /// Every test build gets it: the op tests run without the `server`
+    /// feature and still need a stub engine.
+    #[cfg(test)]
     pub(crate) fn preload_embedder(&self, embedder: Arc<dyn Embedder>) {
         self.embedder.preload(embedder);
     }
@@ -78,6 +80,10 @@ impl Router {
 /// cancel can stop at a batch boundary instead of waiting for the whole op.
 type ProgressFn = Arc<dyn Fn(&str, usize, usize) + Send + Sync>;
 type CancelledFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// One phase of a reembed: the progress name, the report key, and the rows
+/// it re-encodes.
+type ReembedPhase<'a> = (&'a str, &'a str, &'a [(String, String)]);
 
 /// Files per batch of a job-lane `import_files`: the cancel and progress
 /// granularity.
@@ -103,14 +109,182 @@ impl Drop for ReembedGuard {
     }
 }
 
-fn mark_reembed_cancelled(report: &mut Json, concepts: usize, chunks: usize) {
+fn mark_reembed_cancelled(
+    report: &mut Json,
+    concepts: usize,
+    chunks: usize,
+    images_caption: usize,
+) {
     if let Some(object) = report.as_object_mut() {
         object.insert("cancelled".into(), Json::Bool(true));
         object.insert("resumable".into(), Json::Bool(true));
         object.insert(
             "reembedded".into(),
-            serde_json::json!({"concepts": concepts, "chunks": chunks}),
+            serde_json::json!({
+                "concepts": concepts,
+                "chunks": chunks,
+                "images_caption": images_caption,
+            }),
         );
+    }
+}
+
+/// How a `reembed` treats the graph's ImageAsset rows (`images=` param).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImagePolicy {
+    /// Refuse when the stored vision vectors cannot answer to the new text
+    /// model. The only policy this step implements.
+    Strict,
+}
+
+impl ImagePolicy {
+    fn parse(raw: Option<String>) -> Result<Self> {
+        match raw.as_deref() {
+            None | Some("strict") => Ok(Self::Strict),
+            Some(policy @ ("reembed" | "demote")) => Err(OkfError::new(
+                "BAD_VALUE",
+                format!("images='{policy}' is not implemented yet; only images=strict is"),
+            )
+            .op("reembed")
+            .field("images", Json::String(policy.into()))),
+            Some(other) => Err(OkfError::new(
+                "BAD_VALUE",
+                format!("images must be strict, reembed or demote, got '{other}'"),
+            )
+            .op("reembed")
+            .field("images", Json::String(other.into()))),
+        }
+    }
+}
+
+/// What the image preflight decided. It is computed from pins and counts
+/// only: no vision engine is opened and the `data` column is never read.
+#[derive(Debug, Clone, PartialEq)]
+enum ImagePlan {
+    /// No ImageAsset rows: no image work, the image index stays as it is.
+    None { caption: i64, vision: i64 },
+    /// Every image row was encoded by the text engine, or the vision rows
+    /// already answer to the configured text model: only captions are
+    /// re-encoded and the vision vectors stay untouched.
+    CaptionsOnly { caption: i64, vision: i64 },
+    /// The stored vision vectors belong to another text space.
+    Refuse {
+        caption: i64,
+        vision: i64,
+        reason: String,
+    },
+}
+
+impl ImagePlan {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::None { .. } => "none",
+            Self::CaptionsOnly { .. } => "captions_only",
+            Self::Refuse { .. } => "refuse",
+        }
+    }
+
+    fn image_rows(&self) -> i64 {
+        match self {
+            Self::None { caption, vision }
+            | Self::CaptionsOnly { caption, vision }
+            | Self::Refuse {
+                caption, vision, ..
+            } => caption + vision,
+        }
+    }
+
+    fn vision_rows(&self) -> i64 {
+        match self {
+            Self::None { vision, .. }
+            | Self::CaptionsOnly { vision, .. }
+            | Self::Refuse { vision, .. } => *vision,
+        }
+    }
+
+    fn caption_rows(&self) -> i64 {
+        match self {
+            Self::None { caption, .. }
+            | Self::CaptionsOnly { caption, .. }
+            | Self::Refuse { caption, .. } => *caption,
+        }
+    }
+
+    fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Refuse { reason, .. } => Some(reason),
+            _ => None,
+        }
+    }
+
+    fn json(&self) -> Json {
+        let mut out = Map::new();
+        out.insert("caption".into(), Json::from(self.caption_rows()));
+        out.insert("vision".into(), Json::from(self.vision_rows()));
+        out.insert("plan".into(), Json::String(self.label().into()));
+        if let Some(reason) = self.reason() {
+            out.insert("reason".into(), Json::String(reason.into()));
+            out.insert(
+                "options".into(),
+                Json::Array(
+                    image_policy_options()
+                        .into_iter()
+                        .map(Json::String)
+                        .collect(),
+                ),
+            );
+        }
+        Json::Object(out)
+    }
+}
+
+/// The ways forward from an image refusal. Both land in later steps; the
+/// text tells the operator what the policy will do, not that it works today.
+fn image_policy_options() -> Vec<String> {
+    vec![
+        "images=reembed: re-encode the image rows with a vision model paired to the new text model"
+            .into(),
+        "images=demote: re-encode the vision rows from their captions with the new text model"
+            .into(),
+    ]
+}
+
+/// Rebuilds the search indexes when a reembed leaves without them.
+///
+/// The batch loop returns early when the job is cancelled and propagates `?`
+/// errors, and both paths skipped `create_search_indexes`: the graph was left
+/// with no vector indexes, which `reindex if_dirty` cannot repair because a
+/// reembed never bumps `write_epoch`. `create_search_indexes` is idempotent
+/// and recreates `image_omni_idx` too, so one guard covers every index a
+/// reembed drops.
+struct IndexRebuildGuard<'a> {
+    store: &'a Store,
+    armed: bool,
+}
+
+impl<'a> IndexRebuildGuard<'a> {
+    fn new(store: &'a Store) -> Self {
+        Self { store, armed: true }
+    }
+
+    /// Called once the normal path has rebuilt the indexes itself.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for IndexRebuildGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Err(err) = self.store.create_search_indexes() {
+            tracing::warn!(
+                "reembed left the search indexes dropped: {} ({})",
+                err.message,
+                err.code
+            );
+        }
     }
 }
 
@@ -616,6 +790,49 @@ impl Router {
         Ok(report)
     }
 
+    /// The image preflight of a reembed: what can stay and what has to go.
+    ///
+    /// A vision vector is only comparable to text from the model that
+    /// partnered its encoder, so the decision comes from the pins
+    /// (`embedding_image_text_partner`, or the registry for older graphs that
+    /// predate it) and from model ids — a precision-only change keeps the
+    /// vectors valid. Nothing here opens the vision lane or reads `data`.
+    fn plan_images(&self) -> Result<ImagePlan> {
+        let (caption, vision) = self.store.count_image_routes()?;
+        if caption + vision == 0 {
+            return Ok(ImagePlan::None { caption, vision });
+        }
+        if vision == 0 {
+            return Ok(ImagePlan::CaptionsOnly { caption, vision });
+        }
+        let image_model = self.store.meta_text("embedding_image_model")?;
+        let partner = match self.store.meta_text("embedding_image_text_partner")? {
+            Some(partner) => Some(partner),
+            None => image_model
+                .as_deref()
+                .and_then(crate::embed::builtin_text_partner),
+        };
+        let new_model = &self.settings.model_id;
+        match partner {
+            Some(partner) if &partner == new_model => {
+                Ok(ImagePlan::CaptionsOnly { caption, vision })
+            }
+            Some(partner) => Ok(ImagePlan::Refuse {
+                caption,
+                vision,
+                reason: format!(
+                    "vision model '{}' partners text model '{partner}', not '{new_model}'",
+                    image_model.as_deref().unwrap_or("unknown")
+                ),
+            }),
+            None => Ok(ImagePlan::Refuse {
+                caption,
+                vision,
+                reason: "vision partner unknown".into(),
+            }),
+        }
+    }
+
     fn reembed(&self, params: &Map<String, Json>) -> Result<Json> {
         self.reembed_with_control(params, ReembedControl::default())
     }
@@ -676,6 +893,9 @@ impl Router {
     ) -> Result<Json> {
         self.pin_checked.store(false, Ordering::Release);
         let dry_run = opt_bool(params, "dry_run")?.unwrap_or(false);
+        // Validated before anything is read or dropped: an unimplemented
+        // policy is a bad request, not a refusal the dry run can report.
+        ImagePolicy::parse(opt_str(params, "images")?)?;
         let engine = self.embedder.get(&self.settings)?;
         let dim = engine.dim();
         if dim as i64 != self.settings.embedding_dim {
@@ -693,14 +913,9 @@ impl Router {
                 "re-import into a new database with the new dim, or reopen with the pinned model",
             ));
         }
-        if self.store.count_image_assets()? > 0 {
-            return Err(OkfError::new(
-                "IMAGE_PIN_MISMATCH",
-                "graph carries ImageAsset rows; a text-model reembed would leave the omni space under the old weights",
-            )
-            .op("reembed")
-            .remedy("re-import into a fresh database instead"));
-        }
+        // The image preflight runs before the dry run returns and before any
+        // index is dropped: it only reads pins and counts.
+        let plan = self.plan_images()?;
         let concepts = self.store.reembed_texts("concept")?;
         let chunks = self.store.reembed_texts("chunk")?;
         let model_id = engine.model_id().to_string();
@@ -712,67 +927,88 @@ impl Router {
             "dimension": dim,
             "concepts": concepts.len(),
             "chunks": chunks.len(),
+            "images": plan.json(),
         });
         if dry_run {
             return Ok(report);
         }
+        if let Some(reason) = plan.reason() {
+            return Err(OkfError::new("IMAGE_PIN_MISMATCH", reason.to_string())
+                .op("reembed")
+                .field("plan", Json::String(plan.label().into()))
+                .field("caption", Json::from(plan.caption_rows()))
+                .field("vision", Json::from(plan.vision_rows()))
+                .remedy(image_policy_options().join("; ")));
+        }
         let is_cancelled = || control.cancelled.as_ref().is_some_and(|check| check());
         if is_cancelled() {
-            mark_reembed_cancelled(&mut report, 0, 0);
+            mark_reembed_cancelled(&mut report, 0, 0, 0);
             return Ok(report);
         }
+        // Caption rows are encoded by the same text engine as concepts and
+        // chunks; the vision rows keep the vectors they were imported with.
+        let captions = if plan.image_rows() > 0 {
+            self.store.reembed_image_captions()?
+        } else {
+            Vec::new()
+        };
+        let rewrite_images = !captions.is_empty();
         let started = std::time::Instant::now();
+        // Armed before the drops, so a drop that fails halfway is repaired
+        // too: the guard is idempotent and covers `image_omni_idx`.
+        let mut indexes = IndexRebuildGuard::new(&self.store);
         self.store.drop_text_vector_indexes()?;
+        if rewrite_images {
+            self.store.drop_image_vector_index()?;
+        }
         let batch_size = (settings_batch_size(&self.settings) as usize).max(1);
         let mut rewritten = Map::new();
         let mut concepts_done = 0usize;
         let mut chunks_done = 0usize;
-        for (table, rows) in [
-            ("concept", concepts.as_slice()),
-            ("chunk", chunks.as_slice()),
-        ] {
+        let mut captions_done = 0usize;
+        let phases: [ReembedPhase; 3] = [
+            ("concept", "concepts", &concepts),
+            ("chunk", "chunks", &chunks),
+            ("image_caption", "images_caption", &captions),
+        ];
+        for (phase, label, rows) in phases {
             let mut done = 0;
-            let phase = if table == "concept" {
-                "concept"
-            } else {
-                "chunk"
-            };
             for part in rows.chunks(batch_size) {
                 if is_cancelled() {
                     if let Some(progress) = &control.progress {
                         progress(phase, done, rows.len());
                     }
-                    if table == "concept" {
-                        concepts_done = done;
-                    } else {
-                        chunks_done = done;
+                    match phase {
+                        "concept" => concepts_done = done,
+                        "chunk" => chunks_done = done,
+                        _ => captions_done = done,
                     }
-                    mark_reembed_cancelled(&mut report, concepts_done, chunks_done);
+                    mark_reembed_cancelled(&mut report, concepts_done, chunks_done, captions_done);
                     return Ok(report);
                 }
                 let texts: Vec<String> = part.iter().map(|(_, text)| text.clone()).collect();
                 let vectors = engine.encode_many(&texts, Task::Document)?;
                 for ((id, _), vector) in part.iter().zip(vectors) {
-                    self.store.set_reembedded_vector(table, id, &vector)?;
+                    if phase == "image_caption" {
+                        self.store.set_reembedded_image_vector(id, &vector)?;
+                    } else {
+                        self.store.set_reembedded_vector(phase, id, &vector)?;
+                    }
                 }
                 done += part.len();
                 if let Some(progress) = &control.progress {
                     progress(phase, done, rows.len());
                 }
             }
-            let label = if table == "concept" {
-                "concepts"
-            } else {
-                "chunks"
-            };
-            if table == "concept" {
-                concepts_done = done;
-            } else {
-                chunks_done = done;
+            match phase {
+                "concept" => concepts_done = done,
+                "chunk" => chunks_done = done,
+                _ => captions_done = done,
             }
             rewritten.insert(label.to_string(), Json::from(done));
         }
         self.store.create_search_indexes()?;
+        indexes.disarm();
         self.store.set_meta_text("embedding_model", &model_id)?;
         let code = match precision.as_str() {
             "fp16" => 16,
@@ -786,11 +1022,20 @@ impl Router {
         }
         if let Some(space) = engine.space() {
             self.store.set_meta_text("embedding_space", &space)?;
+            // Caption vectors now answer to the new text space. The vision
+            // pins stay: nothing re-encoded a vision row.
+            if plan.image_rows() > 0 {
+                self.store
+                    .set_meta_text("embedding_image_text_space", &space)?;
+            }
         }
         let write_epoch = self.store.meta_int("write_epoch")?.unwrap_or(0);
         self.store.set_meta_int("indexed_epoch", write_epoch)?;
         if let Some(object) = report.as_object_mut() {
             object.insert("reembedded".into(), Json::Object(rewritten));
+            if let Some(images) = object.get_mut("images").and_then(Json::as_object_mut) {
+                images.insert("vision_kept".into(), Json::from(plan.vision_rows()));
+            }
             object.insert(
                 "seconds".into(),
                 Json::from((started.elapsed().as_secs_f64() * 100.0).round() / 100.0),
@@ -5197,12 +5442,12 @@ mod tests {
     #[test]
     fn cancelled_reembed_report_carries_partial_counts() {
         let mut report = serde_json::json!({"dry_run": false, "concepts": 3, "chunks": 4});
-        mark_reembed_cancelled(&mut report, 2, 0);
+        mark_reembed_cancelled(&mut report, 2, 0, 1);
         assert_eq!(report["cancelled"], Json::Bool(true));
         assert_eq!(report["resumable"], Json::Bool(true));
         assert_eq!(
             report["reembedded"],
-            serde_json::json!({"concepts": 2, "chunks": 0})
+            serde_json::json!({"concepts": 2, "chunks": 0, "images_caption": 1})
         );
     }
 
@@ -5396,5 +5641,579 @@ mod tests {
         .expect("settings");
         let err = Router::open_read_only(&settings).expect_err("must refuse");
         assert_eq!(err.code, "FILE_NOT_FOUND");
+    }
+
+    /// Width of the graphs the reembed tests build: a real ladder value,
+    /// small enough to keep the assertions readable.
+    const REEMBED_DIM: i64 = 32;
+
+    fn stub_vector(text: &str) -> Vec<f32> {
+        let seed = text.bytes().map(u32::from).sum::<u32>() as f32;
+        (0..REEMBED_DIM).map(|i| seed + i as f32).collect()
+    }
+
+    fn engine_space(model_id: &str) -> String {
+        format!("embroider/{model_id}@rev:fp32:{REEMBED_DIM}:0:text:v1")
+    }
+
+    /// A text engine that needs no ONNX session. Its vectors depend on the
+    /// text, so a re-encoded row is visibly different from what the fixture
+    /// wrote.
+    struct StubTextEngine {
+        model_id: String,
+        space: Option<String>,
+    }
+
+    impl std::fmt::Debug for StubTextEngine {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("StubTextEngine").finish()
+        }
+    }
+
+    impl Embedder for StubTextEngine {
+        fn encode(&self, text: &str, _task: Task) -> Result<Vec<f32>> {
+            Ok(stub_vector(text))
+        }
+        fn encode_many(&self, texts: &[String], _task: Task) -> Result<Vec<Vec<f32>>> {
+            Ok(texts.iter().map(|text| stub_vector(text)).collect())
+        }
+        fn count_tokens(&self, text: &str) -> Result<usize> {
+            Ok(text.split_whitespace().count())
+        }
+        fn dim(&self) -> usize {
+            REEMBED_DIM as usize
+        }
+        fn model_id(&self) -> &str {
+            &self.model_id
+        }
+        fn used_cuda(&self) -> bool {
+            false
+        }
+        fn precision(&self) -> &str {
+            "fp32"
+        }
+        fn max_len(&self) -> usize {
+            512
+        }
+        fn space(&self) -> Option<String> {
+            self.space.clone()
+        }
+    }
+
+    /// A temp graph pinned to `model_id` and preloaded with a stub engine, so
+    /// a reembed never opens an ONNX session.
+    fn reembed_router(dir: &Path, model_id: &str, batch_size: i64) -> Router {
+        let settings = Settings {
+            db_path: dir.join("graph.db").to_string_lossy().into_owned(),
+            embedding_dim: REEMBED_DIM,
+            model_id: model_id.into(),
+            batch_size,
+            ..Settings::default()
+        };
+        let router = Router::open(&settings).expect("router");
+        router.preload_embedder(Arc::new(StubTextEngine {
+            model_id: model_id.to_string(),
+            space: Some(engine_space(model_id)),
+        }));
+        router
+    }
+
+    fn add_concept(router: &Router, id: &str) {
+        router
+            .store
+            .write(
+                &format!(
+                    "CREATE (:Concept {{id: '{id}', type: 'note', title: 'Note {id}', \
+                     body: 'body of {id}'}})"
+                ),
+                vec![],
+            )
+            .expect("concept");
+        router
+            .store
+            .set_reembedded_vector("concept", id, &vec![0.25; REEMBED_DIM as usize])
+            .expect("concept vector");
+    }
+
+    /// One ImageAsset row on `route`, with a starting vector of `seed` so a
+    /// rewrite is visible.
+    fn add_image(router: &Router, id: &str, route: &str, caption: &str, hash: &str, seed: f32) {
+        router
+            .store
+            .write(
+                &format!(
+                    "CREATE (:ImageAsset {{id: '{id}', file_name: '{id}.png', \
+                     mime_type: 'image/png', caption: '{caption}', embed_route: '{route}', \
+                     content_hash: '{hash}'}})"
+                ),
+                vec![],
+            )
+            .expect("image");
+        router
+            .store
+            .set_reembedded_image_vector(id, &vec![seed; REEMBED_DIM as usize])
+            .expect("image vector");
+    }
+
+    fn vector_column(router: &Router, sql: &str) -> Vec<f32> {
+        let rows = router.store.query(sql, vec![]).expect("row");
+        rows.first()
+            .and_then(|row| row.get("e"))
+            .and_then(Json::as_array)
+            .expect("vector")
+            .iter()
+            .filter_map(Json::as_f64)
+            .map(|value| value as f32)
+            .collect()
+    }
+
+    fn concept_vector(router: &Router, id: &str) -> Vec<f32> {
+        vector_column(
+            router,
+            &format!("MATCH (c:Concept {{id: '{id}'}}) RETURN c.embedding AS e"),
+        )
+    }
+
+    fn image_state(router: &Router, id: &str) -> (Vec<f32>, String) {
+        let rows = router
+            .store
+            .query(
+                &format!(
+                    "MATCH (i:ImageAsset {{id: '{id}'}}) \
+                     RETURN i.embedding AS e, i.content_hash AS h"
+                ),
+                vec![],
+            )
+            .expect("image row");
+        let hash = rows
+            .first()
+            .and_then(|row| row.get("h"))
+            .and_then(Json::as_str)
+            .unwrap_or_default()
+            .to_string();
+        (
+            vector_column(
+                router,
+                &format!("MATCH (i:ImageAsset {{id: '{id}'}}) RETURN i.embedding AS e"),
+            ),
+            hash,
+        )
+    }
+
+    fn has_index(router: &Router, name: &str) -> bool {
+        router
+            .store
+            .index_inventory()
+            .expect("index inventory")
+            .iter()
+            .any(|row| {
+                serde_json::to_string(row)
+                    .unwrap_or_default()
+                    .contains(name)
+            })
+    }
+
+    fn dry_run_params() -> Map<String, Json> {
+        Map::from_iter([("dry_run".to_string(), Json::Bool(true))])
+    }
+
+    /// A graph of caption rows only: every image was encoded by the text
+    /// engine, so a text reembed re-encodes them and keeps the plan simple.
+    #[test]
+    fn reembed_reencodes_caption_rows_and_reports_the_plan() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = reembed_router(dir.path(), "test/text-new", 32);
+        add_concept(&router, "alpha");
+        add_image(
+            &router,
+            "img1",
+            "text",
+            "a red bicycle",
+            "hash-bicycle",
+            0.25,
+        );
+
+        let dry = router.call("reembed", &dry_run_params()).expect("dry run");
+        assert_eq!(dry["images"]["plan"], "captions_only");
+        assert_eq!(dry["images"]["caption"], 1);
+        assert_eq!(dry["images"]["vision"], 0);
+        assert_eq!(dry["images"]["reason"], Json::Null);
+
+        let report = router.call("reembed", &Map::new()).expect("reembed");
+        assert_eq!(report["reembedded"]["concepts"], 1);
+        assert_eq!(report["reembedded"]["images_caption"], 1);
+        assert_eq!(report["images"]["vision_kept"], 0);
+
+        let (vector, hash) = image_state(&router, "img1");
+        assert_eq!(hash, "hash-bicycle", "the caption did not change");
+        assert_eq!(
+            vector,
+            stub_vector("a red bicycle"),
+            "the caption was re-encoded"
+        );
+        assert_eq!(
+            router
+                .store
+                .meta_text("embedding_image_text_space")
+                .unwrap(),
+            Some(engine_space("test/text-new"))
+        );
+    }
+
+    /// Vision rows whose partner is the configured text model answer the new
+    /// queries unchanged: only captions move, and no vision pin is rewritten.
+    #[test]
+    fn reembed_keeps_vision_vectors_when_the_partner_pin_matches() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = reembed_router(dir.path(), "test/text-new", 32);
+        add_image(
+            &router,
+            "imgv",
+            "vision-onnx",
+            "a chart of sales",
+            "hash-vision",
+            9.0,
+        );
+        add_image(
+            &router,
+            "imgc",
+            "text",
+            "a red bicycle",
+            "hash-bicycle",
+            0.25,
+        );
+        router
+            .store
+            .set_meta_text("embedding_image_model", "test/vision-1")
+            .unwrap();
+        router
+            .store
+            .set_meta_text("embedding_image_text_partner", "test/text-new")
+            .unwrap();
+        router
+            .store
+            .set_meta_text("embedding_image_space", "vision-space-old")
+            .unwrap();
+        router
+            .store
+            .set_meta_text("embedding_image_text_space", "text-space-old")
+            .unwrap();
+        router
+            .store
+            .set_meta_int("embedding_image_precision", 16)
+            .unwrap();
+
+        let report = router.call("reembed", &Map::new()).expect("reembed");
+        assert_eq!(report["images"]["plan"], "captions_only");
+        assert_eq!(report["images"]["vision_kept"], 1);
+        assert_eq!(report["reembedded"]["images_caption"], 1);
+
+        let (vector, hash) = image_state(&router, "imgv");
+        assert_eq!(vector, vec![9.0; REEMBED_DIM as usize]);
+        assert_eq!(hash, "hash-vision", "a vision row is not re-hashed");
+        let (vector, hash) = image_state(&router, "imgc");
+        assert_eq!(hash, "hash-bicycle");
+        assert_eq!(vector, stub_vector("a red bicycle"));
+
+        // Only the text side of the image space moved.
+        assert_eq!(
+            router
+                .store
+                .meta_text("embedding_image_text_space")
+                .unwrap(),
+            Some(engine_space("test/text-new"))
+        );
+        assert_eq!(
+            router.store.meta_text("embedding_image_model").unwrap(),
+            Some("test/vision-1".into())
+        );
+        assert_eq!(
+            router
+                .store
+                .meta_text("embedding_image_text_partner")
+                .unwrap(),
+            Some("test/text-new".into())
+        );
+        assert_eq!(
+            router.store.meta_text("embedding_image_space").unwrap(),
+            Some("vision-space-old".into())
+        );
+        assert_eq!(
+            router.store.meta_int("embedding_image_precision").unwrap(),
+            Some(16)
+        );
+    }
+
+    /// A partner on another text model: the dry run says why, the real run
+    /// refuses before it drops an index or writes a vector.
+    #[test]
+    fn reembed_refuses_a_foreign_partner_and_writes_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = reembed_router(dir.path(), "test/text-new", 32);
+        add_concept(&router, "alpha");
+        add_image(
+            &router,
+            "imgv",
+            "vision-onnx",
+            "a chart of sales",
+            "hash-vision",
+            9.0,
+        );
+        router
+            .store
+            .set_meta_text("embedding_image_model", "test/vision-1")
+            .unwrap();
+        router
+            .store
+            .set_meta_text("embedding_image_text_partner", "test/text-old")
+            .unwrap();
+        // The indexes a refusal must not touch: an import builds them.
+        router.store.create_search_indexes().expect("indexes");
+
+        let dry = router.call("reembed", &dry_run_params()).expect("dry run");
+        assert_eq!(dry["images"]["plan"], "refuse");
+        assert_eq!(dry["images"]["vision"], 1);
+        let reason = dry["images"]["reason"].as_str().expect("a reason");
+        assert!(
+            reason.contains("partners text model 'test/text-old', not 'test/text-new'"),
+            "{reason}"
+        );
+        let options = dry["images"]["options"].as_array().expect("options");
+        assert_eq!(options.len(), 2);
+        for mention in ["images=reembed", "images=demote"] {
+            assert!(
+                options
+                    .iter()
+                    .any(|option| option.as_str().unwrap_or_default().contains(mention)),
+                "{mention} is offered"
+            );
+        }
+
+        let err = router.call("reembed", &Map::new()).expect_err("refused");
+        assert_eq!(err.code, "IMAGE_PIN_MISMATCH");
+        assert_eq!(err.fields.get("plan"), Some(&Json::String("refuse".into())));
+        assert!(err
+            .remedy
+            .as_deref()
+            .unwrap_or_default()
+            .contains("images=reembed"));
+
+        // Nothing was written and nothing was dropped.
+        assert_eq!(
+            concept_vector(&router, "alpha"),
+            vec![0.25; REEMBED_DIM as usize]
+        );
+        assert_eq!(
+            image_state(&router, "imgv").0,
+            vec![9.0; REEMBED_DIM as usize]
+        );
+        assert_eq!(
+            router
+                .store
+                .meta_text("embedding_image_text_space")
+                .unwrap(),
+            None
+        );
+        for index in ["concept_embedding", "chunk_embedding", "image_omni_idx"] {
+            assert!(has_index(&router, index), "index {index} survived");
+        }
+    }
+
+    /// Older graphs carry no partner pin: the registry names the text model
+    /// of the stored vision model.
+    #[test]
+    fn reembed_falls_back_to_the_registry_for_a_missing_partner_pin() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = reembed_router(dir.path(), "google/embeddinggemma-2", 32);
+        add_image(
+            &router,
+            "imgv",
+            "vision-onnx",
+            "a chart of sales",
+            "hash-vision",
+            9.0,
+        );
+        router
+            .store
+            .set_meta_text("embedding_image_model", "google/embeddinggemma-2-vision")
+            .unwrap();
+
+        let dry = router.call("reembed", &dry_run_params()).expect("dry run");
+        assert_eq!(dry["images"]["plan"], "captions_only");
+
+        let report = router.call("reembed", &Map::new()).expect("reembed");
+        assert_eq!(report["images"]["vision_kept"], 1);
+        assert_eq!(
+            image_state(&router, "imgv").0,
+            vec![9.0; REEMBED_DIM as usize]
+        );
+    }
+
+    #[test]
+    fn reembed_refuses_an_unknown_vision_model() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = reembed_router(dir.path(), "test/text-new", 32);
+        add_image(
+            &router,
+            "imgv",
+            "vision-onnx",
+            "a chart of sales",
+            "hash-vision",
+            9.0,
+        );
+        router
+            .store
+            .set_meta_text("embedding_image_model", "acme/mystery-vision")
+            .unwrap();
+
+        let dry = router.call("reembed", &dry_run_params()).expect("dry run");
+        assert_eq!(dry["images"]["plan"], "refuse");
+        assert_eq!(dry["images"]["reason"], "vision partner unknown");
+        let err = router.call("reembed", &Map::new()).expect_err("refused");
+        assert_eq!(err.code, "IMAGE_PIN_MISMATCH");
+        assert_eq!(err.message, "vision partner unknown");
+    }
+
+    /// The index guard: a cancel returns `Ok` from the middle of the batch
+    /// loop, which used to leave the vector indexes dropped for good.
+    #[test]
+    fn a_cancelled_reembed_leaves_the_vector_indexes_standing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = reembed_router(dir.path(), "test/text-new", 1);
+        for i in 0..4 {
+            add_concept(&router, &format!("note-{i}"));
+        }
+        add_image(
+            &router,
+            "imgc",
+            "text",
+            "a red bicycle",
+            "hash-bicycle",
+            0.25,
+        );
+        // An import builds the indexes first; the cancel has to bring them
+        // back after the reembed drops them.
+        router.store.create_search_indexes().expect("indexes");
+
+        let seen = Arc::new(AtomicBool::new(false));
+        let watch = Arc::clone(&seen);
+        let control = ReembedControl {
+            progress: Some(Arc::new(
+                move |_phase: &str, _done: usize, _total: usize| {
+                    watch.store(true, Ordering::Release);
+                },
+            )),
+            cancelled: Some(Arc::new(move || seen.load(Ordering::Acquire))),
+        };
+        let report = router
+            .reembed_with_control(&Map::new(), control)
+            .expect("cancelled reembed");
+        assert_eq!(report["cancelled"], Json::Bool(true));
+
+        for index in ["concept_embedding", "chunk_embedding", "image_omni_idx"] {
+            assert!(has_index(&router, index), "index {index} was rebuilt");
+        }
+    }
+
+    #[test]
+    fn reembed_strict_is_the_only_implemented_image_policy() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = reembed_router(dir.path(), "test/text-new", 32);
+        for policy in ["reembed", "demote"] {
+            let err = router
+                .call(
+                    "reembed",
+                    &Map::from_iter([("images".to_string(), Json::String(policy.into()))]),
+                )
+                .expect_err("not implemented yet");
+            assert_eq!(err.code, "BAD_VALUE");
+            assert!(
+                err.message.contains("images='") && err.message.contains("not implemented yet"),
+                "{}",
+                err.message
+            );
+            assert_eq!(err.fields.get("images"), Some(&Json::String(policy.into())));
+        }
+        let err = router
+            .call(
+                "reembed",
+                &Map::from_iter([("images".to_string(), Json::String("maybe".into()))]),
+            )
+            .expect_err("unknown policy");
+        assert_eq!(err.code, "BAD_VALUE");
+        assert!(err.message.contains("images must be"), "{}", err.message);
+
+        router
+            .call(
+                "reembed",
+                &Map::from_iter([("images".to_string(), Json::String("strict".into()))]),
+            )
+            .expect("strict runs");
+    }
+
+    /// What the query language can say about a stored blob, for a later step
+    /// that may want blob sizes without moving the bytes through Rust.
+    #[test]
+    fn reembed_image_blobs_are_readable_and_may_be_sized() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = reembed_router(dir.path(), "test/text-new", 32);
+        for (id, bytes) in [
+            ("empty", Vec::new()),
+            ("bytes", vec![0x89, b'P', b'N', b'G']),
+        ] {
+            router
+                .store
+                .write(
+                    "CREATE (:ImageAsset {id: $id, caption: 'c', embed_route: 'text', data: $d})",
+                    vec![
+                        ("id", lbug::Value::String(id.into())),
+                        ("d", lbug::Value::Blob(bytes)),
+                    ],
+                )
+                .expect("blob row");
+        }
+        // Reading the bytes never needs a function: the row carries them.
+        let rows = router
+            .store
+            .query(
+                "MATCH (i:ImageAsset) RETURN i.id AS id, i.data AS d ORDER BY i.id",
+                vec![],
+            )
+            .expect("read blobs");
+        let stored: Vec<(String, String)> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.get("id")
+                        .and_then(Json::as_str)
+                        .unwrap_or_default()
+                        .into(),
+                    row.get("d")
+                        .and_then(Json::as_str)
+                        .unwrap_or_default()
+                        .into(),
+                )
+            })
+            .collect();
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].0, "bytes");
+        assert!(stored[0].1.starts_with("b'"), "{:?}", stored[0].1);
+        assert_eq!(stored[1].1, "b''");
+
+        // `octet_length` sizes a blob in the query language, so a later step
+        // can find stored bytes without pulling `data` through Rust
+        // (Ladybug 0.23 answers 4 and 0 here; the row read above is the
+        // fallback when a build lacks it).
+        let sizes: Vec<i64> = router
+            .store
+            .query(
+                "MATCH (i:ImageAsset) RETURN i.id AS id, octet_length(i.data) AS n ORDER BY i.id",
+                vec![],
+            )
+            .expect("octet_length")
+            .iter()
+            .filter_map(|row| row.get("n").and_then(Json::as_i64))
+            .collect();
+        assert_eq!(sizes, vec![4, 0], "octet_length sizes a blob");
     }
 }

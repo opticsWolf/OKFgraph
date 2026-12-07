@@ -528,7 +528,11 @@ fn route_and_caption(img: &Extracted, mode: &str, concept_id: &str) -> (Route, S
     let fallback = fallback_caption(&img.filename, img.index, concept_id);
     match mode {
         "optional" if img.alt_text.is_some() => (Route::Text, img.alt_text.clone().unwrap()),
-        "optional" | "omni" if img.data.is_some() => (Route::Vision, String::new()),
+        // The vector comes from the bytes, but the row still keeps a caption:
+        // a reembed that demotes vision rows to the text route encodes it.
+        "optional" | "omni" if img.data.is_some() => {
+            (Route::Vision, img.alt_text.clone().unwrap_or(fallback))
+        }
         _ => (Route::Text, img.alt_text.clone().unwrap_or(fallback)),
     }
 }
@@ -606,6 +610,19 @@ fn pin_image_graph(
         }
     } else {
         store.set_meta_text("embedding_image_model", &model_id)?;
+    }
+    // Which text model the stored vision vectors answer to. A reembed reads
+    // this pin, not a live engine, to decide whether vision rows can stay
+    // under a new text model. Set-if-absent backfills older graphs: the
+    // model pin above was just checked, so the partner is the stored one's.
+    if store.meta_text("embedding_image_text_partner")?.is_none() {
+        let partner = vision
+            .text_partner()
+            .map(str::to_string)
+            .or_else(|| crate::embed::builtin_text_partner(&model_id));
+        if let Some(partner) = partner {
+            store.set_meta_text("embedding_image_text_partner", &partner)?;
+        }
     }
     if store.meta_int("embedding_image_precision")?.is_none() {
         store.set_meta_int("embedding_image_precision", precision_code(precision))?;
@@ -843,6 +860,30 @@ pub fn ingest_concept_images(
 #[cfg(test)]
 mod tests {
     use super::percent_decode;
+    #[cfg(any(feature = "vision", feature = "external"))]
+    use super::*;
+
+    #[test]
+    fn vision_rows_keep_a_caption_for_demotion() {
+        use super::{route_and_caption, Extracted, Route};
+        let img = |alt: Option<&str>| Extracted {
+            asset_id: "a".into(),
+            index: 2,
+            alt_text: alt.map(str::to_string),
+            filename: "chart.png".into(),
+            mime_type: "image/png".into(),
+            data: Some(vec![0x89, b'P', b'N', b'G']),
+            remote: false,
+        };
+        // omni ignores alt text for the route, but the row keeps it as caption.
+        let (route, caption) = route_and_caption(&img(Some("sales chart")), "omni", "notes/q3");
+        assert_eq!(route, Route::Vision);
+        assert_eq!(caption, "sales chart");
+        // No alt text: the same fallback the caption route would write.
+        let (route, caption) = route_and_caption(&img(None), "optional", "notes/q3");
+        assert_eq!(route, Route::Vision);
+        assert_eq!(caption, "chart.png (image 2 in q3)");
+    }
 
     #[test]
     fn percent_decode_is_byte_safe() {
@@ -853,6 +894,175 @@ mod tests {
         assert_eq!(percent_decode("%4"), "%4");
         assert_eq!(percent_decode("%GG"), "%GG");
         assert_eq!(percent_decode("100%25"), "100%");
+    }
+
+    /// A text engine with a space, for the image-space pins.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    struct PinText;
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    impl std::fmt::Debug for PinText {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("PinText").finish()
+        }
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    impl Embedder for PinText {
+        fn encode(&self, _text: &str, _task: Task) -> Result<Vec<f32>> {
+            Ok(vec![1.0; 3])
+        }
+        fn encode_many(&self, texts: &[String], _task: Task) -> Result<Vec<Vec<f32>>> {
+            Ok(texts.iter().map(|_| vec![1.0; 3]).collect())
+        }
+        fn count_tokens(&self, text: &str) -> Result<usize> {
+            Ok(text.split_whitespace().count())
+        }
+        fn dim(&self) -> usize {
+            3
+        }
+        fn model_id(&self) -> &str {
+            "google/embeddinggemma-2"
+        }
+        fn used_cuda(&self) -> bool {
+            false
+        }
+        fn precision(&self) -> &str {
+            "fp32"
+        }
+        fn max_len(&self) -> usize {
+            512
+        }
+        fn space(&self) -> Option<String> {
+            Some("text-space".into())
+        }
+    }
+
+    /// A vision host: `text_partner` is what it declares (a native host may
+    /// declare nothing, and then the registry answers instead).
+    #[cfg(any(feature = "vision", feature = "external"))]
+    struct PinVision {
+        model_id: &'static str,
+        partner: Option<&'static str>,
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    impl std::fmt::Debug for PinVision {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("PinVision").finish()
+        }
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    impl VisionEncoder for PinVision {
+        fn encode_image(&self, _data: &[u8]) -> Result<Vec<f32>> {
+            Ok(vec![1.0; 3])
+        }
+        fn model_id(&self) -> &str {
+            self.model_id
+        }
+        fn dim(&self) -> usize {
+            3
+        }
+        fn used_cuda(&self) -> bool {
+            false
+        }
+        fn precision(&self) -> &str {
+            "fp32"
+        }
+        fn space(&self) -> Option<String> {
+            Some("vision-space".into())
+        }
+        fn text_partner(&self) -> Option<&str> {
+            self.partner
+        }
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    fn pin_store(dir: &std::path::Path, image_model: Option<&str>) -> (Store, Settings) {
+        let path = dir.join("pins.db");
+        Store::init(&path, 3).expect("init");
+        let settings = Settings {
+            db_path: path.to_string_lossy().into_owned(),
+            embedding_dim: 3,
+            model_id: "google/embeddinggemma-2".into(),
+            image_model_id: image_model.map(str::to_string),
+            ..Settings::default()
+        };
+        let store = Store::open_writable(&settings).expect("store");
+        (store, settings)
+    }
+
+    /// The pin a reembed reads: which text model the stored vision vectors
+    /// answer to. It is written once and never re-pointed.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn pin_image_graph_records_the_text_partner() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (store, settings) = pin_store(dir.path(), None);
+        let host = PinVision {
+            model_id: "google/embeddinggemma-2-vision",
+            partner: Some("google/embeddinggemma-2"),
+        };
+        pin_image_graph(&store, &settings, &PinText, &host).expect("pins");
+        assert_eq!(
+            store
+                .meta_text("embedding_image_text_partner")
+                .expect("pin"),
+            Some("google/embeddinggemma-2".into())
+        );
+        assert_eq!(
+            store.meta_text("embedding_image_model").expect("pin"),
+            Some("google/embeddinggemma-2-vision".into())
+        );
+
+        // Set if absent: a host that later declares someone else does not
+        // move the pin under the vectors already in the graph.
+        let moved = PinVision {
+            model_id: "google/embeddinggemma-2-vision",
+            partner: Some("someone/other-text"),
+        };
+        pin_image_graph(&store, &settings, &PinText, &moved).expect("re-pins");
+        assert_eq!(
+            store
+                .meta_text("embedding_image_text_partner")
+                .expect("pin"),
+            Some("google/embeddinggemma-2".into())
+        );
+    }
+
+    /// A native host can name no partner; the registry knows the stored
+    /// model's text partner, and knows nothing about an unknown model.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn pin_image_graph_takes_the_partner_from_the_registry() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (store, settings) = pin_store(dir.path(), Some("google/embeddinggemma-2-vision"));
+        let host = PinVision {
+            model_id: "google/embeddinggemma-2-vision",
+            partner: None,
+        };
+        pin_image_graph(&store, &settings, &PinText, &host).expect("pins");
+        assert_eq!(
+            store
+                .meta_text("embedding_image_text_partner")
+                .expect("pin"),
+            Some("google/embeddinggemma-2".into())
+        );
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (store, settings) = pin_store(dir.path(), Some("acme/mystery-vision"));
+        let host = PinVision {
+            model_id: "acme/mystery-vision",
+            partner: None,
+        };
+        pin_image_graph(&store, &settings, &PinText, &host).expect("pins");
+        assert_eq!(
+            store
+                .meta_text("embedding_image_text_partner")
+                .expect("pin"),
+            None
+        );
     }
 
     #[test]

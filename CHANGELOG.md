@@ -6,6 +6,40 @@ commit history, newest first.
 
 ## [Unreleased]
 
+A reembed now looks at the graph's images before it touches anything, and a
+cancelled or failed one no longer leaves the graph without vector indexes.
+
+### Added
+
+- **`images` on `reembed`** (`okf reembed --images strict`, the default).
+  Before an index is dropped or a vector written, the op plans the
+  ImageAsset rows from pins and counts only — no vision lane is opened and
+  the `data` column is never read. Caption rows (encoded by the text engine)
+  are always re-encoded, with the progress phase `image_caption`. Vision
+  rows stay when the new text model is the one their encoder partners
+  (`embedding_image_text_partner`, or the model registry when an older graph
+  has no such pin, and compared by model id so a precision-only change keeps
+  them valid); otherwise a dry run reports `images.plan = "refuse"` with the
+  reason and the ways forward, and a real run fails `IMAGE_PIN_MISMATCH`
+  before writing anything. The refusal names `images=reembed` (re-encode
+  with a paired vision model) and `images=demote` (re-encode via captions);
+  both land in a later step and answer `BAD_VALUE` today. A successful
+  reembed re-pins `embedding_image_text_space` and leaves every vision pin
+  (`embedding_image_model`, `embedding_image_precision`,
+  `embedding_image_space`, `embedding_image_text_partner`) alone.
+- The `reembed` report gains `images` (`caption`, `vision`, `plan`, plus
+  `reason` and `options` on a refusal), `reembedded.images_caption` and
+  `images.vision_kept`.
+
+### Fixed
+
+- **A cancelled or failed `reembed` left the vector indexes dropped.** Both
+  cancellation returns and any `?` error in the batch loop skipped
+  `create_search_indexes`, and `reindex if_dirty` cannot repair it because a
+  reembed never bumps `write_epoch`. A guard now rebuilds the indexes
+  (including `image_omni_idx`) on every exit path that skips the normal
+  rebuild.
+
 ## [0.18.2] — 2026-12-06
 
 A dependency pin release. `embroider` and `bobine` both moved and neither

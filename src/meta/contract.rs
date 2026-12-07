@@ -218,7 +218,7 @@ result!(/// `import_file`.
 result!(/// `import_files` and `import_bundle`.
     ImportResult { concept_ids: Vec<String> } []);
 result!(/// `reembed` (also a job, OKF-5): what was, or would be, re-embedded.
-    ReembedResult { } [dry_run: bool, concepts: u64, chunks: u64, model_id: String, precision: String]);
+    ReembedResult { } [dry_run: bool, concepts: u64, chunks: u64, model_id: String, precision: String, images: Value]);
 
 /// Declare every op: its params struct, its output, and the fixture check.
 macro_rules! ops {
@@ -323,7 +323,9 @@ ops! {
     /// `reindex`: rebuild the search indexes.
     "reindex" => ReindexParams -> ReindexResult { } [if_dirty: bool]
     /// `reembed`: re-embed every concept with the configured engine (a job).
-    "reembed" => ReembedParams -> ReembedResult { } [dry_run: bool]
+    /// `images` is `strict` (refuse when stored vision vectors cannot answer
+    /// to the new text model), `reembed` or `demote`.
+    "reembed" => ReembedParams -> ReembedResult { } [dry_run: bool, images: String]
     /// `pin_info`: the graph's model, precision and space pins.
     "pin_info" => PinInfoParams -> Value { } []
     /// `lanes`: the embed, rerank and image lanes this owner uses.

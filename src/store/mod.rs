@@ -1457,6 +1457,19 @@ impl Store {
         Ok((caption, total - caption))
     }
 
+    /// How many rows hold a vector from a vision space, counted on an open
+    /// connection so a pin write can ask inside its own transaction whether any
+    /// stored vector depends on the pins it is about to move.
+    pub fn vision_rows_on(conn: &Connection<'_>) -> Result<i64> {
+        Ok(Self::scalar_on(
+            conn,
+            "MATCH (i:ImageAsset) WHERE i.embed_route = 'vision-onnx' RETURN count(i) AS n",
+            vec![],
+        )?
+        .and_then(|value| value.as_i64())
+        .unwrap_or(0))
+    }
+
     /// `(id, caption)` of every ImageAsset on the text route. Never selects
     /// `data`: a caption reembed encodes text, not bytes.
     pub fn reembed_image_captions(&self) -> Result<Vec<(String, String)>> {

@@ -690,6 +690,49 @@ pub(crate) fn image_pins(settings: &Settings, vision: &dyn VisionEncoder) -> Ima
     }
 }
 
+/// The refusal a pin the configured lane does not own earns while vision rows
+/// still depend on it, with every way out of that state that can actually run.
+///
+/// `images=reembed` is offered only when the configured lane is paired with the
+/// graph's text model, which is the same test `plan_vision_reembed` makes
+/// before it re-encodes a row. `images=demote` is offered with the gate it has
+/// to pass, and keeping the graph's own vision space is always a way out.
+#[cfg(any(feature = "vision", feature = "external"))]
+fn stale_pin_refusal(
+    pinned: &str,
+    pins: &ImagePins,
+    vision_rows: i64,
+    paired: bool,
+) -> crate::error::OkfError {
+    let mut options = Vec::new();
+    if paired {
+        options.push(format!(
+            "`okf reembed --images reembed`: re-encode the {vision_rows} vision row(s) with \
+             '{}' and re-pin the graph",
+            pins.model
+        ));
+    }
+    options.push(format!(
+        "`okf reembed --images demote`: re-encode the {vision_rows} vision row(s) from their \
+         captions and clear the image pins (it holds once mode=text, or once ingest routes \
+         images to captions)"
+    ));
+    options.push(format!(
+        "set embedding.image_model_id back to '{pinned}' to keep this graph's vision space"
+    ));
+    crate::error::OkfError::new(
+        "IMAGE_PIN_MISMATCH",
+        format!(
+            "graph is pinned to image model '{pinned}', configured '{}'",
+            pins.model
+        ),
+    )
+    .field("pinned_model", Json::String(pinned.into()))
+    .field("configured_model", Json::String(pins.model.clone()))
+    .field("vision_rows", Json::from(vision_rows))
+    .remedy(options.join("; "))
+}
+
 /// Write one vision lane's image pins into the graph, once per graph.
 ///
 /// The pairing check comes first and runs before any write, on every call: a
@@ -699,6 +742,13 @@ pub(crate) fn image_pins(settings: &Settings, vision: &dyn VisionEncoder) -> Ima
 /// unreachable vectors never reaches this function with a mismatch: an
 /// implicit fallback is routed to captions in `ingest_concept_images`, an
 /// explicit `image_model_id` is refused here.
+///
+/// A pin the configured lane does not own (a legitimate vision model switch, or
+/// a graph an older fallback pinned into a space nothing can read) only
+/// constrains the graph while a vision row holds a vector from it: with none,
+/// the pins are replaced with the configured lane's. With rows behind them, the
+/// switch is refused and the remedy names the reembed policies that move the
+/// rows.
 ///
 /// The pins move in one transaction, so no failure can leave a graph pinned
 /// to a model whose space or text partner was never recorded.
@@ -732,33 +782,58 @@ fn pin_image_graph(
         }
     }
     let pins = image_pins(settings, vision);
+    // Whether this lane is known to answer the graph's text model, by the same
+    // rule `images=reembed` applies to a loaded lane: only a partner naming the
+    // graph's text model makes a re-encode worth offering.
+    let paired = pins.partner.as_deref() == Some(settings.model_id.as_str());
     store.with_write_tx(|conn| {
-        if let Some(pinned) = Store::meta_text_on(conn, "embedding_image_model")? {
-            if pinned != pins.model {
-                return Err(crate::error::OkfError::new(
-                    "IMAGE_PIN_MISMATCH",
-                    format!(
-                        "graph is pinned to image model '{pinned}', configured '{}'",
-                        pins.model
-                    ),
-                ));
+        let pinned = Store::meta_text_on(conn, "embedding_image_model")?;
+        // A pin the configured lane does not own is inert unless a vision row
+        // still holds a vector from it: no stored vector reads the pins, so a
+        // model switch (or a graph an older fallback pinned) replaces them
+        // instead of dead-ending every import. With rows behind them, the switch
+        // is refused and the user is told how to move them.
+        let replace = match pinned.as_deref() {
+            Some(pinned) if pinned != pins.model => {
+                let vision_rows = Store::vision_rows_on(conn)?;
+                if vision_rows > 0 {
+                    return Err(stale_pin_refusal(pinned, &pins, vision_rows, paired));
+                }
+                tracing::info!(
+                    "image ingestion: replacing the image pins of '{pinned}' with '{}': no \
+                     vision row is stored, so nothing depends on them",
+                    pins.model
+                );
+                true
             }
-        } else {
+            _ => false,
+        };
+        if replace || pinned.is_none() {
             Store::set_meta_text_on(conn, "embedding_image_model", &pins.model)?;
         }
         // Which text model the stored vision vectors answer to. A reembed reads
         // this pin, not a live engine, to decide whether vision rows can stay
         // under a new text model. Set-if-absent backfills older graphs: the
         // model pin above was just checked, so the partner is the stored one's.
-        if Store::meta_text_on(conn, "embedding_image_text_partner")?.is_none() {
+        // A replaced pin group takes the configured lane's answer, and a lane
+        // that names no partner leaves none behind: the old one was another
+        // model's claim.
+        if replace {
+            match &pins.partner {
+                Some(partner) => {
+                    Store::set_meta_text_on(conn, "embedding_image_text_partner", partner)?;
+                }
+                None => Store::delete_meta_text_on(conn, "embedding_image_text_partner")?,
+            }
+        } else if Store::meta_text_on(conn, "embedding_image_text_partner")?.is_none() {
             if let Some(partner) = &pins.partner {
                 Store::set_meta_text_on(conn, "embedding_image_text_partner", partner)?;
             }
         }
-        if Store::meta_int_on(conn, "embedding_image_precision")?.is_none() {
+        if replace || Store::meta_int_on(conn, "embedding_image_precision")?.is_none() {
             Store::set_meta_int_on(conn, "embedding_image_precision", pins.precision)?;
         }
-        if Store::meta_text_on(conn, "embedding_image_space")?.is_none() {
+        if replace || Store::meta_text_on(conn, "embedding_image_space")?.is_none() {
             let Some(space) = &pins.space else {
                 return Err(crate::error::OkfError::new(
                     "IMAGE_PIN_MISMATCH",
@@ -1958,6 +2033,374 @@ mod tests {
             1
         );
         assert_eq!(asset_row(&store, &id).0, "text");
+    }
+
+    /// The five pins a legacy unpaired fallback lane wrote: the jina nano
+    /// vision model, the precision it encoded at, its space and the text model
+    /// it answered.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    fn seed_legacy_pins(store: &Store) {
+        for (key, value) in [
+            (
+                "embedding_image_model",
+                "jina-v5-omni-nano-retrieval-vision",
+            ),
+            ("embedding_image_space", "vision-space-old"),
+            (
+                "embedding_image_text_partner",
+                "jinaai/jina-embeddings-v5-text-nano-retrieval",
+            ),
+        ] {
+            store.set_meta_text(key, value).expect("pin");
+        }
+        store
+            .set_meta_int("embedding_image_precision", 16)
+            .expect("pin");
+    }
+
+    /// One ImageAsset on the vision route, as an import of the old fallback
+    /// lane left it.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    fn add_vision_row(store: &Store, id: &str) {
+        store
+            .write(
+                "CREATE (:ImageAsset {id: $id, file_name: 'chart.png', mime_type: \
+                 'image/png', caption: 'sales chart', alt_text: 'sales chart', \
+                 embed_route: 'vision-onnx', content_hash: 'stale-hash', data: $data})",
+                vec![
+                    ("id", Value::String(id.into())),
+                    ("data", Value::Blob(vec![0x89, b'P', b'N', b'G'])),
+                ],
+            )
+            .expect("vision row");
+    }
+
+    /// A thread-scoped `tracing` recorder: `with_default` only affects the
+    /// calling thread, so a test can assert a log line without racing the
+    /// parallel test threads or installing a global subscriber.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    impl LogCapture {
+        fn new() -> Self {
+            Self(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())))
+        }
+
+        fn with<R>(&self, f: impl FnOnce() -> R) -> R {
+            let dispatch = tracing::Dispatch::new(Self(std::sync::Arc::clone(&self.0)));
+            tracing::dispatcher::with_default(&dispatch, f)
+        }
+
+        fn lines(&self) -> Vec<String> {
+            self.0.lock().expect("log").clone()
+        }
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    impl tracing::Subscriber for LogCapture {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut message = String::new();
+            event.record(&mut MessageField(&mut message));
+            if !message.is_empty() {
+                self.0.lock().expect("log").push(message);
+            }
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// The `message` field of one `tracing` event.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    struct MessageField<'a>(&'a mut String);
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    impl tracing::field::Visit for MessageField<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                use std::fmt::Write as _;
+                let _ = write!(self.0, "{value:?}");
+            }
+        }
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.0.push_str(value);
+            }
+        }
+    }
+
+    /// A graph an older fallback pinned into an unreachable space, with every
+    /// vision row since moved to captions: no stored vector reads the pins, so
+    /// a paired explicit `image_model_id` replaces them instead of dead-ending
+    /// the import. The replacement happens in the pin transaction and is
+    /// logged.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn stale_pins_without_a_vision_row_are_replaced_on_the_next_import() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir_all(&bundle).expect("bundle");
+        std::fs::write(bundle.join("chart.png"), [0x89, b'P', b'N', b'G']).expect("image");
+        let path = dir.path().join("stale-pins.db");
+        Store::init(&path, 3).expect("init");
+        let settings = Settings {
+            db_path: path.to_string_lossy().into_owned(),
+            embedding_dim: 3,
+            model_id: "google/embeddinggemma-2".into(),
+            mode: "omni".into(),
+            image_model_id: Some("google/embeddinggemma-2-vision".into()),
+            ..Settings::default()
+        };
+        let store = Store::open_writable(&settings).expect("store");
+        store
+            .write(
+                "CREATE (:Concept {id: 'notes/q3', type: 'note', title: 'Q3'})",
+                vec![],
+            )
+            .expect("concept");
+        seed_legacy_pins(&store);
+        assert_eq!(
+            store.count_image_routes().expect("routes"),
+            (0, 0),
+            "no vision row is behind the stale pins"
+        );
+        let pools = Pools::new();
+        pools.vision.preload(std::sync::Arc::new(PinVision {
+            model_id: "google/embeddinggemma-2-vision",
+            partner: Some("google/embeddinggemma-2"),
+        }));
+
+        let log = LogCapture::new();
+        assert_eq!(
+            log.with(|| ingest_concept_images(
+                &store,
+                &settings,
+                &PinText,
+                &pools,
+                "notes/q3",
+                "![sales chart](chart.png)",
+                Some(&bundle),
+                Some(&bundle),
+            ))
+            .expect("the stale pins are inert"),
+            1
+        );
+        let id = store.list_images("notes/q3").expect("images")[0]
+            .get("id")
+            .and_then(|value| value.as_str())
+            .expect("asset id")
+            .to_string();
+        let (route, _, caption, hash, vector) = asset_row(&store, &id);
+        assert_eq!(route, "vision-onnx", "the configured lane encodes");
+        assert_eq!(caption, "sales chart");
+        assert_eq!(
+            hash,
+            crate::image_ingest::vision_hash(
+                "google/embeddinggemma-2-vision",
+                "fp32",
+                &[0x89, b'P', b'N', b'G']
+            )
+        );
+        assert_eq!(vector, vec![1.0; 3]);
+        // Every pin the lane owns now names the configured lane, not the old
+        // fallback's.
+        for (key, value) in [
+            ("embedding_image_model", "google/embeddinggemma-2-vision"),
+            ("embedding_image_text_partner", "google/embeddinggemma-2"),
+            ("embedding_image_space", "vision-space"),
+            ("embedding_image_text_space", "text-space"),
+        ] {
+            assert_eq!(
+                store.meta_text(key).expect("pin"),
+                Some(value.into()),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            store.meta_int("embedding_image_precision").expect("pin"),
+            Some(32),
+            "the precision of the lane that now owns the pins"
+        );
+        let lines = log.lines();
+        assert!(
+            lines.iter().any(|line| {
+                line.contains("replacing the image pins of 'jina-v5-omni-nano-retrieval-vision'")
+            }),
+            "the replacement is logged: {lines:?}"
+        );
+    }
+
+    /// The same state with one vision row left: that row's vector was written
+    /// by the old lane, so the switch is refused with the facts a client needs
+    /// and a remedy naming the policies that can move the row.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn stale_pins_behind_a_vision_row_are_refused_with_a_remedy() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir_all(&bundle).expect("bundle");
+        std::fs::write(bundle.join("chart.png"), [0x89, b'P', b'N', b'G']).expect("image");
+        let path = dir.path().join("refused-pins.db");
+        Store::init(&path, 3).expect("init");
+        let settings = Settings {
+            db_path: path.to_string_lossy().into_owned(),
+            embedding_dim: 3,
+            model_id: "google/embeddinggemma-2".into(),
+            mode: "omni".into(),
+            image_model_id: Some("google/embeddinggemma-2-vision".into()),
+            ..Settings::default()
+        };
+        let store = Store::open_writable(&settings).expect("store");
+        store
+            .write(
+                "CREATE (:Concept {id: 'notes/q3', type: 'note', title: 'Q3'})",
+                vec![],
+            )
+            .expect("concept");
+        seed_legacy_pins(&store);
+        add_vision_row(&store, "imgv");
+        let pools = Pools::new();
+        pools.vision.preload(std::sync::Arc::new(PinVision {
+            model_id: "google/embeddinggemma-2-vision",
+            partner: Some("google/embeddinggemma-2"),
+        }));
+
+        let err = ingest_concept_images(
+            &store,
+            &settings,
+            &PinText,
+            &pools,
+            "notes/q3",
+            "![sales chart](chart.png)",
+            Some(&bundle),
+            Some(&bundle),
+        )
+        .expect_err("a vision row depends on the pins");
+        assert_eq!(err.code, "IMAGE_PIN_MISMATCH");
+        for (key, value) in [
+            (
+                "pinned_model",
+                Json::String("jina-v5-omni-nano-retrieval-vision".into()),
+            ),
+            (
+                "configured_model",
+                Json::String("google/embeddinggemma-2-vision".into()),
+            ),
+            ("vision_rows", Json::from(1)),
+        ] {
+            assert_eq!(err.fields.get(key), Some(&value), "{key}");
+        }
+        let remedy = err.remedy.clone().unwrap_or_default();
+        for mention in [
+            "okf reembed --images reembed",
+            "okf reembed --images demote",
+            "embedding.image_model_id",
+            "jina-v5-omni-nano-retrieval-vision",
+        ] {
+            assert!(remedy.contains(mention), "{mention} is missing: {remedy}");
+        }
+        // The refusal rolls the pin group back: the graph an earlier import
+        // left is exactly as it was.
+        for (key, value) in [
+            (
+                "embedding_image_model",
+                "jina-v5-omni-nano-retrieval-vision",
+            ),
+            ("embedding_image_space", "vision-space-old"),
+            (
+                "embedding_image_text_partner",
+                "jinaai/jina-embeddings-v5-text-nano-retrieval",
+            ),
+        ] {
+            assert_eq!(
+                store.meta_text(key).expect("pin"),
+                Some(value.into()),
+                "{key} moved"
+            );
+        }
+        assert_eq!(
+            store.meta_int("embedding_image_precision").expect("pin"),
+            Some(16)
+        );
+        assert_eq!(
+            store.meta_text("embedding_image_text_space").expect("pin"),
+            None,
+            "the refused import pinned no text space"
+        );
+        assert!(
+            store.list_images("notes/q3").expect("images").is_empty(),
+            "no asset row was written"
+        );
+    }
+
+    /// A configured lane the registry pairs with nobody and that declares no
+    /// partner: `images=reembed` would refuse it in turn, so the remedy does not
+    /// name a policy that cannot run.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn an_unpaired_configured_lane_is_not_offered_a_vision_reembed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir_all(&bundle).expect("bundle");
+        std::fs::write(bundle.join("chart.png"), [0x89, b'P', b'N', b'G']).expect("image");
+        let path = dir.path().join("unpaired-pins.db");
+        Store::init(&path, 3).expect("init");
+        let settings = Settings {
+            db_path: path.to_string_lossy().into_owned(),
+            embedding_dim: 3,
+            model_id: "google/embeddinggemma-2".into(),
+            mode: "omni".into(),
+            image_model_id: Some("acme/mystery-vision".into()),
+            ..Settings::default()
+        };
+        let store = Store::open_writable(&settings).expect("store");
+        store
+            .write(
+                "CREATE (:Concept {id: 'notes/q3', type: 'note', title: 'Q3'})",
+                vec![],
+            )
+            .expect("concept");
+        seed_legacy_pins(&store);
+        add_vision_row(&store, "imgv");
+        let pools = Pools::new();
+        pools.vision.preload(std::sync::Arc::new(PinVision {
+            model_id: "acme/mystery-vision",
+            partner: None,
+        }));
+
+        let err = ingest_concept_images(
+            &store,
+            &settings,
+            &PinText,
+            &pools,
+            "notes/q3",
+            "![sales chart](chart.png)",
+            Some(&bundle),
+            Some(&bundle),
+        )
+        .expect_err("a vision row depends on the pins");
+        assert_eq!(err.code, "IMAGE_PIN_MISMATCH");
+        assert_eq!(
+            err.fields.get("configured_model"),
+            Some(&Json::String("acme/mystery-vision".into()))
+        );
+        assert_eq!(err.fields.get("vision_rows"), Some(&Json::from(1)));
+        let remedy = err.remedy.clone().unwrap_or_default();
+        assert!(
+            !remedy.contains("--images reembed"),
+            "a policy that would refuse is not offered: {remedy}"
+        );
+        for mention in ["okf reembed --images demote", "embedding.image_model_id"] {
+            assert!(remedy.contains(mention), "{mention} is missing: {remedy}");
+        }
     }
 
     #[test]

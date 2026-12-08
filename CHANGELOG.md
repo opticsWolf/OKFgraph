@@ -109,6 +109,20 @@ changed, and stops re-encoding an image whose bytes never moved.
 
 ### Fixed
 
+- **A stale image-model pin dead-ended every import.** A graph an older
+  unpaired fallback pinned (`embedding_image_model` = the jina nano vision
+  model, plus its precision, space and text partner) refused any later vision
+  model with `IMAGE_PIN_MISMATCH` and no way out — and the same refusal hit a
+  legitimate vision model switch, because `pin_image_graph` compared the stored
+  pin with the configured model and stopped there. A pin no vision row holds a
+  vector from constrains nothing, so inside the same pin transaction the graph
+  is now repointed to the configured lane (model, precision, space and text
+  partner, logged at info; `embedding_image_text_space` unchanged). With vision
+  rows still stored the switch is refused as before, now with `pinned_model`,
+  `configured_model` and `vision_rows` fields and a remedy naming what ends it:
+  `okf reembed --images reembed` (offered only when the configured lane is
+  paired with the graph's text model), `okf reembed --images demote` (with its
+  `mode=text` gate), or setting `image_model_id` back to the pinned model.
 - **A native vision lane was paired with the wrong text model, silently.**
   `NativeVision` implemented no `text_partner()`, nothing validated the
   pairing, and `default_image_model_id` fell back to nano vision for any text

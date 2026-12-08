@@ -6575,6 +6575,25 @@ mod tests {
             .unwrap();
     }
 
+    /// Drive the image step of an import from a one-image bundle, exactly as the
+    /// importer does, so a test can prove that an import succeeds (or refuses)
+    /// after a remedy has run.
+    fn import_one_image(router: &Router, bundle: &Path, concept: &str) -> Result<i64> {
+        let engine = router.embedder.get(&router.settings).expect("engine");
+        std::fs::create_dir_all(bundle).expect("bundle");
+        std::fs::write(bundle.join("chart.png"), [0x89u8, b'P', b'N', b'G']).expect("image");
+        crate::image_ingest::ingest_concept_images(
+            &router.store,
+            &router.settings,
+            engine.as_ref(),
+            &router.pools,
+            concept,
+            "![sales chart](chart.png)",
+            Some(bundle),
+            Some(bundle),
+        )
+    }
+
     fn add_concept(router: &Router, id: &str) {
         router
             .store
@@ -7515,6 +7534,250 @@ mod tests {
                 .contains("images=reembed")),
             "reembed cannot pair with this graph: {options:?}"
         );
+    }
+
+    /// A graph an older fallback pinned, with one vision row still behind the
+    /// pins: the import refuses, `images=reembed` re-encodes that row with the
+    /// configured lane and re-pins the graph, and the import then succeeds.
+    #[test]
+    fn the_reembed_remedy_ends_the_stale_pin_refusal() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = reembed_vision_router(dir.path(), 32, "omni");
+        let bundle = dir.path().join("bundle");
+        add_concept(&router, "notes/q3");
+        add_image_full(
+            &router,
+            "imgv",
+            "vision-onnx",
+            "a chart of sales",
+            "sales chart",
+            "stale-hash",
+            9.0,
+            &[0x89, b'P', b'N', b'G'],
+        );
+        pin_image(
+            &router,
+            "jina-v5-omni-nano-retrieval-vision",
+            16,
+            "jinaai/jina-embeddings-v5-text-nano-retrieval",
+            "vision-space-old",
+        );
+        let calls = install_vision(
+            &router,
+            Some("test/text-new"),
+            Some("vision-space-new"),
+            None,
+        );
+
+        let err = import_one_image(&router, &bundle, "notes/q3")
+            .expect_err("the stale pins refuse the import");
+        assert_eq!(err.code, "IMAGE_PIN_MISMATCH");
+        assert_eq!(err.fields.get("vision_rows"), Some(&Json::from(1)));
+        let remedy = err.remedy.clone().unwrap_or_default();
+        assert!(
+            remedy.contains("okf reembed --images reembed"),
+            "the paired lane is offered: {remedy}"
+        );
+
+        let report = router
+            .call("reembed", &reembed_params(false))
+            .expect("the offered remedy runs");
+        assert_eq!(report["images"]["plan"], "vision");
+        assert_eq!(report["reembedded"]["images_vision"], 1);
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            router.store.meta_text("embedding_image_model").unwrap(),
+            Some(VISION_MODEL.into())
+        );
+        assert_eq!(
+            router
+                .store
+                .meta_text("embedding_image_text_partner")
+                .unwrap(),
+            Some("test/text-new".into())
+        );
+
+        assert_eq!(
+            import_one_image(&router, &bundle, "notes/q3").expect("the import now succeeds"),
+            1
+        );
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            2,
+            "the import encodes its own new row with the same lane"
+        );
+        assert_eq!(
+            router.store.meta_text("embedding_image_space").unwrap(),
+            Some("vision-space-new".into())
+        );
+    }
+
+    /// The demote remedy, from the same refusing state: its gate needs
+    /// `mode=text`, the demote then clears every stale pin, and the import
+    /// writes vision rows again once the graph is back on `omni`.
+    #[test]
+    fn the_demote_remedy_ends_the_stale_pin_refusal() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut router = reembed_vision_router(dir.path(), 32, "omni");
+        let bundle = dir.path().join("bundle");
+        add_concept(&router, "notes/q3");
+        add_image_full(
+            &router,
+            "imgv",
+            "vision-onnx",
+            "a chart of sales",
+            "sales chart",
+            "stale-hash",
+            9.0,
+            &[0x89, b'P', b'N', b'G'],
+        );
+        pin_image(
+            &router,
+            "jina-v5-omni-nano-retrieval-vision",
+            16,
+            "jinaai/jina-embeddings-v5-text-nano-retrieval",
+            "vision-space-old",
+        );
+        install_vision(
+            &router,
+            Some("test/text-new"),
+            Some("vision-space-new"),
+            None,
+        );
+
+        let err = import_one_image(&router, &bundle, "notes/q3")
+            .expect_err("the stale pins refuse the import");
+        assert_eq!(err.code, "IMAGE_PIN_MISMATCH");
+        let remedy = err.remedy.clone().unwrap_or_default();
+        assert!(
+            remedy.contains("okf reembed --images demote") && remedy.contains("mode=text"),
+            "the gate is named with the command: {remedy}"
+        );
+        // The gate is real: in `omni` a demote refuses in turn, so the remedy
+        // says what has to change first.
+        let err = router
+            .call("reembed", &demote_params(false))
+            .expect_err("the demote gate holds");
+        assert!(
+            err.message.contains("needs image ingest mode 'text'"),
+            "{}",
+            err.message
+        );
+
+        // What reopening the graph on `mode=text` gives.
+        router.settings.mode = "text".into();
+        let report = router
+            .call("reembed", &demote_params(false))
+            .expect("the demote runs");
+        assert_eq!(report["reembedded"]["images_demoted"], 1);
+        for key in [
+            "embedding_image_model",
+            "embedding_image_space",
+            "embedding_image_text_partner",
+        ] {
+            assert_eq!(router.store.meta_text(key).unwrap(), None, "{key} is gone");
+        }
+        assert_eq!(
+            router.store.meta_int("embedding_image_precision").unwrap(),
+            None
+        );
+
+        // Back on `omni` the import writes vision rows again and there is no
+        // stale pin left to refuse them.
+        router.settings.mode = "omni".into();
+        assert_eq!(
+            import_one_image(&router, &bundle, "notes/q3").expect("the import now succeeds"),
+            1
+        );
+        for (key, value) in [
+            ("embedding_image_model", VISION_MODEL),
+            ("embedding_image_space", "vision-space-new"),
+            ("embedding_image_text_partner", "test/text-new"),
+        ] {
+            assert_eq!(
+                router.store.meta_text(key).unwrap(),
+                Some(value.into()),
+                "{key}"
+            );
+        }
+    }
+
+    /// Stale pins with no vision row behind them constrain nothing: neither
+    /// `strict` nor `images=reembed` refuses, and the import that follows
+    /// replaces them instead of dead-ending on them.
+    #[test]
+    fn stale_pins_without_a_vision_row_do_not_stop_a_reembed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = reembed_vision_router(dir.path(), 32, "omni");
+        let bundle = dir.path().join("bundle");
+        add_concept(&router, "notes/q3");
+        add_image(
+            &router,
+            "imgc",
+            "text",
+            "a red bicycle",
+            "hash-bicycle",
+            0.25,
+        );
+        pin_image(
+            &router,
+            "jina-v5-omni-nano-retrieval-vision",
+            16,
+            "jinaai/jina-embeddings-v5-text-nano-retrieval",
+            "vision-space-old",
+        );
+        let calls = install_vision(
+            &router,
+            Some("test/text-new"),
+            Some("vision-space-new"),
+            None,
+        );
+
+        for policy in [Map::new(), reembed_params(false)] {
+            let dry = Map::from_iter(
+                policy
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .chain([("dry_run".to_string(), Json::Bool(true))]),
+            );
+            let dry = router.call("reembed", &dry).expect("dry run");
+            assert_eq!(
+                dry["images"]["plan"], "captions_only",
+                "the stale pins are inert: {dry}"
+            );
+            let report = router.call("reembed", &policy).expect("reembed");
+            assert_eq!(report["images"]["plan"], "captions_only");
+        }
+        assert_eq!(calls.load(Ordering::Acquire), 0, "no vision row to encode");
+        assert_eq!(
+            image_row(&router, "imgc").vector,
+            stub_vector("a red bicycle"),
+            "the caption row was re-encoded by the text engine"
+        );
+        assert_eq!(
+            router.store.meta_text("embedding_image_model").unwrap(),
+            Some("jina-v5-omni-nano-retrieval-vision".into()),
+            "a captions-only plan moves no pin"
+        );
+
+        // The import replaces the pins: the graph no longer claims a space
+        // nothing can read.
+        assert_eq!(
+            import_one_image(&router, &bundle, "notes/q3").expect("the import now succeeds"),
+            1
+        );
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        for (key, value) in [
+            ("embedding_image_model", VISION_MODEL),
+            ("embedding_image_space", "vision-space-new"),
+            ("embedding_image_text_partner", "test/text-new"),
+        ] {
+            assert_eq!(
+                router.store.meta_text(key).unwrap(),
+                Some(value.into()),
+                "{key}"
+            );
+        }
     }
 
     /// A cancel inside the demote phase leaves the graph resumable: indexes

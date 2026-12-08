@@ -312,6 +312,28 @@ impl Store {
         Ok(())
     }
 
+    /// Read one scalar on an open connection. `with_write_tx` closures must
+    /// use this instead of `query`: re-entering the shared mutex would
+    /// deadlock, and a read on another handle would not see the transaction.
+    fn scalar_on(
+        conn: &Connection<'_>,
+        sql: &str,
+        params: Vec<(&str, Value)>,
+    ) -> Result<Option<Json>> {
+        let mut result = if params.is_empty() {
+            conn.query(sql).map_err(map_lbug)?
+        } else {
+            let mut stmt = conn.prepare(sql).map_err(map_lbug)?;
+            conn.execute(&mut stmt, params).map_err(map_lbug)?
+        };
+        let first = result
+            .next()
+            .transpose()
+            .map_err(lbug::Error::from)
+            .map_err(map_lbug)?;
+        Ok(first.and_then(|values| values.into_iter().next().map(value_to_json)))
+    }
+
     /// Run `f` inside one explicit write transaction.
     ///
     /// Ladybug auto-commits each statement outside `BEGIN`/`COMMIT`, which is
@@ -384,6 +406,62 @@ impl Store {
 
     pub fn delete_meta_int(&self, key: &str) -> Result<()> {
         self.write(
+            "MATCH (m:Meta {key: $k}) DELETE m",
+            vec![("k", Value::String(key.into()))],
+        )
+    }
+
+    /// The `*_on` family mirrors the meta pin accessors on an open
+    /// [`Store::with_write_tx`] connection, so a group of pins moves in one
+    /// transaction: either every pin of the group commits or none does.
+    pub fn meta_text_on(conn: &Connection<'_>, key: &str) -> Result<Option<String>> {
+        let value = Self::scalar_on(
+            conn,
+            "MATCH (m:MetaText {key: $key}) RETURN m.value AS v",
+            vec![("key", Value::String(key.into()))],
+        )?;
+        Ok(value.and_then(|v| v.as_str().map(str::to_string)))
+    }
+
+    pub fn meta_int_on(conn: &Connection<'_>, key: &str) -> Result<Option<i64>> {
+        let value = Self::scalar_on(
+            conn,
+            "MATCH (m:Meta {key: $key}) RETURN m.value AS v",
+            vec![("key", Value::String(key.into()))],
+        )?;
+        Ok(value.and_then(|v| v.as_i64()))
+    }
+
+    pub fn set_meta_text_on(conn: &Connection<'_>, key: &str, value: &str) -> Result<()> {
+        Self::write_on(
+            conn,
+            "MERGE (m:MetaText {key: $k}) SET m.value = $v",
+            vec![
+                ("k", Value::String(key.into())),
+                ("v", Value::String(value.into())),
+            ],
+        )
+    }
+
+    pub fn set_meta_int_on(conn: &Connection<'_>, key: &str, value: i64) -> Result<()> {
+        Self::write_on(
+            conn,
+            "MERGE (m:Meta {key: $k}) SET m.value = $v",
+            vec![("k", Value::String(key.into())), ("v", Value::Int64(value))],
+        )
+    }
+
+    pub fn delete_meta_text_on(conn: &Connection<'_>, key: &str) -> Result<()> {
+        Self::write_on(
+            conn,
+            "MATCH (m:MetaText {key: $k}) DELETE m",
+            vec![("k", Value::String(key.into()))],
+        )
+    }
+
+    pub fn delete_meta_int_on(conn: &Connection<'_>, key: &str) -> Result<()> {
+        Self::write_on(
+            conn,
             "MATCH (m:Meta {key: $k}) DELETE m",
             vec![("k", Value::String(key.into()))],
         )
@@ -2622,6 +2700,41 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(store.meta_int("rollback_probe").expect("probe"), None);
+    }
+
+    /// The pin group of a vision ingest: the `*_on` accessors read their own
+    /// writes inside the transaction and roll back together, so no failure
+    /// leaves a graph pinned to a model whose space was never recorded.
+    #[test]
+    fn image_pins_written_in_one_transaction_roll_back_together() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("pins.db");
+        Store::init(&path, 3).expect("init");
+        let settings = Settings::default()
+            .with("db_path", Json::String(path.to_string_lossy().into_owned()))
+            .expect("settings");
+        let store = Store::open_writable(&settings).expect("open");
+        let result: Result<()> = store.with_write_tx(|conn| {
+            Store::set_meta_text_on(conn, "embedding_image_model", "acme/vision")?;
+            Store::set_meta_int_on(conn, "embedding_image_precision", 32)?;
+            assert_eq!(
+                Store::meta_text_on(conn, "embedding_image_model")?.as_deref(),
+                Some("acme/vision"),
+                "the transaction reads its own writes"
+            );
+            assert_eq!(
+                Store::meta_int_on(conn, "embedding_image_precision")?,
+                Some(32)
+            );
+            Store::delete_meta_text_on(conn, "embedding_image_space")?;
+            Err(OkfError::new("INTERNAL", "injected failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(store.meta_text("embedding_image_model").expect("pin"), None);
+        assert_eq!(
+            store.meta_int("embedding_image_precision").expect("pin"),
+            None
+        );
     }
 
     #[test]

@@ -605,6 +605,9 @@ pub trait VisionEncoder: Send + Sync + fmt::Debug {
 pub struct NativeVision {
     engine: VisionEngine,
     model_id: String,
+    /// The text model this lane's vectors answer to, read from the registry
+    /// once at open so [`VisionEncoder::text_partner`] can borrow it.
+    text_partner: Option<String>,
     dim: usize,
     used_cuda: bool,
     precision: &'static str,
@@ -615,6 +618,7 @@ impl fmt::Debug for NativeVision {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NativeVision")
             .field("model_id", &self.model_id)
+            .field("text_partner", &self.text_partner)
             .field("dim", &self.dim)
             .field("used_cuda", &self.used_cuda)
             .field("precision", &self.precision)
@@ -636,6 +640,7 @@ impl NativeVision {
             .map_err(|err| OkfError::new("CONFIG_INVALID", err.to_string()))?;
         let cache_dir = settings.cache_dir.as_ref().map(PathBuf::from);
         let dim = settings.embedding_dim as usize;
+        let text_partner = Self::text_partner_for(&model_id);
         let (engine, used_cuda, precision) = if model_id.starts_with("google/") {
             let engine =
                 GemmaVision::open(&model_id, None, cache_dir, dim, device, precision, None)
@@ -656,10 +661,19 @@ impl NativeVision {
         Ok(Self {
             engine,
             model_id,
+            text_partner,
             dim,
             used_cuda,
             precision,
         })
+    }
+
+    /// The text model whose queries this lane's vectors answer, from the
+    /// registry. `None` for a model the registry does not partner (a custom
+    /// repo, a mirror), which keeps the legacy behaviour: no pairing is
+    /// claimed, so none is refused.
+    fn text_partner_for(model_id: &str) -> Option<String> {
+        builtin_text_partner(model_id)
     }
 
     pub fn encode_image(&self, data: &[u8]) -> Result<Vec<f32>> {
@@ -708,6 +722,13 @@ impl VisionEncoder for NativeVision {
 
     fn precision(&self) -> &str {
         self.precision
+    }
+
+    /// A builtin vision model writes into its registry partner's space, so the
+    /// lane names it exactly as an external host names its own declaration:
+    /// one pairing check covers both.
+    fn text_partner(&self) -> Option<&str> {
+        self.text_partner.as_deref()
     }
 }
 
@@ -1163,6 +1184,36 @@ mod tests {
         };
         let err = VisionPool::new().get(&settings).expect_err("fail closed");
         assert_eq!(err.code, "EXTERNAL_UNAVAILABLE");
+    }
+
+    /// A native vision lane answers the text model the registry pairs it with;
+    /// this is the value `NativeVision::open` caches for the pairing check.
+    /// Opening a real lane needs the ONNX weights, so the registry read is
+    /// tested directly.
+    #[cfg(feature = "vision")]
+    #[test]
+    fn a_native_vision_lane_names_its_registry_text_partner() {
+        assert_eq!(
+            NativeVision::text_partner_for("google/embeddinggemma-2-vision").as_deref(),
+            Some("google/embeddinggemma-2")
+        );
+        assert_eq!(
+            NativeVision::text_partner_for("jina-v5-omni-nano-retrieval-vision").as_deref(),
+            Some("jinaai/jina-embeddings-v5-text-nano-retrieval")
+        );
+        // A custom repo: the registry partners nothing, so the lane claims
+        // nothing and the legacy behaviour stands.
+        assert_eq!(NativeVision::text_partner_for("acme/mystery-vision"), None);
+        // The implicit lane: a text model the registry does not partner falls
+        // back to nano vision, whose partner is another text model.
+        assert_eq!(
+            default_image_model_id("jinaai/jina-embeddings-v5-text-small-retrieval"),
+            "jina-v5-omni-nano-retrieval-vision"
+        );
+        assert_eq!(
+            default_image_model_id("google/embeddinggemma-2"),
+            "google/embeddinggemma-2-vision"
+        );
     }
 
     #[test]

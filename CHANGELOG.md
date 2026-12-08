@@ -74,8 +74,55 @@ changed, and stops re-encoding an image whose bytes never moved.
   `captions_rebuilt` on a demote, plus `reason` and `options` on a refusal),
   `reembedded.images_caption` and `images.vision_kept`.
 
+### Changed
+
+- **An implicit vision lane that cannot pair with the graph's text model now
+  stores captions.** With `embedding.image_model_id` unset, the lane follows
+  the registry pairing of the text model, and a text model the registry pairs
+  with nobody fell back to nano vision
+  (`jina-v5-omni-nano-retrieval-vision`), whose vectors only answer text-nano.
+  Ingest now reads settings plus the registry before it opens any lane and
+  routes those images to the caption route with a `tracing::warn!` naming both
+  models, so an unreachable vision space is no longer written and no ONNX
+  session is loaded just to fall back. A registry with no partner for the
+  model (a custom repo, a mirror) keeps today's behaviour: no pairing is
+  claimed, so none is refused. A graph an older fallback pinned re-imports
+  without a pin error and moves its unreachable vision rows onto the caption
+  route (their `vision_hash` no longer matches the `text_hash`), leaving the
+  stale pins for a demote to clear.
+- **`images=demote` also holds in `optional`/`omni` when the vision lane is
+  the implicit mismatched fallback.** The mode gate exists because a re-import
+  would re-promote demoted rows; with an implicit lane ingest now routes to
+  captions anyway, so the guarantee holds and the demote is the working way
+  out for a legacy fallback graph. The plan carries a `note` saying why, the
+  refusal for a paired lane is unchanged, and only `mode=text` remains its
+  remedy. `images=reembed` on such a graph refuses and names `images=demote`,
+  and a strict refusal no longer offers `images=reembed` when the configured
+  lane cannot pair either.
+- **The image pins of one lane move in one transaction.** Ingest's pin group,
+  `images=reembed`'s repin and a demote's pin deletes each run on one
+  `Store::with_write_tx` connection (new `Store::meta_text_on`, `meta_int_on`,
+  `set_meta_*_on` and `delete_meta_*_on` accessors), so no error can leave a
+  graph pinned to a model whose space or text partner was never recorded.
+- The `embedding.image_model_id` help now states that the model must be paired
+  with the graph's text model, and what an unpaired lane does.
+
 ### Fixed
 
+- **A native vision lane was paired with the wrong text model, silently.**
+  `NativeVision` implemented no `text_partner()`, nothing validated the
+  pairing, and `default_image_model_id` fell back to nano vision for any text
+  model the registry did not partner: ingest encoded and pinned vision vectors
+  that no query of the graph could reach, on every import, while only
+  `plan_vision_reembed` checked the pairing. `NativeVision::text_partner()` now
+  returns the registry partner (`builtin_text_partner(model_id)`, cached at
+  open), so the single pre-write check in `pin_image_graph` covers native and
+  external lanes alike; an explicit `image_model_id` naming a lane paired with
+  another text model fails `IMAGE_PIN_MISMATCH` before any store write, naming
+  the vision model, its partner and the graph's text model, with a remedy that
+  offers a paired model, unsetting `image_model_id`, or `mode=text`. A real
+  `images=reembed` run refuses a native lane whose registry partner is another
+  text model before opening an ONNX session for it.
 - **A re-ingested image kept stale text when its bytes did not change.** The
   hash-matched branch only re-linked the asset, so an edited alt text (or a
   caption a pre-0.18 vision row never stored) stayed wrong until the bytes

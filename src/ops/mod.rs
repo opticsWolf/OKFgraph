@@ -207,6 +207,9 @@ enum ImagePlan {
         caption: i64,
         vision: i64,
         rows: Vec<DemoteRow>,
+        /// Why this demote holds although the ingest mode is not `text`: an
+        /// implicit vision lane ingest routes to captions anyway.
+        note: Option<String>,
     },
     /// Every vision row is re-encoded from its stored bytes by the configured
     /// vision lane, and every caption row by the new text engine. Nothing
@@ -349,16 +352,40 @@ impl ImagePlan {
                 Json::Array(self.remedy().into_iter().map(Json::String).collect()),
             );
         }
+        if let Self::Demote {
+            note: Some(note), ..
+        } = self
+        {
+            out.insert("note".into(), Json::String(note.clone()));
+        }
         Json::Object(out)
     }
 }
 
-/// The ways forward from a partner refusal: the two policies that can carry a
-/// graph across a text model.
-fn image_policy_options() -> Vec<String> {
+/// The ways forward from a partner refusal.
+///
+/// `images=reembed` only carries a graph across a text model when the
+/// configured vision lane is paired with it. A lane an implicit fallback
+/// picked is not (ingest routes it to captions, and `images=reembed` refuses
+/// it in turn), so offering reembed there would name a dead end: the remedy
+/// says how to get a lane that pairs instead.
+fn image_policy_options(settings: &Settings) -> Vec<String> {
+    let demote = "images=demote: re-encode the image rows from their captions with the new text \
+                  model";
+    #[cfg(any(feature = "vision", feature = "external"))]
+    if let Some((model, partner)) = crate::image_ingest::settings_vision_mismatch(settings) {
+        return vec![
+            demote.into(),
+            format!(
+                "set embedding.image_model_id to a vision model paired with '{}' (the configured \
+                 '{model}' answers only '{partner}' queries)",
+                settings.model_id
+            ),
+        ];
+    }
+    let _ = settings;
     vec![
-        "images=demote: re-encode the image rows from their captions with the new text model"
-            .into(),
+        demote.into(),
         "images=reembed: re-encode the image rows with a vision model paired to the new text model"
             .into(),
     ]
@@ -1014,13 +1041,13 @@ impl Router {
                     "vision model '{}' partners text model '{partner}', not '{new_model}'",
                     image_model.as_deref().unwrap_or("unknown")
                 ),
-                remedy: image_policy_options(),
+                remedy: image_policy_options(&self.settings),
             }),
             None => Ok(ImagePlan::Refuse {
                 caption,
                 vision,
                 reason: "vision partner unknown".into(),
-                remedy: image_policy_options(),
+                remedy: image_policy_options(&self.settings),
             }),
         }
     }
@@ -1082,58 +1109,67 @@ impl Router {
                 remedy: vec!["use images=demote".into()],
             });
         }
+        let new_model = &self.settings.model_id;
         let mut identity = self.vision_identity()?;
-        if !identity.resolved && !dry_run {
+        // A native lane's partner is registry knowledge: a lane that already
+        // names another text model is refused without an ONNX session, exactly
+        // as ingest decides it. An external host only names its partner once
+        // open, so it is still opened to find out.
+        let known_mismatch = self.settings.image_backend != "external"
+            && identity
+                .partner
+                .as_deref()
+                .is_some_and(|partner| partner != new_model.as_str());
+        if !identity.resolved && !dry_run && !known_mismatch {
             // Opening the lane is the only way to name an external host (and
             // the precision an `auto` native lane lands on). It happens before
             // the index guard is armed, so a load failure writes nothing.
             self.load_vision()?;
             identity = self.vision_identity()?;
         }
-        let new_model = &self.settings.model_id;
         let paired = identity
             .partner
             .as_deref()
             .map(|partner| partner == new_model.as_str());
+        let unpaired_remedy = match &identity.partner {
+            Some(partner) => format!(
+                "configure a vision model paired with '{new_model}' instead of \
+                 '{}' (which partners '{partner}'), or use images=demote",
+                identity.model
+            ),
+            None => format!(
+                "configure a vision model paired with '{new_model}' (the registry knows no \
+                 text partner for '{}'), or use images=demote",
+                identity.model
+            ),
+        };
+        // A lane that is known to answer another text model is refused as soon
+        // as it is known, resolved or not: re-encoding with it would write
+        // vectors this graph cannot read.
+        if paired == Some(false) {
+            return Ok(ImagePlan::Refuse {
+                caption,
+                vision,
+                reason: format!(
+                    "configured vision model '{}' partners '{}', not '{new_model}'",
+                    identity.model,
+                    identity.partner.as_deref().unwrap_or_default()
+                ),
+                remedy: vec![unpaired_remedy],
+            });
+        }
         if identity.resolved {
-            let remedy = match &identity.partner {
-                Some(partner) => format!(
-                    "configure a vision model paired with '{new_model}' instead of \
-                     '{}' (which partners '{partner}'), or use images=demote",
-                    identity.model
-                ),
-                None => format!(
-                    "configure a vision model paired with '{new_model}' (the registry knows no \
-                     text partner for '{}'), or use images=demote",
-                    identity.model
-                ),
-            };
-            match paired {
-                Some(true) => {}
-                Some(false) => {
-                    return Ok(ImagePlan::Refuse {
-                        caption,
-                        vision,
-                        reason: format!(
-                            "configured vision model '{}' partners '{}', not '{new_model}'",
-                            identity.model,
-                            identity.partner.as_deref().unwrap_or_default()
-                        ),
-                        remedy: vec![remedy],
-                    });
-                }
-                None => {
-                    return Ok(ImagePlan::Refuse {
-                        caption,
-                        vision,
-                        reason: format!(
-                            "configured vision model '{}' has no known text partner, so its \
-                             vectors would not answer '{new_model}'",
-                            identity.model
-                        ),
-                        remedy: vec![remedy],
-                    });
-                }
+            if paired.is_none() {
+                return Ok(ImagePlan::Refuse {
+                    caption,
+                    vision,
+                    reason: format!(
+                        "configured vision model '{}' has no known text partner, so its \
+                         vectors would not answer '{new_model}'",
+                        identity.model
+                    ),
+                    remedy: vec![unpaired_remedy],
+                });
             }
             // The pins are written after the phase, so a lane that cannot name
             // its space is refused here rather than after the rows are gone.
@@ -1261,22 +1297,24 @@ impl Router {
     /// Force-write the image pins from the configured vision lane, after
     /// `images=reembed` has re-encoded every vision row with it. Ingest keeps
     /// its set-if-absent rule; this is the one path that repoints them.
+    ///
+    /// One transaction: a graph is never repointed to a model whose space or
+    /// partner pin was left behind.
     #[cfg(any(feature = "vision", feature = "external"))]
     fn repin_image_graph(&self) -> Result<()> {
         let vision = self.pools.vision.get(&self.settings)?;
         let pins = crate::image_ingest::image_pins(&self.settings, vision.as_ref());
-        self.store
-            .set_meta_text("embedding_image_model", &pins.model)?;
-        self.store
-            .set_meta_int("embedding_image_precision", pins.precision)?;
-        if let Some(space) = &pins.space {
-            self.store.set_meta_text("embedding_image_space", space)?;
-        }
-        if let Some(partner) = &pins.partner {
-            self.store
-                .set_meta_text("embedding_image_text_partner", partner)?;
-        }
-        Ok(())
+        self.store.with_write_tx(|conn| {
+            Store::set_meta_text_on(conn, "embedding_image_model", &pins.model)?;
+            Store::set_meta_int_on(conn, "embedding_image_precision", pins.precision)?;
+            if let Some(space) = &pins.space {
+                Store::set_meta_text_on(conn, "embedding_image_space", space)?;
+            }
+            if let Some(partner) = &pins.partner {
+                Store::set_meta_text_on(conn, "embedding_image_text_partner", partner)?;
+            }
+            Ok(())
+        })
     }
 
     /// No vision lane to read: a `Vision` plan cannot be planned in this build.
@@ -1369,9 +1407,23 @@ impl Router {
     /// import of a concept computes a `vision_hash` that no demoted row
     /// carries and re-encodes it with vision, so the graph would drift back
     /// to half-demoted.
+    ///
+    /// The exception is the implicit fallback lane: an unset `image_model_id`
+    /// whose registry partner is another text model. Ingest routes those
+    /// graphs to captions before it opens any lane, so a re-import cannot
+    /// re-promote a demoted row and the demote holds in `optional`/`omni`
+    /// too. That is what makes demote a working remedy for a graph an older
+    /// fallback pinned into an unreachable vision space.
     fn plan_demote(&self, caption: i64, vision: i64) -> Result<ImagePlan> {
         let mode = self.settings.mode.as_str();
-        if mode != "text" {
+        // Only the exception needs explaining: under `text` no import can
+        // re-promote a demoted row, so there is nothing to say.
+        let captions_anyway = if mode == "text" {
+            None
+        } else {
+            self.caption_route_note()
+        };
+        if mode != "text" && captions_anyway.is_none() {
             return Ok(ImagePlan::Refuse {
                 caption,
                 vision,
@@ -1405,7 +1457,26 @@ impl Router {
             caption,
             vision,
             rows,
+            note: captions_anyway,
         })
+    }
+
+    /// Why a demote holds although the graph does not ingest in `text` mode:
+    /// the vision lane an unset `image_model_id` implies answers another text
+    /// model, so ingest gives these images captions rather than vectors.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    fn caption_route_note(&self) -> Option<String> {
+        let (model, partner) = crate::image_ingest::implicit_vision_mismatch(&self.settings)?;
+        Some(format!(
+            "images stay on the caption route: the implicit vision lane '{model}' answers only \
+             '{partner}' queries, not '{}', so a re-import would not re-promote these rows",
+            self.settings.model_id
+        ))
+    }
+
+    #[cfg(not(any(feature = "vision", feature = "external")))]
+    fn caption_route_note(&self) -> Option<String> {
+        None
     }
 
     fn reembed(&self, params: &Map<String, Json>) -> Result<Json> {
@@ -1659,14 +1730,16 @@ impl Router {
         // re-encoded the rows, so nothing names an encoder the graph no longer
         // holds.
         match &plan {
-            ImagePlan::Demote { .. } => {
-                self.store.delete_meta_text("embedding_image_model")?;
-                self.store.delete_meta_text("embedding_image_space")?;
-                self.store
-                    .delete_meta_text("embedding_image_text_partner")?;
-                self.store.delete_meta_int("embedding_image_precision")?;
-                self.store.delete_meta_text("embedding_image_text_space")?;
-            }
+            // One transaction: a graph is either fully demoted — no vision
+            // pin left, nothing naming a vision space — or unchanged.
+            ImagePlan::Demote { .. } => self.store.with_write_tx(|conn| {
+                Store::delete_meta_text_on(conn, "embedding_image_model")?;
+                Store::delete_meta_text_on(conn, "embedding_image_space")?;
+                Store::delete_meta_text_on(conn, "embedding_image_text_partner")?;
+                Store::delete_meta_int_on(conn, "embedding_image_precision")?;
+                Store::delete_meta_text_on(conn, "embedding_image_text_space")?;
+                Ok(())
+            })?,
             ImagePlan::Vision { .. } => self.repin_image_graph()?,
             _ => {}
         }
@@ -6808,14 +6881,27 @@ mod tests {
         );
         let options = dry["images"]["options"].as_array().expect("options");
         assert_eq!(options.len(), 2);
-        for mention in ["images=reembed", "images=demote"] {
-            assert!(
-                options
-                    .iter()
-                    .any(|option| option.as_str().unwrap_or_default().contains(mention)),
-                "{mention} is offered"
-            );
-        }
+        assert!(options[0]
+            .as_str()
+            .unwrap_or_default()
+            .contains("images=demote"));
+        // The configured lane is the implicit fallback, whose registry partner
+        // is another text model: `images=reembed` would refuse in turn, so the
+        // remedy names the way to a paired lane instead of a dead end.
+        assert!(
+            options[1]
+                .as_str()
+                .unwrap_or_default()
+                .contains("embedding.image_model_id"),
+            "{options:?}"
+        );
+        assert!(
+            options.iter().all(|option| !option
+                .as_str()
+                .unwrap_or_default()
+                .contains("images=reembed")),
+            "a policy that cannot run is not offered: {options:?}"
+        );
 
         let err = router.call("reembed", &Map::new()).expect_err("refused");
         assert_eq!(err.code, "IMAGE_PIN_MISMATCH");
@@ -6824,7 +6910,7 @@ mod tests {
             .remedy
             .as_deref()
             .unwrap_or_default()
-            .contains("images=reembed"));
+            .contains("images=demote"));
 
         // Nothing was written and nothing was dropped.
         assert_eq!(
@@ -7165,12 +7251,14 @@ mod tests {
     }
 
     /// A graph that still ingests images with vision would re-promote the
-    /// rows, so demote refuses before it writes anything.
+    /// rows, so demote refuses before it writes anything. The implicit lane
+    /// here pairs with the text model, so ingest keeps routing these images to
+    /// vision: only `mode=text` holds.
     #[test]
     fn reembed_demote_refuses_outside_text_mode() {
         for mode in ["optional", "omni"] {
             let dir = tempfile::tempdir().expect("temp dir");
-            let router = reembed_router_mode(dir.path(), "test/text-new", 32, mode);
+            let router = reembed_router_mode(dir.path(), "google/embeddinggemma-2", 32, mode);
             add_image(
                 &router,
                 "imgv",
@@ -7179,14 +7267,13 @@ mod tests {
                 "hash-vision",
                 9.0,
             );
-            router
-                .store
-                .set_meta_text("embedding_image_model", "test/vision-1")
-                .unwrap();
-            router
-                .store
-                .set_meta_int("embedding_image_precision", 16)
-                .unwrap();
+            pin_image(
+                &router,
+                "google/embeddinggemma-2-vision",
+                16,
+                "google/embeddinggemma-2",
+                "vision-space-old",
+            );
 
             let dry = router
                 .call("reembed", &demote_params(true))
@@ -7210,9 +7297,224 @@ mod tests {
             assert_eq!(row.vector, vec![9.0; REEMBED_DIM as usize]);
             assert_eq!(
                 router.store.meta_text("embedding_image_model").unwrap(),
-                Some("test/vision-1".into())
+                Some("google/embeddinggemma-2-vision".into())
             );
         }
+    }
+
+    /// A graph an older fallback pinned into an unreachable vision space: every
+    /// policy has to be honest. Strict refuses the stale partner without
+    /// offering `images=reembed` (the implicit lane cannot pair either), a real
+    /// reembed refuses and names demote, and demote — the one policy that
+    /// works — holds in `omni` because ingest now routes those images to
+    /// captions, then clears every stale pin.
+    #[test]
+    fn a_legacy_fallback_graph_demotes_in_vision_mode() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = reembed_router_mode(dir.path(), "test/text-new", 32, "omni");
+        add_image_full(
+            &router,
+            "imgv",
+            "vision-onnx",
+            "a chart of sales",
+            "sales chart",
+            "hash-vision",
+            9.0,
+            &[0x89, b'P', b'N', b'G'],
+        );
+        // The pins the fallback lane wrote: nano vision, whose partner is
+        // text-nano, under a graph that now uses another text model.
+        pin_image(
+            &router,
+            "jina-v5-omni-nano-retrieval-vision",
+            32,
+            "jinaai/jina-embeddings-v5-text-nano-retrieval",
+            "vision-space-old",
+        );
+        // `images=reembed` has no paired lane to re-encode with. The partner is
+        // registry knowledge, so nothing is opened to find that out.
+        let dry = router
+            .call("reembed", &reembed_params(true))
+            .expect("dry run");
+        assert_eq!(dry["images"]["plan"], "refuse");
+        let options = dry["images"]["options"].as_array().expect("options");
+        assert!(
+            options.iter().any(|option| option
+                .as_str()
+                .unwrap_or_default()
+                .contains("images=demote")),
+            "names demote: {options:?}"
+        );
+        let err = router
+            .call("reembed", &reembed_params(false))
+            .expect_err("refused");
+        assert_eq!(err.code, "IMAGE_PIN_MISMATCH");
+
+        // Even with a lane open, a foreign partner refuses before an encode.
+        let calls = install_vision(
+            &router,
+            Some("someone/other-text"),
+            Some("vision-space-new"),
+            None,
+        );
+        let err = router
+            .call("reembed", &reembed_params(false))
+            .expect_err("refused");
+        assert_eq!(err.code, "IMAGE_PIN_MISMATCH");
+        assert_eq!(calls.load(Ordering::Acquire), 0, "nothing was encoded");
+        assert_eq!(
+            image_state(&router, "imgv").0,
+            vec![9.0; REEMBED_DIM as usize]
+        );
+
+        // Demote holds in `omni`: ingest routes these images to captions, so
+        // nothing re-promotes them. The plan says why.
+        let dry = router
+            .call("reembed", &demote_params(true))
+            .expect("dry run");
+        assert_eq!(dry["images"]["plan"], "demote");
+        let note = dry["images"]["note"].as_str().expect("a note");
+        for mention in [
+            "jina-v5-omni-nano-retrieval-vision",
+            "jinaai/jina-embeddings-v5-text-nano-retrieval",
+            "test/text-new",
+        ] {
+            assert!(note.contains(mention), "{note}");
+        }
+
+        let report = router
+            .call("reembed", &demote_params(false))
+            .expect("demote");
+        assert_eq!(report["reembedded"]["images_demoted"], 1);
+        let row = image_row(&router, "imgv");
+        assert_eq!(row.route, "text");
+        assert_eq!(row.caption, "a chart of sales");
+        assert_eq!(row.hash, crate::image_ingest::text_hash("a chart of sales"));
+        assert_eq!(row.vector, stub_vector("a chart of sales"));
+        // Demote clears the stale pins, so the graph no longer claims a vision
+        // space nothing can read.
+        for key in [
+            "embedding_image_model",
+            "embedding_image_space",
+            "embedding_image_text_partner",
+        ] {
+            assert_eq!(router.store.meta_text(key).unwrap(), None, "{key} is gone");
+        }
+        assert_eq!(
+            router.store.meta_int("embedding_image_precision").unwrap(),
+            None
+        );
+        assert_eq!(
+            router
+                .store
+                .meta_text("embedding_image_text_space")
+                .unwrap(),
+            Some(engine_space("test/text-new"))
+        );
+    }
+
+    /// A strict refusal keeps both policies on the table when the configured
+    /// lane is explicitly paired with the new text model: there, `images=reembed`
+    /// can actually carry the rows across.
+    #[test]
+    fn a_strict_refusal_offers_reembed_for_a_paired_lane() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = reembed_vision_router(dir.path(), 32, "omni");
+        add_image_full(
+            &router,
+            "imgv",
+            "vision-onnx",
+            "a chart of sales",
+            "sales chart",
+            "hash-old",
+            9.0,
+            &[0x89, b'P', b'N', b'G'],
+        );
+        pin_image(
+            &router,
+            "test/vision-old",
+            16,
+            "test/text-old",
+            "vision-space-old",
+        );
+        assert_eq!(
+            router.settings.image_model_id.as_deref(),
+            Some("test/vision-1")
+        );
+
+        let dry = router.call("reembed", &dry_run_params()).expect("dry run");
+        assert_eq!(dry["images"]["plan"], "refuse");
+        let options = dry["images"]["options"].as_array().expect("options");
+        for mention in ["images=demote", "images=reembed"] {
+            assert!(
+                options
+                    .iter()
+                    .any(|option| option.as_str().unwrap_or_default().contains(mention)),
+                "{mention} is offered: {options:?}"
+            );
+        }
+    }
+
+    /// An explicit `image_model_id` the registry pairs with another text model
+    /// is a dead end for `images=reembed` too: the strict remedy names a paired
+    /// model instead of offering a policy that would refuse in turn.
+    #[test]
+    fn a_strict_refusal_names_a_paired_model_for_an_explicit_unpaired_lane() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let settings = Settings {
+            db_path: dir.path().join("graph.db").to_string_lossy().into_owned(),
+            embedding_dim: REEMBED_DIM,
+            model_id: "google/embeddinggemma-2".into(),
+            batch_size: 32,
+            mode: "omni".into(),
+            image_model_id: Some("jina-v5-omni-nano-retrieval-vision".into()),
+            image_precision: "fp32".into(),
+            ..Settings::default()
+        };
+        let router = Router::open(&settings).expect("router");
+        router.preload_embedder(Arc::new(StubTextEngine {
+            model_id: "google/embeddinggemma-2".into(),
+            space: Some(engine_space("google/embeddinggemma-2")),
+        }));
+        add_image(
+            &router,
+            "imgv",
+            "vision-onnx",
+            "a chart of sales",
+            "hash-vision",
+            9.0,
+        );
+        // The stored rows answer another text model than this graph's.
+        pin_image(
+            &router,
+            "google/embeddinggemma-2-vision",
+            16,
+            "test/text-old",
+            "vision-space-old",
+        );
+
+        let dry = router.call("reembed", &dry_run_params()).expect("dry run");
+        assert_eq!(dry["images"]["plan"], "refuse");
+        let options = dry["images"]["options"].as_array().expect("options");
+        assert_eq!(options.len(), 2);
+        assert!(options[0]
+            .as_str()
+            .unwrap_or_default()
+            .contains("images=demote"));
+        assert!(
+            options[1]
+                .as_str()
+                .unwrap_or_default()
+                .contains("embedding.image_model_id"),
+            "{options:?}"
+        );
+        assert!(
+            options.iter().all(|option| !option
+                .as_str()
+                .unwrap_or_default()
+                .contains("images=reembed")),
+            "reembed cannot pair with this graph: {options:?}"
+        );
     }
 
     /// A cancel inside the demote phase leaves the graph resumable: indexes

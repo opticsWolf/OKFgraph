@@ -11,6 +11,8 @@ use crate::settings::Settings;
 use crate::store::Store;
 use base64::Engine;
 use lbug::{LogicalType, Value};
+#[cfg(any(feature = "vision", feature = "external"))]
+use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
@@ -584,6 +586,36 @@ pub(crate) fn configured_image_model(settings: &Settings) -> String {
         .unwrap_or_else(|| crate::embed::default_image_model_id(&settings.model_id))
 }
 
+/// The vision lane the settings name, when the registry pairs it with some
+/// other text model: `(model, its text partner)`.
+///
+/// Native lanes only (`image_backend = "embroider"`): an external host names
+/// its own partner over HTTP, so nothing is known before it is open. A model
+/// the registry does not partner at all returns `None`: no pairing is
+/// claimed, so none is refused. Ingest uses it for the implicit lane only (an
+/// explicit mismatch is refused, not routed); a reembed remedy uses it for
+/// any configured lane, so it never offers `images=reembed` for a lane that
+/// could not pair.
+#[cfg(any(feature = "vision", feature = "external"))]
+pub(crate) fn settings_vision_mismatch(settings: &Settings) -> Option<(String, String)> {
+    if settings.image_backend == "external" {
+        return None;
+    }
+    let model = configured_image_model(settings);
+    let partner = crate::embed::builtin_text_partner(&model)?;
+    (partner != settings.model_id).then_some((model, partner))
+}
+
+/// The same question for the lane an unset `image_model_id` implies: the one
+/// ingest and a demote may decide without the user having named it.
+#[cfg(any(feature = "vision", feature = "external"))]
+pub(crate) fn implicit_vision_mismatch(settings: &Settings) -> Option<(String, String)> {
+    if settings.image_model_id.is_some() {
+        return None;
+    }
+    settings_vision_mismatch(settings)
+}
+
 /// The `embedding_image_precision` code of a precision label.
 pub(crate) fn precision_code(precision: &str) -> i64 {
     match precision {
@@ -658,6 +690,18 @@ pub(crate) fn image_pins(settings: &Settings, vision: &dyn VisionEncoder) -> Ima
     }
 }
 
+/// Write one vision lane's image pins into the graph, once per graph.
+///
+/// The pairing check comes first and runs before any write, on every call: a
+/// native lane names the registry partner of its model (its vectors only
+/// answer that text model's queries), an external host names its own
+/// declaration, so one check covers both. A lane that would store
+/// unreachable vectors never reaches this function with a mismatch: an
+/// implicit fallback is routed to captions in `ingest_concept_images`, an
+/// explicit `image_model_id` is refused here.
+///
+/// The pins move in one transaction, so no failure can leave a graph pinned
+/// to a model whose space or text partner was never recorded.
 #[cfg(any(feature = "vision", feature = "external"))]
 fn pin_image_graph(
     store: &Store,
@@ -665,68 +709,76 @@ fn pin_image_graph(
     engine: &dyn Embedder,
     vision: &dyn VisionEncoder,
 ) -> Result<()> {
-    // A host that serves its own space also names the text model it was built
-    // against: the vectors it encodes only answer that model's queries, so a
-    // mismatch is refused rather than pinned. This runs before any write and
-    // on every call, so a graph an earlier refused import left pinned is
-    // refused again instead of quietly storing vectors nothing can reach.
     if let Some(text_partner) = vision.text_partner() {
         if text_partner != settings.model_id {
             return Err(crate::error::OkfError::new(
                 "IMAGE_PIN_MISMATCH",
                 format!(
-                    "vision host serves text partner '{text_partner}', but the graph uses '{}'",
+                    "vision model '{}' answers only '{text_partner}' queries, but the graph uses \
+                     '{}'",
+                    vision.model_id(),
                     settings.model_id
                 ),
-            ));
+            )
+            .field("vision_model", Json::String(vision.model_id().into()))
+            .field("text_partner", Json::String(text_partner.into()))
+            .field("model_id", Json::String(settings.model_id.clone()))
+            .remedy(format!(
+                "configure a vision model paired with '{}' (embedding.image_model_id), unset \
+                 image_model_id to let the graph pick its default lane, or ingest images with \
+                 mode=text",
+                settings.model_id
+            )));
         }
     }
     let pins = image_pins(settings, vision);
-    if let Some(pinned) = store.meta_text("embedding_image_model")? {
-        if pinned != pins.model {
-            return Err(crate::error::OkfError::new(
-                "IMAGE_PIN_MISMATCH",
-                format!(
-                    "graph is pinned to image model '{pinned}', configured '{}'",
-                    pins.model
-                ),
-            ));
+    store.with_write_tx(|conn| {
+        if let Some(pinned) = Store::meta_text_on(conn, "embedding_image_model")? {
+            if pinned != pins.model {
+                return Err(crate::error::OkfError::new(
+                    "IMAGE_PIN_MISMATCH",
+                    format!(
+                        "graph is pinned to image model '{pinned}', configured '{}'",
+                        pins.model
+                    ),
+                ));
+            }
+        } else {
+            Store::set_meta_text_on(conn, "embedding_image_model", &pins.model)?;
         }
-    } else {
-        store.set_meta_text("embedding_image_model", &pins.model)?;
-    }
-    // Which text model the stored vision vectors answer to. A reembed reads
-    // this pin, not a live engine, to decide whether vision rows can stay
-    // under a new text model. Set-if-absent backfills older graphs: the
-    // model pin above was just checked, so the partner is the stored one's.
-    if store.meta_text("embedding_image_text_partner")?.is_none() {
-        if let Some(partner) = &pins.partner {
-            store.set_meta_text("embedding_image_text_partner", partner)?;
+        // Which text model the stored vision vectors answer to. A reembed reads
+        // this pin, not a live engine, to decide whether vision rows can stay
+        // under a new text model. Set-if-absent backfills older graphs: the
+        // model pin above was just checked, so the partner is the stored one's.
+        if Store::meta_text_on(conn, "embedding_image_text_partner")?.is_none() {
+            if let Some(partner) = &pins.partner {
+                Store::set_meta_text_on(conn, "embedding_image_text_partner", partner)?;
+            }
         }
-    }
-    if store.meta_int("embedding_image_precision")?.is_none() {
-        store.set_meta_int("embedding_image_precision", pins.precision)?;
-    }
-    if store.meta_text("embedding_image_space")?.is_none() {
-        let Some(space) = &pins.space else {
-            return Err(crate::error::OkfError::new(
-                "IMAGE_PIN_MISMATCH",
-                "an external vision host must name its vector space",
-            ));
-        };
-        store.set_meta_text("embedding_image_space", space)?;
-    }
-    // The text space is pinned for every vision lane, native or external: it
-    // is the space queries land in, and it belongs to the text engine, not to
-    // wherever the vision vectors were encoded. `images=reembed` writes this
-    // same pin unconditionally, so returning early here would leave ingest and
-    // reembed disagreeing about a graph's image text space.
-    if store.meta_text("embedding_image_text_space")?.is_none() {
-        if let Some(space) = engine.space() {
-            store.set_meta_text("embedding_image_text_space", &space)?;
+        if Store::meta_int_on(conn, "embedding_image_precision")?.is_none() {
+            Store::set_meta_int_on(conn, "embedding_image_precision", pins.precision)?;
         }
-    }
-    Ok(())
+        if Store::meta_text_on(conn, "embedding_image_space")?.is_none() {
+            let Some(space) = &pins.space else {
+                return Err(crate::error::OkfError::new(
+                    "IMAGE_PIN_MISMATCH",
+                    "an external vision host must name its vector space",
+                ));
+            };
+            Store::set_meta_text_on(conn, "embedding_image_space", space)?;
+        }
+        // The text space is pinned for every vision lane, native or external: it
+        // is the space queries land in, and it belongs to the text engine, not to
+        // wherever the vision vectors were encoded. `images=reembed` writes this
+        // same pin unconditionally, so returning early here would leave ingest and
+        // reembed disagreeing about a graph's image text space.
+        if Store::meta_text_on(conn, "embedding_image_text_space")?.is_none() {
+            if let Some(space) = engine.space() {
+                Store::set_meta_text_on(conn, "embedding_image_text_space", &space)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 fn vector_value(vector: &[f32]) -> Value {
@@ -776,6 +828,17 @@ pub fn ingest_concept_images(
         if declared_text {
             tracing::warn!(
                 "image ingestion: the text lane is a declared host, whose queries cannot reach embroider image vectors; using captions"
+            );
+            vision_unavailable = true;
+        } else if let Some((model, partner)) = implicit_vision_mismatch(settings) {
+            // The default vision lane of a text model the registry pairs with
+            // nobody writes another model's space: a vision vector stored here
+            // would answer no query this graph can ask. Decided from settings
+            // and the registry, so no ONNX session is opened to fall back.
+            tracing::warn!(
+                "image ingestion: the implicit vision model '{model}' answers only '{partner}' queries, not '{}'; using captions (set image_model_id to a vision model paired with '{}', or mode=text)",
+                settings.model_id,
+                settings.model_id
             );
             vision_unavailable = true;
         } else {
@@ -1310,6 +1373,50 @@ mod tests {
         }
     }
 
+    /// A text engine that names the graph's text model, so a test can move the
+    /// graph between models without changing anything else, and whose space is
+    /// an embroider one (queries could reach vision vectors in principle).
+    #[cfg(any(feature = "vision", feature = "external"))]
+    struct TextLane(&'static str);
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    impl std::fmt::Debug for TextLane {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("TextLane").field("model", &self.0).finish()
+        }
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    impl Embedder for TextLane {
+        fn encode(&self, _text: &str, _task: Task) -> Result<Vec<f32>> {
+            Ok(vec![3.0; 3])
+        }
+        fn encode_many(&self, texts: &[String], _task: Task) -> Result<Vec<Vec<f32>>> {
+            Ok(texts.iter().map(|_| vec![3.0; 3]).collect())
+        }
+        fn count_tokens(&self, text: &str) -> Result<usize> {
+            Ok(text.split_whitespace().count())
+        }
+        fn dim(&self) -> usize {
+            3
+        }
+        fn model_id(&self) -> &str {
+            self.0
+        }
+        fn used_cuda(&self) -> bool {
+            false
+        }
+        fn precision(&self) -> &str {
+            "fp32"
+        }
+        fn max_len(&self) -> usize {
+            512
+        }
+        fn space(&self) -> Option<String> {
+            Some("text-space".into())
+        }
+    }
+
     /// A vision host that counts its encodes: a re-import of unchanged bytes
     /// must not reach the encoder at all.
     #[cfg(any(feature = "vision", feature = "external"))]
@@ -1542,6 +1649,315 @@ mod tests {
         assert_ne!(changed, hash);
         assert_eq!(caption, "sales chart");
         assert_eq!(vector, vec![5.0, 5.0, 5.0]);
+    }
+
+    /// A text model the registry pairs with no vision model: the implicit lane
+    /// falls back to nano vision, which answers another text model. Ingest has
+    /// to see that from settings and the registry, store captions, write no
+    /// pin, and never open the lane to find out.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn an_implicit_fallback_lane_ingests_captions_without_opening_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir_all(&bundle).expect("bundle");
+        std::fs::write(bundle.join("chart.png"), [0x89, b'P', b'N', b'G']).expect("image");
+        let path = dir.path().join("fallback.db");
+        Store::init(&path, 3).expect("init");
+        let text_model = "jinaai/jina-embeddings-v5-text-small-retrieval";
+        let settings = Settings {
+            db_path: path.to_string_lossy().into_owned(),
+            embedding_dim: 3,
+            model_id: text_model.into(),
+            mode: "omni".into(),
+            ..Settings::default()
+        };
+        assert_eq!(settings.image_model_id, None);
+        let store = Store::open_writable(&settings).expect("store");
+        store
+            .write(
+                "CREATE (:Concept {id: 'notes/q3', type: 'note', title: 'Q3'})",
+                vec![],
+            )
+            .expect("concept");
+        // Nothing preloaded: opening the lane would need the ONNX weights.
+        let pools = Pools::new();
+        assert_eq!(
+            ingest_concept_images(
+                &store,
+                &settings,
+                &TextLane(text_model),
+                &pools,
+                "notes/q3",
+                "![sales chart](chart.png)",
+                Some(&bundle),
+                Some(&bundle),
+            )
+            .expect("caption ingest"),
+            1
+        );
+        assert!(
+            !pools.vision.is_loaded(),
+            "the implicit fallback is decided before the lane is opened"
+        );
+        let id = store.list_images("notes/q3").expect("images")[0]
+            .get("id")
+            .and_then(|value| value.as_str())
+            .expect("asset id")
+            .to_string();
+        let (route, alt, caption, hash, _) = asset_row(&store, &id);
+        assert_eq!(route, "text", "captions, not unreachable vision vectors");
+        assert_eq!(alt, "sales chart");
+        assert_eq!(caption, "sales chart");
+        assert_eq!(hash, crate::image_ingest::text_hash("sales chart"));
+        assert_no_image_pins(&store);
+    }
+
+    /// The default lane of a text model the registry does pair still writes
+    /// vision vectors and pins them: the caption route is only for a mismatch.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn a_matched_implicit_lane_still_encodes_and_pins() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir_all(&bundle).expect("bundle");
+        std::fs::write(bundle.join("chart.png"), [0x89, b'P', b'N', b'G']).expect("image");
+        let (store, settings) = ingest_store(dir.path());
+        store
+            .write(
+                "CREATE (:Concept {id: 'notes/q3', type: 'note', title: 'Q3'})",
+                vec![],
+            )
+            .expect("concept");
+        let pools = Pools::new();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        pools.vision.preload(std::sync::Arc::new(CountingVision {
+            calls: std::sync::Arc::clone(&calls),
+        }));
+        assert_eq!(
+            ingest_concept_images(
+                &store,
+                &settings,
+                &TextLane("google/embeddinggemma-2"),
+                &pools,
+                "notes/q3",
+                "![sales chart](chart.png)",
+                Some(&bundle),
+                Some(&bundle),
+            )
+            .expect("vision ingest"),
+            1
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "the matched lane encodes"
+        );
+        let id = store.list_images("notes/q3").expect("images")[0]
+            .get("id")
+            .and_then(|value| value.as_str())
+            .expect("asset id")
+            .to_string();
+        let (route, _, _, _, vector) = asset_row(&store, &id);
+        assert_eq!(route, "vision-onnx");
+        assert_eq!(vector, vec![4.0, 4.0, 4.0]);
+        for (key, value) in [
+            ("embedding_image_model", "google/embeddinggemma-2-vision"),
+            ("embedding_image_text_partner", "google/embeddinggemma-2"),
+            ("embedding_image_space", "vision-space"),
+            ("embedding_image_text_space", "text-space"),
+        ] {
+            assert_eq!(
+                store.meta_text(key).expect("pin"),
+                Some(value.into()),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            store.meta_int("embedding_image_precision").expect("pin"),
+            Some(32)
+        );
+    }
+
+    /// An explicit `image_model_id` naming a lane paired with another text
+    /// model is refused, not routed to captions: the user asked for that lane.
+    /// The refusal comes before the first pin and holds on the retry.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn an_explicitly_unpaired_lane_is_refused_before_any_pin() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir_all(&bundle).expect("bundle");
+        std::fs::write(bundle.join("chart.png"), [0x89, b'P', b'N', b'G']).expect("image");
+        let path = dir.path().join("explicit.db");
+        Store::init(&path, 3).expect("init");
+        let settings = Settings {
+            db_path: path.to_string_lossy().into_owned(),
+            embedding_dim: 3,
+            model_id: "google/embeddinggemma-2".into(),
+            mode: "omni".into(),
+            image_model_id: Some("jina-v5-omni-nano-retrieval-vision".into()),
+            ..Settings::default()
+        };
+        let store = Store::open_writable(&settings).expect("store");
+        store
+            .write(
+                "CREATE (:Concept {id: 'notes/q3', type: 'note', title: 'Q3'})",
+                vec![],
+            )
+            .expect("concept");
+        // The stub reports the partner the native lane reads from the registry,
+        // so the test needs no model files.
+        let pools = Pools::new();
+        pools.vision.preload(std::sync::Arc::new(PinVision {
+            model_id: "jina-v5-omni-nano-retrieval-vision",
+            partner: Some("jinaai/jina-embeddings-v5-text-nano-retrieval"),
+        }));
+        for attempt in 1..=2 {
+            let err = ingest_concept_images(
+                &store,
+                &settings,
+                &PinText,
+                &pools,
+                "notes/q3",
+                "![sales chart](chart.png)",
+                Some(&bundle),
+                Some(&bundle),
+            )
+            .expect_err("refused");
+            assert_eq!(err.code, "IMAGE_PIN_MISMATCH", "attempt {attempt}");
+            for mention in [
+                "jina-v5-omni-nano-retrieval-vision",
+                "jinaai/jina-embeddings-v5-text-nano-retrieval",
+                "google/embeddinggemma-2",
+            ] {
+                assert!(err.message.contains(mention), "{}", err.message);
+            }
+            let remedy = err.remedy.clone().unwrap_or_default();
+            for mention in ["image_model_id", "mode=text"] {
+                assert!(remedy.contains(mention), "{remedy}");
+            }
+            assert_no_image_pins(&store);
+        }
+        assert!(
+            store.list_images("notes/q3").expect("images").is_empty(),
+            "no asset row was written"
+        );
+    }
+
+    /// A graph the old fallback pinned into an unreachable space: the next
+    /// import routes to captions without refusing, and a re-import moves the
+    /// vision row it can no longer query.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn a_legacy_fallback_graph_moves_to_captions_on_the_next_import() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir_all(&bundle).expect("bundle");
+        let bytes = [0x89u8, b'P', b'N', b'G'];
+        std::fs::write(bundle.join("chart.png"), bytes).expect("image");
+        let path = dir.path().join("legacy.db");
+        Store::init(&path, 3).expect("init");
+        // Text-nano: the implicit lane is nano vision, so this is what the old
+        // fallback stored before the pairing check existed.
+        let nano_text = "jinaai/jina-embeddings-v5-text-nano-retrieval";
+        let nano_vision = "jina-v5-omni-nano-retrieval-vision";
+        let legacy = Settings {
+            db_path: path.to_string_lossy().into_owned(),
+            embedding_dim: 3,
+            model_id: nano_text.into(),
+            mode: "omni".into(),
+            ..Settings::default()
+        };
+        let store = Store::open_writable(&legacy).expect("store");
+        store
+            .write(
+                "CREATE (:Concept {id: 'notes/q3', type: 'note', title: 'Q3'})",
+                vec![],
+            )
+            .expect("concept");
+        let ingest = |settings: &Settings, engine: &dyn Embedder, pools: &Pools| {
+            ingest_concept_images(
+                &store,
+                settings,
+                engine,
+                pools,
+                "notes/q3",
+                "![sales chart](chart.png)",
+                Some(&bundle),
+                Some(&bundle),
+            )
+            .expect("ingest")
+        };
+        let legacy_pools = Pools::new();
+        legacy_pools.vision.preload(std::sync::Arc::new(PinVision {
+            model_id: nano_vision,
+            partner: Some(nano_text),
+        }));
+        assert_eq!(ingest(&legacy, &TextLane(nano_text), &legacy_pools), 1);
+        let id = store.list_images("notes/q3").expect("images")[0]
+            .get("id")
+            .and_then(|value| value.as_str())
+            .expect("asset id")
+            .to_string();
+        let (route, _, caption, hash, _) = asset_row(&store, &id);
+        assert_eq!(route, "vision-onnx");
+        assert_eq!(caption, "sales chart");
+        assert_eq!(
+            hash,
+            crate::image_ingest::vision_hash(nano_vision, "fp32", &bytes)
+        );
+        // The pins the fallback lane wrote.
+        assert_eq!(
+            store.meta_text("embedding_image_model").expect("pin"),
+            Some(nano_vision.into())
+        );
+        assert_eq!(
+            store
+                .meta_text("embedding_image_text_partner")
+                .expect("pin"),
+            Some(nano_text.into())
+        );
+
+        // The graph now opens on a text model the fallback cannot answer, with
+        // no lane preloaded: the import must not open one.
+        let now = Settings {
+            db_path: legacy.db_path.clone(),
+            embedding_dim: 3,
+            model_id: "jinaai/jina-embeddings-v5-text-small-retrieval".into(),
+            mode: "omni".into(),
+            ..Settings::default()
+        };
+        let after = Pools::new();
+        assert_eq!(
+            ingest(
+                &now,
+                &TextLane("jinaai/jina-embeddings-v5-text-small-retrieval"),
+                &after
+            ),
+            1
+        );
+        assert!(!after.vision.is_loaded(), "captions, no lane opened");
+        let (route, _, caption, hash, vector) = asset_row(&store, &id);
+        assert_eq!(route, "text", "the unreachable vision row moved");
+        assert_eq!(caption, "sales chart");
+        assert_eq!(hash, crate::image_ingest::text_hash("sales chart"));
+        assert_eq!(vector, vec![3.0, 3.0, 3.0], "encoded by the text lane");
+        // Ingest never moves a pin: the stale ones stay until a demote clears
+        // them, and the next import still routes to captions.
+        assert_eq!(
+            store.meta_text("embedding_image_model").expect("pin"),
+            Some(nano_vision.into())
+        );
+        assert_eq!(
+            ingest(
+                &now,
+                &TextLane("jinaai/jina-embeddings-v5-text-small-retrieval"),
+                &Pools::new()
+            ),
+            1
+        );
+        assert_eq!(asset_row(&store, &id).0, "text");
     }
 
     #[test]

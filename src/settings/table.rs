@@ -273,7 +273,7 @@ pub const SETTINGS: &[SettingDef] = &[
         kind: SettingKind::Str,
         default: DefaultValue::Null,
         section: "embedding",
-        help: "Vision model id for image-content search (None follows the text model's registry vision pairing — the gemma-2 vision slot for gemma-2 graphs, the jina omni slot for text-nano graphs; needs embroider>=0.15.1)",
+        help: "Vision model id for image-content search (None follows the text model's registry vision pairing — the gemma-2 vision slot for gemma-2 graphs, the jina omni slot for text-nano graphs; needs embroider>=0.15.1). An explicit model must be paired with the graph's text model: image ingest refuses an unpaired lane, and an unpaired implicit lane stores captions instead",
         choices: &[],
         cli: true,
         mcp: true,

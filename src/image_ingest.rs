@@ -552,7 +552,10 @@ fn is_lane_outage(err: &crate::error::OkfError) -> bool {
     err.code == "EXTERNAL_UNAVAILABLE"
 }
 
-fn text_hash(caption: &str) -> String {
+/// The content hash of a caption row. `pub(crate)` so a reembed that demotes
+/// vision rows writes exactly the hash the next ingest would compute, instead
+/// of a copy that can drift.
+pub(crate) fn text_hash(caption: &str) -> String {
     sha256_hex(&[b"text", b"|", caption.as_bytes()])
 }
 
@@ -746,8 +749,7 @@ pub fn ingest_concept_images(
         let known = store.image_asset_fingerprint(&img.asset_id)?;
         // Like Python, a failed remote fetch still creates a caption-row
         // asset so the next import retries instead of forgetting the ref.
-        if img.data.is_none() && !img.remote && known.as_ref().is_none_or(|(_, has_data)| !has_data)
-        {
+        if img.data.is_none() && !img.remote && known.as_ref().is_none_or(|state| !state.has_data) {
             skip += 1;
             continue;
         }
@@ -806,8 +808,20 @@ pub fn ingest_concept_images(
         planned.insert(img.asset_id.clone());
         if known
             .as_ref()
-            .is_some_and(|(hash, _)| hash == &content_hash)
+            .is_some_and(|state| state.content_hash == content_hash)
         {
+            // The bytes did not change, but the text the row carries may have:
+            // a `vision_hash` ignores the caption, and a row imported before
+            // captions were kept has none. Refresh it in place — no
+            // re-encode, no delete-and-create, and no `write_epoch` bump
+            // because no index covers the ImageAsset text columns (they are
+            // read from the node at query time).
+            if let Some(state) = &known {
+                let alt_text = img.alt_text.as_deref().unwrap_or_default();
+                if state.alt_text != alt_text || state.caption != caption {
+                    store.set_image_asset_text(&img.asset_id, alt_text, &caption)?;
+                }
+            }
             store.link_image_asset(concept_id, &img.asset_id)?;
             continue;
         }
@@ -1063,6 +1077,171 @@ mod tests {
                 .expect("pin"),
             None
         );
+    }
+
+    /// A text engine that names no space: a declared host's queries cannot
+    /// reach embroider image vectors, and ingest would then skip the vision
+    /// lane entirely.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    struct IngestText;
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    impl std::fmt::Debug for IngestText {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("IngestText").finish()
+        }
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    impl Embedder for IngestText {
+        fn encode(&self, _text: &str, _task: Task) -> Result<Vec<f32>> {
+            Ok(vec![2.0; 3])
+        }
+        fn encode_many(&self, texts: &[String], _task: Task) -> Result<Vec<Vec<f32>>> {
+            Ok(texts.iter().map(|_| vec![2.0; 3]).collect())
+        }
+        fn count_tokens(&self, text: &str) -> Result<usize> {
+            Ok(text.split_whitespace().count())
+        }
+        fn dim(&self) -> usize {
+            3
+        }
+        fn model_id(&self) -> &str {
+            "google/embeddinggemma-2"
+        }
+        fn used_cuda(&self) -> bool {
+            false
+        }
+        fn precision(&self) -> &str {
+            "fp32"
+        }
+        fn max_len(&self) -> usize {
+            512
+        }
+    }
+
+    /// `(route, alt_text, caption, content_hash, embedding)` of one asset.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    fn asset_row(store: &Store, id: &str) -> (String, String, String, String, Vec<f32>) {
+        let rows = store
+            .query(
+                "MATCH (i:ImageAsset {id: $id}) RETURN i.embed_route AS route, \
+                 i.alt_text AS alt_text, i.caption AS caption, \
+                 i.content_hash AS hash, i.embedding AS e",
+                vec![("id", Value::String(id.into()))],
+            )
+            .expect("asset row");
+        let row = rows.first().expect("one row");
+        let text = |name: &str| {
+            row.get(name)
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let vector = row
+            .get("e")
+            .and_then(|value| value.as_array())
+            .expect("vector")
+            .iter()
+            .filter_map(|value| value.as_f64())
+            .map(|value| value as f32)
+            .collect();
+        (
+            text("route"),
+            text("alt_text"),
+            text("caption"),
+            text("hash"),
+            vector,
+        )
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    fn ingest_store(dir: &std::path::Path) -> (Store, Settings) {
+        let path = dir.join("ingest.db");
+        Store::init(&path, 3).expect("init");
+        let settings = Settings {
+            db_path: path.to_string_lossy().into_owned(),
+            embedding_dim: 3,
+            model_id: "google/embeddinggemma-2".into(),
+            mode: "omni".into(),
+            ..Settings::default()
+        };
+        let store = Store::open_writable(&settings).expect("store");
+        (store, settings)
+    }
+
+    /// The row keeps its vector and hash when only the alt text changed: a
+    /// vision hash ignores the caption, so the text is refreshed in place.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn a_matching_hash_refreshes_the_image_text() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir_all(&bundle).expect("bundle");
+        std::fs::write(bundle.join("chart.png"), [0x89, b'P', b'N', b'G']).expect("image");
+        let (store, settings) = ingest_store(dir.path());
+        store
+            .write(
+                "CREATE (:Concept {id: 'notes/q3', type: 'note', title: 'Q3'})",
+                vec![],
+            )
+            .expect("concept");
+        let pools = Pools::new();
+        pools.vision.preload(std::sync::Arc::new(PinVision {
+            model_id: "google/embeddinggemma-2-vision",
+            partner: Some("google/embeddinggemma-2"),
+        }));
+
+        let ingest = |body: &str| {
+            ingest_concept_images(
+                &store,
+                &settings,
+                &IngestText,
+                &pools,
+                "notes/q3",
+                body,
+                Some(&bundle),
+                Some(&bundle),
+            )
+            .expect("ingest")
+        };
+        assert_eq!(ingest("![sales chart](chart.png)"), 1);
+        let id = store.list_images("notes/q3").expect("images")[0]
+            .get("id")
+            .and_then(|value| value.as_str())
+            .expect("asset id")
+            .to_string();
+        let (route, alt, caption, hash, _) = asset_row(&store, &id);
+        assert_eq!(route, "vision-onnx");
+        assert_eq!(alt, "sales chart");
+        assert_eq!(caption, "sales chart");
+        // A vector this test wrote, so a re-encode would overwrite it.
+        store
+            .set_reembedded_image_vector(&id, &[7.0, 7.0, 7.0])
+            .expect("marker vector");
+
+        // Same bytes, new alt text: refresh only.
+        assert_eq!(ingest("![sales chart, Q3](chart.png)"), 1);
+        let (route, alt, caption, after, vector) = asset_row(&store, &id);
+        assert_eq!(route, "vision-onnx");
+        assert_eq!(alt, "sales chart, Q3");
+        assert_eq!(caption, "sales chart, Q3");
+        assert_eq!(after, hash, "the vision hash ignores the caption");
+        assert_eq!(vector, vec![7.0, 7.0, 7.0], "the row keeps its vector");
+
+        // A pre-Step-1 row carries no caption: the same refresh backfills it.
+        store
+            .write(
+                "MATCH (i:ImageAsset {id: $id}) SET i.caption = ''",
+                vec![("id", Value::String(id.clone()))],
+            )
+            .expect("blank the caption");
+        assert_eq!(ingest("![sales chart, Q3](chart.png)"), 1);
+        let (_, alt, caption, backfilled, vector) = asset_row(&store, &id);
+        assert_eq!(alt, "sales chart, Q3");
+        assert_eq!(caption, "sales chart, Q3");
+        assert_eq!(backfilled, hash);
+        assert_eq!(vector, vec![7.0, 7.0, 7.0]);
     }
 
     #[test]

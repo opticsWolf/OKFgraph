@@ -6,8 +6,10 @@ commit history, newest first.
 
 ## [Unreleased]
 
-A reembed now looks at the graph's images before it touches anything, and a
-cancelled or failed one no longer leaves the graph without vector indexes.
+A reembed now looks at the graph's images before it touches anything, can
+demote them to the text route, and a cancelled or failed one no longer leaves
+the graph without vector indexes. Ingest also stops leaving stale image text
+behind when only the alt text changed.
 
 ### Added
 
@@ -21,18 +23,39 @@ cancelled or failed one no longer leaves the graph without vector indexes.
   has no such pin, and compared by model id so a precision-only change keeps
   them valid); otherwise a dry run reports `images.plan = "refuse"` with the
   reason and the ways forward, and a real run fails `IMAGE_PIN_MISMATCH`
-  before writing anything. The refusal names `images=reembed` (re-encode
-  with a paired vision model) and `images=demote` (re-encode via captions);
-  both land in a later step and answer `BAD_VALUE` today. A successful
-  reembed re-pins `embedding_image_text_space` and leaves every vision pin
+  before writing anything. A successful reembed re-pins
+  `embedding_image_text_space` and leaves every vision pin
   (`embedding_image_model`, `embedding_image_precision`,
   `embedding_image_space`, `embedding_image_text_partner`) alone.
-- The `reembed` report gains `images` (`caption`, `vision`, `plan`, plus
-  `reason` and `options` on a refusal), `reembedded.images_caption` and
-  `images.vision_kept`.
+- **`images=demote`**: every ImageAsset row — vision and caption alike — is
+  re-encoded from text with the configured engine and left on the text route
+  (`embed_route = 'text'`, the caption as `content_hash = text_hash(caption)`
+  so the next ingest skips it), with the progress phase `image_demote` and
+  `reembedded.images_demoted` in the report. The bytes stay in the graph. A
+  row imported before captions were kept has an empty caption: it is rebuilt
+  from the stored alt text, or from `"<file> (image in <leaf>)"` named after
+  the lexicographically first concept that links the asset (`document` when
+  none does), counted as `images.captions_rebuilt`. Because ingest would
+  re-promote the rows, demote only runs with image ingest mode `text`; with
+  `optional`/`omni` a dry run reports `images.plan = "refuse"` and a real run
+  fails `IMAGE_PIN_MISMATCH` with the remedy `set mode=text first`. On success
+  the vision pins (`embedding_image_model`, `embedding_image_precision`,
+  `embedding_image_space`, `embedding_image_text_partner`) are deleted, so a
+  later vision ingest re-pins from scratch, and `embedding_image_text_space`
+  names the new text space. `images=reembed` still answers `BAD_VALUE`.
+- The `reembed` report gains `images` (`caption`, `vision`, `plan`,
+  `captions_rebuilt` on a demote, plus `reason` and `options` on a refusal),
+  `reembedded.images_caption` and `images.vision_kept`.
 
 ### Fixed
 
+- **A re-ingested image kept stale text when its bytes did not change.** The
+  hash-matched branch only re-linked the asset, so an edited alt text (or a
+  caption a pre-0.18 vision row never stored) stayed wrong until the bytes
+  changed: a `vision_hash` ignores the caption. Ingest now compares the
+  stored `alt_text`/`caption` with what it computed and updates them in
+  place — no re-encode, no delete-and-create, and no `write_epoch` bump,
+  because no index covers those columns.
 - **A cancelled or failed `reembed` left the vector indexes dropped.** Both
   cancellation returns and any `?` error in the batch loop skipped
   `create_search_indexes`, and `reindex if_dirty` cannot repair it because a

@@ -39,6 +39,17 @@ pub const REL_TABLES: &[&str] = &["CONTAINS", "LINKS_TO", "INCLUDES_ASSET", "PAR
 /// Concept ids and directed LINKS_TO edges for ranking algorithms.
 pub type LinkGraph = (Vec<String>, Vec<(String, String)>);
 
+/// The stored state of one ImageAsset row that a re-ingest compares against:
+/// the hash that says whether the bytes changed, whether any are stored, and
+/// the text the row carries (an alt-text edit changes no `vision_hash`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageAssetState {
+    pub content_hash: String,
+    pub has_data: bool,
+    pub alt_text: String,
+    pub caption: String,
+}
+
 /// One ranked search candidate: node id and index score.
 pub type RankedHit = (String, f64);
 
@@ -359,6 +370,22 @@ impl Store {
                 ("k", Value::String(key.into())),
                 ("v", Value::String(value.into())),
             ],
+        )
+    }
+
+    /// Delete one `MetaText` key. A missing pin is "unknown", which is what a
+    /// demoted graph needs: nothing names a vision model any more.
+    pub fn delete_meta_text(&self, key: &str) -> Result<()> {
+        self.write(
+            "MATCH (m:MetaText {key: $k}) DELETE m",
+            vec![("k", Value::String(key.into()))],
+        )
+    }
+
+    pub fn delete_meta_int(&self, key: &str) -> Result<()> {
+        self.write(
+            "MATCH (m:Meta {key: $k}) DELETE m",
+            vec![("k", Value::String(key.into()))],
         )
     }
 
@@ -1070,10 +1097,14 @@ impl Store {
         Ok((ancestry.into_iter().map(Json::Object).collect(), siblings))
     }
 
-    pub fn image_asset_fingerprint(&self, asset_id: &str) -> Result<Option<(String, bool)>> {
+    /// What a re-ingest needs about an asset already in the graph, in one
+    /// read: the hash that decides whether the bytes changed, whether any are
+    /// stored, and the text the row carries now.
+    pub fn image_asset_fingerprint(&self, asset_id: &str) -> Result<Option<ImageAssetState>> {
         let rows = self.query(
             "MATCH (i:ImageAsset {id: $iid}) \
-             RETURN i.content_hash AS hash, i.data AS data",
+             RETURN i.content_hash AS hash, i.data AS data, \
+                    i.alt_text AS alt_text, i.caption AS caption",
             vec![("iid", Value::String(asset_id.into()))],
         )?;
         let Some(row) = rows.into_iter().next() else {
@@ -1090,7 +1121,119 @@ impl Store {
             Some(Json::Array(items)) => !items.is_empty(),
             Some(_) => true,
         };
-        Ok(Some((hash, has_data)))
+        let text = |name: &str| {
+            row.get(name)
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        Ok(Some(ImageAssetState {
+            content_hash: hash,
+            has_data,
+            alt_text: text("alt_text"),
+            caption: text("caption"),
+        }))
+    }
+
+    /// Refresh the text an asset row carries, leaving its vector, hash and
+    /// bytes alone: an alt-text edit changes no `vision_hash`, and no index
+    /// covers these columns, so no epoch moves.
+    pub fn set_image_asset_text(
+        &self,
+        asset_id: &str,
+        alt_text: &str,
+        caption: &str,
+    ) -> Result<()> {
+        self.write(
+            "MATCH (i:ImageAsset {id: $iid}) SET i.alt_text = $alt, i.caption = $caption",
+            vec![
+                ("iid", Value::String(asset_id.into())),
+                ("alt", Value::String(alt_text.into())),
+                ("caption", Value::String(caption.into())),
+            ],
+        )
+    }
+
+    /// `(id, caption, alt_text, file_name)` of every ImageAsset, ordered by
+    /// id. Never selects `data`: a demote re-encodes text, not bytes.
+    pub fn image_demote_rows(&self) -> Result<Vec<(String, String, String, String)>> {
+        let rows = self.query(
+            "MATCH (i:ImageAsset) \
+             RETURN i.id AS id, i.caption AS caption, i.alt_text AS alt_text, \
+                    i.file_name AS file_name ORDER BY i.id",
+            vec![],
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let text = |name: &str| {
+                    row.get(name)
+                        .and_then(Json::as_str)
+                        .unwrap_or_default()
+                        .to_string()
+                };
+                (
+                    text("id"),
+                    text("caption"),
+                    text("alt_text"),
+                    text("file_name"),
+                )
+            })
+            .collect())
+    }
+
+    /// The lexicographically first concept linked to each ImageAsset. An
+    /// asset can be linked from several concepts and the original index is
+    /// not stored, so a rebuilt caption names one of them deterministically.
+    pub fn first_concept_per_image(&self) -> Result<BTreeMap<String, String>> {
+        let rows = self.query(
+            "MATCH (c:Concept)-[:INCLUDES_ASSET]->(i:ImageAsset) \
+             RETURN i.id AS id, c.id AS concept_id",
+            vec![],
+        )?;
+        let mut first: BTreeMap<String, String> = BTreeMap::new();
+        for row in rows {
+            let Some(id) = row.get("id").and_then(Json::as_str) else {
+                continue;
+            };
+            let concept = row
+                .get("concept_id")
+                .and_then(Json::as_str)
+                .unwrap_or_default();
+            match first.get(id) {
+                Some(current) if current.as_str() <= concept => {}
+                _ if concept.is_empty() => {}
+                _ => {
+                    first.insert(id.to_string(), concept.to_string());
+                }
+            }
+        }
+        Ok(first)
+    }
+
+    /// Write a demoted image row: the new vector, the text route, the caption
+    /// it was encoded from and the hash that makes the next ingest skip it.
+    pub fn write_demoted_image(
+        &self,
+        id: &str,
+        caption: &str,
+        content_hash: &str,
+        vector: &[f32],
+    ) -> Result<()> {
+        let value = Value::List(
+            LogicalType::Float,
+            vector.iter().copied().map(Value::Float).collect(),
+        );
+        self.write(
+            "MATCH (i:ImageAsset {id: $id}) SET i.embedding = $v, i.caption = $caption, \
+             i.embed_route = 'text', i.content_hash = $hash",
+            vec![
+                ("id", Value::String(id.into())),
+                ("v", value),
+                ("caption", Value::String(caption.into())),
+                ("hash", Value::String(content_hash.into())),
+            ],
+        )
     }
 
     pub fn image_asset_fingerprints_for_concept(

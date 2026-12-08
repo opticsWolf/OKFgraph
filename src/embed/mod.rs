@@ -732,6 +732,12 @@ impl VisionPool {
         Self::default()
     }
 
+    /// Test hook: serve `vision` instead of loading a host from settings.
+    #[cfg(test)]
+    pub(crate) fn preload(&self, vision: Arc<dyn VisionEncoder>) {
+        *self.inner.lock().expect("vision lock") = Some(vision);
+    }
+
     pub fn get(&self, settings: &Settings) -> Result<Arc<dyn VisionEncoder>> {
         if settings.image_backend == "external" {
             #[cfg(feature = "external")]

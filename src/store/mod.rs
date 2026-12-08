@@ -1414,6 +1414,107 @@ impl Store {
         )
     }
 
+    /// One keyset page of vision rows for `images=reembed`: `(id, data,
+    /// content_hash)` of the rows after `last`, in id order.
+    ///
+    /// `query` renders a blob as a Python `bytes` literal, which cannot be
+    /// hashed or decoded, so this reads the raw `Value`s. Paging keeps a
+    /// graph's worth of images out of memory, and the id cursor keeps it
+    /// stable while the page is being rewritten.
+    pub fn image_vision_page(
+        &self,
+        last: &str,
+        limit: i64,
+    ) -> Result<Vec<(String, Vec<u8>, String)>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "MATCH (i:ImageAsset) WHERE i.embed_route = 'vision-onnx' \
+                     AND i.id > $last RETURN i.id AS id, i.data AS data, \
+                     i.content_hash AS hash ORDER BY i.id LIMIT $batch",
+                )
+                .map_err(map_lbug)?;
+            let mut result = conn
+                .execute(
+                    &mut stmt,
+                    vec![
+                        ("last", Value::String(last.into())),
+                        ("batch", Value::Int64(limit)),
+                    ],
+                )
+                .map_err(map_lbug)?;
+            let columns = result.get_column_names();
+            let mut rows = Vec::new();
+            for values in result.by_ref() {
+                let values = values.map_err(lbug::Error::from).map_err(map_lbug)?;
+                let mut id = String::new();
+                let mut data = Vec::new();
+                let mut hash = String::new();
+                for (name, value) in columns.iter().zip(values) {
+                    match name.as_str() {
+                        "id" => {
+                            if let Value::String(text) = value {
+                                id = text;
+                            }
+                        }
+                        "hash" => {
+                            if let Value::String(text) = value {
+                                hash = text;
+                            }
+                        }
+                        "data" => {
+                            if let Value::Blob(bytes) = value {
+                                data = bytes;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                rows.push((id, data, hash));
+            }
+            Ok(rows)
+        })
+    }
+
+    /// The vision rows whose stored bytes are missing: `(ids, total)`, at most
+    /// `limit` ids. Such a row can never be re-encoded from its own bytes, so
+    /// the reembed planner refuses instead of demoting it.
+    pub fn image_vision_missing_blobs(&self, limit: i64) -> Result<(Vec<String>, i64)> {
+        let rows = self.query(
+            "MATCH (i:ImageAsset) WHERE i.embed_route = 'vision-onnx' \
+             AND (i.data IS NULL OR octet_length(i.data) = 0) RETURN i.id AS id ORDER BY i.id",
+            vec![],
+        )?;
+        let ids: Vec<String> = rows
+            .iter()
+            .filter_map(|row| row.get("id").and_then(Json::as_str).map(str::to_string))
+            .collect();
+        let total = ids.len() as i64;
+        Ok((ids.into_iter().take(limit.max(0) as usize).collect(), total))
+    }
+
+    /// Write a re-encoded vision row: the new vector and the hash that tells
+    /// the next run its bytes are done.
+    pub fn set_reembedded_vision_row(
+        &self,
+        id: &str,
+        content_hash: &str,
+        vector: &[f32],
+    ) -> Result<()> {
+        let value = Value::List(
+            LogicalType::Float,
+            vector.iter().copied().map(Value::Float).collect(),
+        );
+        self.write(
+            "MATCH (i:ImageAsset {id: $id}) SET i.embedding = $v, i.content_hash = $hash",
+            vec![
+                ("id", Value::String(id.into())),
+                ("v", value),
+                ("hash", Value::String(content_hash.into())),
+            ],
+        )
+    }
+
     pub fn drop_text_vector_indexes(&self) -> Result<()> {
         self.with_write_conn(|conn| {
             for sql in [

@@ -7,18 +7,21 @@ commit history, newest first.
 ## [Unreleased]
 
 A reembed now looks at the graph's images before it touches anything, can
-demote them to the text route, and a cancelled or failed one no longer leaves
-the graph without vector indexes. Ingest also stops leaving stale image text
-behind when only the alt text changed.
+re-encode them with a paired vision model or demote them to the text route, and
+a cancelled or failed one no longer leaves the graph without vector indexes.
+Ingest also stops leaving stale image text behind when only the alt text
+changed, and stops re-encoding an image whose bytes never moved.
 
 ### Added
 
 - **`images` on `reembed`** (`okf reembed --images strict`, the default).
   Before an index is dropped or a vector written, the op plans the
-  ImageAsset rows from pins and counts only — no vision lane is opened and
-  the `data` column is never read. Caption rows (encoded by the text engine)
-  are always re-encoded, with the progress phase `image_caption`. Vision
-  rows stay when the new text model is the one their encoder partners
+  ImageAsset rows from pins and counts only — the `data` column is not read
+  and no vision lane is opened (a real `images=reembed` opens it only to
+  learn its identity, still before anything is dropped). Caption rows
+  (encoded by the text engine) are always re-encoded, with the progress phase
+  `image_caption`. Vision rows stay when the new text model is the one their
+  encoder partners
   (`embedding_image_text_partner`, or the model registry when an older graph
   has no such pin, and compared by model id so a precision-only change keeps
   them valid); otherwise a dry run reports `images.plan = "refuse"` with the
@@ -42,7 +45,31 @@ behind when only the alt text changed.
   the vision pins (`embedding_image_model`, `embedding_image_precision`,
   `embedding_image_space`, `embedding_image_text_partner`) are deleted, so a
   later vision ingest re-pins from scratch, and `embedding_image_text_space`
-  names the new text space. `images=reembed` still answers `BAD_VALUE`.
+  names the new text space.
+- **`images=reembed`**: every vision row is re-encoded from its stored bytes
+  with the configured vision lane, in the progress phase `image_vision`
+  (`reembedded.images_vision`). The lane must be paired with the new text
+  model — otherwise the dry run reports `images.plan = "refuse"` naming the
+  models and a real run fails `IMAGE_PIN_MISMATCH` — and image ingest mode
+  must be `optional` or `omni`, because under `text` the next import would
+  move these rows back to the caption route. A declared text host (llama.cpp,
+  TEI) writes another space, so its queries can never reach vision vectors
+  and the plan refuses too. Rows are read one keyset page at a time, never a
+  whole graph of blobs, and a row whose `content_hash` already names the
+  configured encoder is skipped (`images.vision_skipped`): a cancelled or
+  failed run resumes without re-encoding what it finished. When the stored
+  rows already answer the new text model at the configured model and
+  precision, the plan is `captions_only` and no vision session is loaded. A
+  vision row with no stored bytes refuses with its ids listed, never a silent
+  demotion, and an encode error aborts the run with the asset id named. On
+  success every image pin (`embedding_image_model`,
+  `embedding_image_precision`, `embedding_image_space`,
+  `embedding_image_text_partner`, `embedding_image_text_space`) is repointed
+  at the lane that re-encoded the rows.
+- The `reembed` report gains `images.vision_skipped`, `reembedded.images_vision`,
+  and on a `vision` plan `images.vision_model` (the configured model),
+  `paired`, `vision_missing_blob` and `vision_identity` — `resolved`, or
+  `deferred` when naming it needs the engine, which only a real run opens.
 - The `reembed` report gains `images` (`caption`, `vision`, `plan`,
   `captions_rebuilt` on a demote, plus `reason` and `options` on a refusal),
   `reembedded.images_caption` and `images.vision_kept`.
@@ -56,6 +83,11 @@ behind when only the alt text changed.
   stored `alt_text`/`caption` with what it computed and updates them in
   place — no re-encode, no delete-and-create, and no `write_epoch` bump,
   because no index covers those columns.
+- **Re-importing an unchanged image paid a full vision encode.** Ingest
+  encoded the bytes first and compared the hash afterwards. It now hashes
+  `vision.model_id()`, its precision and the bytes up front, so unchanged
+  bytes take the existing hash-matched branch (link the row, refresh its
+  text) without touching the encoder; only new bytes are encoded.
 - **A cancelled or failed `reembed` left the vector indexes dropped.** Both
   cancellation returns and any `?` error in the batch loop skipped
   `create_search_indexes`, and `reindex if_dirty` cannot repair it because a

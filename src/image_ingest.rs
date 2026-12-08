@@ -559,8 +559,10 @@ pub(crate) fn text_hash(caption: &str) -> String {
     sha256_hex(&[b"text", b"|", caption.as_bytes()])
 }
 
+/// The content hash of a vision row. `pub(crate)` so `images=reembed` hashes
+/// the bytes it re-encodes exactly as the next ingest would.
 #[cfg(any(feature = "vision", feature = "external"))]
-fn vision_hash(model_id: &str, precision: &str, data: &[u8]) -> String {
+pub(crate) fn vision_hash(model_id: &str, precision: &str, data: &[u8]) -> String {
     sha256_hex(&[
         b"vision-onnx",
         b"|",
@@ -575,19 +577,84 @@ fn vision_hash(model_id: &str, precision: &str, data: &[u8]) -> String {
 }
 
 #[cfg(any(feature = "vision", feature = "external"))]
-fn configured_image_model(settings: &Settings) -> String {
+pub(crate) fn configured_image_model(settings: &Settings) -> String {
     settings
         .image_model_id
         .clone()
         .unwrap_or_else(|| crate::embed::default_image_model_id(&settings.model_id))
 }
 
-#[cfg(any(feature = "vision", feature = "external"))]
-fn precision_code(precision: &str) -> i64 {
+/// The `embedding_image_precision` code of a precision label.
+pub(crate) fn precision_code(precision: &str) -> i64 {
     match precision {
         "fp16" => 16,
         "int8" => 8,
         _ => 32,
+    }
+}
+
+/// The vector space a builtin vision model writes: the registry's revision for
+/// this precision plus the width the graph was built with. Registry and
+/// settings only, so a reembed's dry run can name the space it would pin
+/// without opening an ONNX session.
+#[cfg(feature = "vision")]
+pub(crate) fn builtin_image_space(model_id: &str, precision: &str, dim: i64) -> Option<String> {
+    let revision = embroider::builtin_models()
+        .iter()
+        .find(|spec| spec.id == model_id)
+        .and_then(|spec| match precision {
+            "fp16" => spec.fp16.and_then(|artifact| artifact.revision),
+            "int8" => spec.int8.and_then(|artifact| artifact.revision),
+            _ => spec.fp32.revision,
+        })
+        .unwrap_or_default();
+    Some(format!(
+        "embroider/{model_id}@{revision}:{precision}:{dim}:0:vision:v1"
+    ))
+}
+
+/// A build without the native vision lane has no registry to read: an
+/// external host always names its own space.
+#[cfg(all(feature = "external", not(feature = "vision")))]
+pub(crate) fn builtin_image_space(_model_id: &str, _precision: &str, _dim: i64) -> Option<String> {
+    None
+}
+
+/// The image pins one vision encoder implies: the model id a pin carries (the
+/// configured id for a native lane, the host's own for an external one), the
+/// precision code, the space the vectors land in, and the text model they
+/// answer to.
+///
+/// Ingest pins these set-if-absent and refuses a model mismatch; `images=reembed`
+/// force-writes them after it has re-encoded every vision row. One function
+/// builds them, so the two paths cannot disagree.
+#[cfg(any(feature = "vision", feature = "external"))]
+pub(crate) struct ImagePins {
+    pub model: String,
+    pub precision: i64,
+    pub space: Option<String>,
+    pub partner: Option<String>,
+}
+
+#[cfg(any(feature = "vision", feature = "external"))]
+pub(crate) fn image_pins(settings: &Settings, vision: &dyn VisionEncoder) -> ImagePins {
+    let model = if settings.image_backend == "external" {
+        vision.model_id().to_string()
+    } else {
+        configured_image_model(settings)
+    };
+    let space = vision
+        .space()
+        .or_else(|| builtin_image_space(&model, vision.precision(), settings.embedding_dim));
+    let partner = vision
+        .text_partner()
+        .map(str::to_string)
+        .or_else(|| crate::embed::builtin_text_partner(&model));
+    ImagePins {
+        model,
+        precision: precision_code(vision.precision()),
+        space,
+        partner,
     }
 }
 
@@ -598,41 +665,44 @@ fn pin_image_graph(
     engine: &dyn Embedder,
     vision: &dyn VisionEncoder,
 ) -> Result<()> {
-    let model_id = if settings.image_backend == "external" {
-        vision.model_id().to_string()
-    } else {
-        configured_image_model(settings)
-    };
-    let precision = vision.precision();
+    let pins = image_pins(settings, vision);
     if let Some(pinned) = store.meta_text("embedding_image_model")? {
-        if pinned != model_id {
+        if pinned != pins.model {
             return Err(crate::error::OkfError::new(
                 "IMAGE_PIN_MISMATCH",
-                format!("graph is pinned to image model '{pinned}', configured '{model_id}'"),
+                format!(
+                    "graph is pinned to image model '{pinned}', configured '{}'",
+                    pins.model
+                ),
             ));
         }
     } else {
-        store.set_meta_text("embedding_image_model", &model_id)?;
+        store.set_meta_text("embedding_image_model", &pins.model)?;
     }
     // Which text model the stored vision vectors answer to. A reembed reads
     // this pin, not a live engine, to decide whether vision rows can stay
     // under a new text model. Set-if-absent backfills older graphs: the
     // model pin above was just checked, so the partner is the stored one's.
     if store.meta_text("embedding_image_text_partner")?.is_none() {
-        let partner = vision
-            .text_partner()
-            .map(str::to_string)
-            .or_else(|| crate::embed::builtin_text_partner(&model_id));
-        if let Some(partner) = partner {
-            store.set_meta_text("embedding_image_text_partner", &partner)?;
+        if let Some(partner) = &pins.partner {
+            store.set_meta_text("embedding_image_text_partner", partner)?;
         }
     }
     if store.meta_int("embedding_image_precision")?.is_none() {
-        store.set_meta_int("embedding_image_precision", precision_code(precision))?;
+        store.set_meta_int("embedding_image_precision", pins.precision)?;
     }
     if store.meta_text("embedding_image_space")?.is_none() {
-        if let Some(space) = vision.space() {
-            store.set_meta_text("embedding_image_space", &space)?;
+        let Some(space) = &pins.space else {
+            return Err(crate::error::OkfError::new(
+                "IMAGE_PIN_MISMATCH",
+                "an external vision host must name its vector space",
+            ));
+        };
+        store.set_meta_text("embedding_image_space", space)?;
+        if vision.space().is_some() {
+            // A host that serves its own space also names the text space it
+            // was built against, and that ends the pinning: it has no
+            // embroider text space to record.
             if let Some(text_space) = vision.text_partner() {
                 if text_space != settings.model_id {
                     return Err(crate::error::OkfError::new(
@@ -642,31 +712,6 @@ fn pin_image_graph(
                 }
             }
             return Ok(());
-        }
-        #[cfg(feature = "vision")]
-        let revision = embroider::builtin_models()
-            .iter()
-            .find(|spec| spec.id == model_id)
-            .and_then(|spec| match precision {
-                "fp16" => spec.fp16.and_then(|artifact| artifact.revision),
-                "int8" => spec.int8.and_then(|artifact| artifact.revision),
-                _ => spec.fp32.revision,
-            })
-            .unwrap_or_default();
-        #[cfg(feature = "vision")]
-        {
-            let space = format!(
-                "embroider/{model_id}@{revision}:{precision}:{}:0:vision:v1",
-                settings.embedding_dim
-            );
-            store.set_meta_text("embedding_image_space", &space)?;
-        }
-        #[cfg(not(feature = "vision"))]
-        {
-            return Err(crate::error::OkfError::new(
-                "IMAGE_PIN_MISMATCH",
-                "an external vision host must name its vector space",
-            ));
         }
     }
     if store.meta_text("embedding_image_text_space")?.is_none() {
@@ -770,14 +815,26 @@ pub fn ingest_concept_images(
             Route::Vision => {
                 #[cfg(any(feature = "vision", feature = "external"))]
                 {
-                    let encoded = (|| -> crate::error::Result<(String, Vec<f32>)> {
+                    let encoded = (|| -> crate::error::Result<(String, Option<Vec<f32>>)> {
                         let vision = pools.vision.get(settings)?;
-                        let embedding = vision.encode_image(&data)?;
+                        // Hash before encoding: a `vision_hash` is a pure
+                        // function of the encoder, its precision and the
+                        // bytes, so an unchanged image already has the vector
+                        // the row carries and a re-import must not pay a full
+                        // vision pass for it.
                         let hash = vision_hash(vision.model_id(), vision.precision(), &data);
-                        Ok((hash, embedding))
+                        if known
+                            .as_ref()
+                            .is_some_and(|state| state.content_hash == hash)
+                        {
+                            return Ok((hash, None));
+                        }
+                        Ok((hash, Some(vision.encode_image(&data)?)))
                     })();
                     match encoded {
-                        Ok(value) => value,
+                        // The matched-hash branch below links the row and
+                        // refreshes its text; the placeholder is never written.
+                        Ok((hash, embedding)) => (hash, embedding.unwrap_or_default()),
                         Err(err) if is_lane_outage(&err) => return Err(err),
                         Err(err) => {
                             // Undecodable bytes or a host refusing one image:
@@ -1084,7 +1141,6 @@ mod tests {
     /// lane entirely.
     #[cfg(any(feature = "vision", feature = "external"))]
     struct IngestText;
-
     #[cfg(any(feature = "vision", feature = "external"))]
     impl std::fmt::Debug for IngestText {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1117,6 +1173,46 @@ mod tests {
         }
         fn max_len(&self) -> usize {
             512
+        }
+    }
+
+    /// A vision host that counts its encodes: a re-import of unchanged bytes
+    /// must not reach the encoder at all.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    struct CountingVision {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    impl std::fmt::Debug for CountingVision {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("CountingVision").finish()
+        }
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    impl VisionEncoder for CountingVision {
+        fn encode_image(&self, data: &[u8]) -> Result<Vec<f32>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Ok(vec![data.len() as f32; 3])
+        }
+        fn model_id(&self) -> &str {
+            "google/embeddinggemma-2-vision"
+        }
+        fn dim(&self) -> usize {
+            3
+        }
+        fn used_cuda(&self) -> bool {
+            false
+        }
+        fn precision(&self) -> &str {
+            "fp32"
+        }
+        fn space(&self) -> Option<String> {
+            Some("vision-space".into())
+        }
+        fn text_partner(&self) -> Option<&str> {
+            Some("google/embeddinggemma-2")
         }
     }
 
@@ -1242,6 +1338,76 @@ mod tests {
         assert_eq!(caption, "sales chart, Q3");
         assert_eq!(backfilled, hash);
         assert_eq!(vector, vec![7.0, 7.0, 7.0]);
+    }
+
+    /// The bytes decide the hash, so an unchanged image never reaches the
+    /// encoder: re-importing it must not pay a vision pass.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn an_unchanged_vision_image_is_not_encoded_again() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir_all(&bundle).expect("bundle");
+        std::fs::write(bundle.join("chart.png"), [0x89, b'P', b'N', b'G']).expect("image");
+        let (store, settings) = ingest_store(dir.path());
+        store
+            .write(
+                "CREATE (:Concept {id: 'notes/q3', type: 'note', title: 'Q3'})",
+                vec![],
+            )
+            .expect("concept");
+        let pools = Pools::new();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        pools.vision.preload(std::sync::Arc::new(CountingVision {
+            calls: std::sync::Arc::clone(&calls),
+        }));
+        let ingest = || {
+            ingest_concept_images(
+                &store,
+                &settings,
+                &IngestText,
+                &pools,
+                "notes/q3",
+                "![sales chart](chart.png)",
+                Some(&bundle),
+                Some(&bundle),
+            )
+            .expect("ingest")
+        };
+
+        assert_eq!(ingest(), 1);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 1);
+        let id = store.list_images("notes/q3").expect("images")[0]
+            .get("id")
+            .and_then(|value| value.as_str())
+            .expect("asset id")
+            .to_string();
+        let (route, _, _, hash, vector) = asset_row(&store, &id);
+        assert_eq!(route, "vision-onnx");
+        assert_eq!(vector, vec![4.0, 4.0, 4.0]);
+
+        // Same bytes: the stored hash is the one this encoder computes, so the
+        // row is linked without an encode.
+        assert_eq!(ingest(), 1);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "an unchanged image is not encoded again"
+        );
+        assert_eq!(asset_row(&store, &id).3, hash);
+
+        // Other bytes: the hash moves and the encoder runs once.
+        std::fs::write(bundle.join("chart.png"), [0x89, b'P', b'N', b'G', 0x0d]).expect("image");
+        assert_eq!(ingest(), 1);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Acquire),
+            2,
+            "changed bytes are encoded"
+        );
+        let (_, _, caption, changed, vector) = asset_row(&store, &id);
+        assert_ne!(changed, hash);
+        assert_eq!(caption, "sales chart");
+        assert_eq!(vector, vec![5.0, 5.0, 5.0]);
     }
 
     #[test]

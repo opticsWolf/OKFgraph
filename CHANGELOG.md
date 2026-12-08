@@ -100,6 +100,16 @@ changed, and stops re-encoding an image whose bytes never moved.
   recorded, while `images=reembed` writes that pin unconditionally. The
   partner-mismatch refusal is unchanged; the text space is now pinned for
   every vision lane, native or external.
+- **A refused external vision host kept its pins, and the next import skipped
+  the check.** `pin_image_graph` wrote `embedding_image_model`,
+  `embedding_image_text_partner`, `embedding_image_precision` and
+  `embedding_image_space` before it compared the host's declared text partner
+  with the configured model, and that comparison only ran while
+  `embedding_image_space` was still unset. The first import of a mismatched
+  host therefore failed after pinning, and the second stored vision vectors no
+  text query could reach, with no error. The partner mismatch is now refused
+  before any pin is written and on every import, so a graph an earlier refused
+  import already left pinned is refused again rather than silently accepted.
 
 ## [0.18.2] — 2026-12-06
 

@@ -665,6 +665,22 @@ fn pin_image_graph(
     engine: &dyn Embedder,
     vision: &dyn VisionEncoder,
 ) -> Result<()> {
+    // A host that serves its own space also names the text model it was built
+    // against: the vectors it encodes only answer that model's queries, so a
+    // mismatch is refused rather than pinned. This runs before any write and
+    // on every call, so a graph an earlier refused import left pinned is
+    // refused again instead of quietly storing vectors nothing can reach.
+    if let Some(text_partner) = vision.text_partner() {
+        if text_partner != settings.model_id {
+            return Err(crate::error::OkfError::new(
+                "IMAGE_PIN_MISMATCH",
+                format!(
+                    "vision host serves text partner '{text_partner}', but the graph uses '{}'",
+                    settings.model_id
+                ),
+            ));
+        }
+    }
     let pins = image_pins(settings, vision);
     if let Some(pinned) = store.meta_text("embedding_image_model")? {
         if pinned != pins.model {
@@ -699,19 +715,6 @@ fn pin_image_graph(
             ));
         };
         store.set_meta_text("embedding_image_space", space)?;
-        if vision.space().is_some() {
-            // A host that serves its own space also names the text model it
-            // was built against: vectors it encodes only answer that model's
-            // queries, so a mismatch is refused here rather than pinned.
-            if let Some(text_space) = vision.text_partner() {
-                if text_space != settings.model_id {
-                    return Err(crate::error::OkfError::new(
-                        "IMAGE_PIN_MISMATCH",
-                        format!("vision host serves text partner '{text_space}', but the graph uses '{}'", settings.model_id),
-                    ));
-                }
-            }
-        }
     }
     // The text space is pinned for every vision lane, native or external: it
     // is the space queries land in, and it belongs to the text engine, not to
@@ -1091,13 +1094,15 @@ mod tests {
             Some("google/embeddinggemma-2-vision".into())
         );
 
-        // Set if absent: a host that later declares someone else does not
-        // move the pin under the vectors already in the graph.
+        // A host that later declares someone else cannot move the pin under
+        // the vectors already in the graph: the declaration is checked on
+        // every ingest, so this one is refused and the pin stands.
         let moved = PinVision {
             model_id: "google/embeddinggemma-2-vision",
             partner: Some("someone/other-text"),
         };
-        pin_image_graph(&store, &settings, &PinText, &moved).expect("re-pins");
+        let err = pin_image_graph(&store, &settings, &PinText, &moved).expect_err("refuses");
+        assert_eq!(err.code, "IMAGE_PIN_MISMATCH");
         assert_eq!(
             store
                 .meta_text("embedding_image_text_partner")
@@ -1164,6 +1169,25 @@ mod tests {
         );
     }
 
+    /// None of the five image pins an ingest writes exists: a refusal must
+    /// come before the first one, and leave the graph as it found it.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    fn assert_no_image_pins(store: &Store) {
+        for key in [
+            "embedding_image_model",
+            "embedding_image_text_partner",
+            "embedding_image_space",
+            "embedding_image_text_space",
+        ] {
+            assert_eq!(store.meta_text(key).expect("pin"), None, "{key} was pinned");
+        }
+        assert_eq!(
+            store.meta_int("embedding_image_precision").expect("pin"),
+            None,
+            "embedding_image_precision was pinned"
+        );
+    }
+
     /// A host built against another text model refuses the pin, and records
     /// nothing the graph would then read as a text space it can answer.
     #[cfg(any(feature = "vision", feature = "external"))]
@@ -1181,6 +1205,64 @@ mod tests {
             err.message.contains("someone/other-text"),
             "names the host's partner: {}",
             err.message
+        );
+        assert_no_image_pins(&store);
+    }
+
+    /// The refusal does not depend on a pin still being missing: the second
+    /// import of a mismatched host is refused exactly like the first, so a
+    /// partial first attempt cannot let vision vectors in on the retry.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn pin_image_graph_refuses_a_host_partner_mismatch_twice() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (store, settings) = pin_store(dir.path(), None);
+        let host = PinVision {
+            model_id: "google/embeddinggemma-2-vision",
+            partner: Some("someone/other-text"),
+        };
+        for attempt in 1..=2 {
+            let err = pin_image_graph(&store, &settings, &PinText, &host).expect_err("refuses");
+            assert_eq!(err.code, "IMAGE_PIN_MISMATCH", "attempt {attempt}");
+            assert_no_image_pins(&store);
+        }
+    }
+
+    /// A graph an earlier refused import left pinned (the old bug) is refused
+    /// again: the check runs before the pins are read, not only while the
+    /// space pin is unset.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn pin_image_graph_refuses_a_host_partner_mismatch_once_pinned() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (store, settings) = pin_store(dir.path(), None);
+        store
+            .set_meta_text("embedding_image_model", "google/embeddinggemma-2-vision")
+            .expect("pin");
+        store
+            .set_meta_text("embedding_image_text_partner", "google/embeddinggemma-2")
+            .expect("pin");
+        store
+            .set_meta_int("embedding_image_precision", 32)
+            .expect("pin");
+        store
+            .set_meta_text("embedding_image_space", "vision-space")
+            .expect("pin");
+        let host = PinVision {
+            model_id: "google/embeddinggemma-2-vision",
+            partner: Some("someone/other-text"),
+        };
+        let err = pin_image_graph(&store, &settings, &PinText, &host).expect_err("refuses");
+        assert_eq!(err.code, "IMAGE_PIN_MISMATCH");
+        assert!(
+            err.message.contains("someone/other-text"),
+            "names the host's partner: {}",
+            err.message
+        );
+        // The pins the earlier import wrote are left exactly as they were.
+        assert_eq!(
+            store.meta_text("embedding_image_space").expect("pin"),
+            Some("vision-space".into())
         );
         assert_eq!(
             store.meta_text("embedding_image_text_space").expect("pin"),

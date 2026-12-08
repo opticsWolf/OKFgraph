@@ -700,9 +700,9 @@ fn pin_image_graph(
         };
         store.set_meta_text("embedding_image_space", space)?;
         if vision.space().is_some() {
-            // A host that serves its own space also names the text space it
-            // was built against, and that ends the pinning: it has no
-            // embroider text space to record.
+            // A host that serves its own space also names the text model it
+            // was built against: vectors it encodes only answer that model's
+            // queries, so a mismatch is refused here rather than pinned.
             if let Some(text_space) = vision.text_partner() {
                 if text_space != settings.model_id {
                     return Err(crate::error::OkfError::new(
@@ -711,9 +711,13 @@ fn pin_image_graph(
                     ));
                 }
             }
-            return Ok(());
         }
     }
+    // The text space is pinned for every vision lane, native or external: it
+    // is the space queries land in, and it belongs to the text engine, not to
+    // wherever the vision vectors were encoded. `images=reembed` writes this
+    // same pin unconditionally, so returning early here would leave ingest and
+    // reembed disagreeing about a graph's image text space.
     if store.meta_text("embedding_image_text_space")?.is_none() {
         if let Some(space) = engine.space() {
             store.set_meta_text("embedding_image_text_space", &space)?;
@@ -1132,6 +1136,54 @@ mod tests {
             store
                 .meta_text("embedding_image_text_partner")
                 .expect("pin"),
+            None
+        );
+    }
+
+    /// An external host that serves its own space does not end the pinning:
+    /// the text space is the one queries land in, so ingest records it exactly
+    /// as `images=reembed` does.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn pin_image_graph_pins_the_text_space_for_an_external_host() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (store, settings) = pin_store(dir.path(), None);
+        let host = PinVision {
+            model_id: "google/embeddinggemma-2-vision",
+            partner: Some("google/embeddinggemma-2"),
+        };
+        assert!(host.space().is_some(), "the host serves its own space");
+        pin_image_graph(&store, &settings, &PinText, &host).expect("pins");
+        assert_eq!(
+            store.meta_text("embedding_image_space").expect("pin"),
+            Some("vision-space".into())
+        );
+        assert_eq!(
+            store.meta_text("embedding_image_text_space").expect("pin"),
+            Some("text-space".into())
+        );
+    }
+
+    /// A host built against another text model refuses the pin, and records
+    /// nothing the graph would then read as a text space it can answer.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn pin_image_graph_refuses_a_host_partner_mismatch() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (store, settings) = pin_store(dir.path(), None);
+        let host = PinVision {
+            model_id: "google/embeddinggemma-2-vision",
+            partner: Some("someone/other-text"),
+        };
+        let err = pin_image_graph(&store, &settings, &PinText, &host).expect_err("refuses");
+        assert_eq!(err.code, "IMAGE_PIN_MISMATCH");
+        assert!(
+            err.message.contains("someone/other-text"),
+            "names the host's partner: {}",
+            err.message
+        );
+        assert_eq!(
+            store.meta_text("embedding_image_text_space").expect("pin"),
             None
         );
     }

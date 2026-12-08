@@ -94,6 +94,12 @@ changed, and stops re-encoding an image whose bytes never moved.
   reembed never bumps `write_epoch`. A guard now rebuilds the indexes
   (including `image_omni_idx`) on every exit path that skips the normal
   rebuild.
+- **Ingest left `embedding_image_text_space` unset on an external vision
+  host.** `pin_image_graph` returned as soon as it had written the host's own
+  `embedding_image_space`, so the text space queries land in was never
+  recorded, while `images=reembed` writes that pin unconditionally. The
+  partner-mismatch refusal is unchanged; the text space is now pinned for
+  every vision lane, native or external.
 
 ## [0.18.2] — 2026-12-06
 

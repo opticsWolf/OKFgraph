@@ -625,6 +625,18 @@ pub(crate) fn precision_code(precision: &str) -> i64 {
     }
 }
 
+/// The label of an `embedding_image_precision` code: the pins store the number,
+/// the log lines that report a precision change name both lanes in words.
+#[cfg(any(feature = "vision", feature = "external"))]
+fn precision_label(code: i64) -> String {
+    match code {
+        8 => "int8".into(),
+        16 => "fp16".into(),
+        32 => "fp32".into(),
+        other => other.to_string(),
+    }
+}
+
 /// The vector space a builtin vision model writes: the registry's revision for
 /// this precision plus the width the graph was built with. Registry and
 /// settings only, so a reembed's dry run can name the space it would pin
@@ -657,9 +669,11 @@ pub(crate) fn builtin_image_space(_model_id: &str, _precision: &str, _dim: i64) 
 /// precision code, the space the vectors land in, and the text model they
 /// answer to.
 ///
-/// Ingest pins these set-if-absent and refuses a model mismatch; `images=reembed`
-/// force-writes them after it has re-encoded every vision row. One function
-/// builds them, so the two paths cannot disagree.
+/// Ingest pins these set-if-absent, refuses a model mismatch, and repoints the
+/// precision and space of a pin the configured lane still owns while no vision
+/// row depends on them; `images=reembed` force-writes them after it has
+/// re-encoded every vision row. One function builds them, so the paths cannot
+/// disagree.
 #[cfg(any(feature = "vision", feature = "external"))]
 pub(crate) struct ImagePins {
     pub model: String,
@@ -750,6 +764,15 @@ fn stale_pin_refusal(
 /// switch is refused and the remedy names the reembed policies that move the
 /// rows.
 ///
+/// The same lane can land on another precision without changing model (an
+/// `image_precision` change, or `auto` resolving differently on this device),
+/// and the native space names the precision, so its pin goes stale with the
+/// precision pin. Model ids still compare equal, so the stored vectors answer
+/// the same queries: nothing is refused. With no vision row stored, both pins
+/// are repointed to the configured lane and logged; with rows behind them, the
+/// pins keep describing the rows already stored, a warning names the two
+/// precisions and the remedy that unifies the graph, and the import proceeds.
+///
 /// The pins move in one transaction, so no failure can leave a graph pinned
 /// to a model whose space or text partner was never recorded.
 #[cfg(any(feature = "vision", feature = "external"))]
@@ -830,17 +853,80 @@ fn pin_image_graph(
                 Store::set_meta_text_on(conn, "embedding_image_text_partner", partner)?;
             }
         }
-        if replace || Store::meta_int_on(conn, "embedding_image_precision")?.is_none() {
+        // The pin the configured lane still owns, at another precision: its
+        // precision moved, or the space the lane writes moved with it (the
+        // native space string names its precision, and an external host may
+        // rename the space of an unchanged model). The stored vectors stay in
+        // the same space family, so nothing is refused here — what is stored
+        // decides whether the pins can follow.
+        let pinned_precision = Store::meta_int_on(conn, "embedding_image_precision")?;
+        let pinned_space = Store::meta_text_on(conn, "embedding_image_space")?;
+        let precision_moved = pinned_precision.is_some_and(|code| code != pins.precision);
+        let space_moved = match (pinned_space.as_deref(), pins.space.as_deref()) {
+            (Some(pinned), Some(configured)) => pinned != configured,
+            _ => false,
+        };
+        // A replaced pin group is written whole, so only a group the configured
+        // lane already owns is asked whether rows depend on it.
+        let moved = !replace && (precision_moved || space_moved);
+        let vision_rows = if moved {
+            Store::vision_rows_on(conn)?
+        } else {
+            0
+        };
+        // No row behind the pins: they describe an encoding this graph no longer
+        // holds, so they follow the lane. Rows behind them: they describe what
+        // is stored, and re-encoding them is the reembed's job, not ingest's.
+        let repoint = moved && vision_rows == 0;
+        if replace || repoint || pinned_precision.is_none() {
             Store::set_meta_int_on(conn, "embedding_image_precision", pins.precision)?;
         }
-        if replace || Store::meta_text_on(conn, "embedding_image_space")?.is_none() {
-            let Some(space) = &pins.space else {
+        if replace || repoint || pinned_space.is_none() {
+            if let Some(space) = &pins.space {
+                Store::set_meta_text_on(conn, "embedding_image_space", space)?;
+            } else if !repoint {
+                // The lane cannot name the space its vectors land in, and the
+                // pin it would have written is missing or another model's: an
+                // unreachable space is not worth storing rows for.
                 return Err(crate::error::OkfError::new(
                     "IMAGE_PIN_MISMATCH",
                     "an external vision host must name its vector space",
                 ));
-            };
-            Store::set_meta_text_on(conn, "embedding_image_space", space)?;
+            }
+        }
+        if moved {
+            let pinned_label = precision_label(pinned_precision.unwrap_or(pins.precision));
+            let configured_label = precision_label(pins.precision);
+            if repoint {
+                tracing::info!(
+                    "image ingestion: repointing the image pins of '{}' from {pinned_label} \
+                     (space {}) to {configured_label} (space {}): no vision row is stored, so \
+                     nothing depends on them",
+                    pins.model,
+                    pinned_space.as_deref().unwrap_or("(unnamed)"),
+                    pins.space.as_deref().unwrap_or("(unnamed)")
+                );
+            } else {
+                // The rule the model refusal already follows: name only the
+                // policies that can run from this state. `images=reembed`
+                // refuses a lane with no text partner, so it is named only for
+                // a lane that has one.
+                let remedy = if paired {
+                    "re-encode them and re-pin the graph with `okf reembed --images reembed`"
+                } else {
+                    "`okf reembed --images reembed` refuses this lane, which names no text \
+                     partner: configure a vision model paired with the graph's text model and \
+                     run it, or move the rows to captions with `okf reembed --images demote`"
+                };
+                tracing::warn!(
+                    "image ingestion: graph is pinned to '{}' at {pinned_label} (space {}), but \
+                     this lane now encodes at {configured_label} (space {}); the {vision_rows} \
+                     stored vision row(s) keep the pinned encoding, so {remedy}",
+                    pins.model,
+                    pinned_space.as_deref().unwrap_or("(unnamed)"),
+                    pins.space.as_deref().unwrap_or("(unnamed)")
+                );
+            }
         }
         // The text space is pinned for every vision lane, native or external: it
         // is the space queries land in, and it belongs to the text engine, not to
@@ -2058,6 +2144,22 @@ mod tests {
             .expect("pin");
     }
 
+    /// The pins of the configured vision model at the precision and in the
+    /// space it encoded the stored rows in, before the precision changed.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    fn pin_vision_at(store: &Store, precision: i64, space: &str) {
+        for (key, value) in [
+            ("embedding_image_model", "google/embeddinggemma-2-vision"),
+            ("embedding_image_text_partner", "google/embeddinggemma-2"),
+            ("embedding_image_space", space),
+        ] {
+            store.set_meta_text(key, value).expect("pin");
+        }
+        store
+            .set_meta_int("embedding_image_precision", precision)
+            .expect("pin");
+    }
+
     /// One ImageAsset on the vision route, as an import of the old fallback
     /// lane left it.
     #[cfg(any(feature = "vision", feature = "external"))]
@@ -2400,6 +2502,234 @@ mod tests {
         );
         for mention in ["okf reembed --images demote", "embedding.image_model_id"] {
             assert!(remedy.contains(mention), "{mention} is missing: {remedy}");
+        }
+    }
+
+    /// The same vision model at another precision, with no vision row stored:
+    /// the precision and space pins describe an encoding the graph no longer
+    /// holds, so the import repoints them to the configured lane and logs it.
+    /// A precision-only change is no model switch and is never refused.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn a_new_precision_without_a_vision_row_repoints_the_pins() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir_all(&bundle).expect("bundle");
+        std::fs::write(bundle.join("chart.png"), [0x89, b'P', b'N', b'G']).expect("image");
+        let path = dir.path().join("precision-pins.db");
+        Store::init(&path, 3).expect("init");
+        let settings = Settings {
+            db_path: path.to_string_lossy().into_owned(),
+            embedding_dim: 3,
+            model_id: "google/embeddinggemma-2".into(),
+            mode: "omni".into(),
+            image_model_id: Some("google/embeddinggemma-2-vision".into()),
+            ..Settings::default()
+        };
+        let store = Store::open_writable(&settings).expect("store");
+        store
+            .write(
+                "CREATE (:Concept {id: 'notes/q3', type: 'note', title: 'Q3'})",
+                vec![],
+            )
+            .expect("concept");
+        pin_vision_at(&store, 16, "vision-space-old");
+        assert_eq!(
+            store.count_image_routes().expect("routes"),
+            (0, 0),
+            "no vision row is behind the old precision"
+        );
+        let pools = Pools::new();
+        pools.vision.preload(std::sync::Arc::new(PinVision {
+            model_id: "google/embeddinggemma-2-vision",
+            partner: Some("google/embeddinggemma-2"),
+        }));
+
+        let log = LogCapture::new();
+        assert_eq!(
+            log.with(|| ingest_concept_images(
+                &store,
+                &settings,
+                &PinText,
+                &pools,
+                "notes/q3",
+                "![sales chart](chart.png)",
+                Some(&bundle),
+                Some(&bundle),
+            ))
+            .expect("the old precision is inert"),
+            1
+        );
+        let id = store.list_images("notes/q3").expect("images")[0]
+            .get("id")
+            .and_then(|value| value.as_str())
+            .expect("asset id")
+            .to_string();
+        let (route, _, _, hash, _) = asset_row(&store, &id);
+        assert_eq!(route, "vision-onnx", "the configured lane encodes");
+        assert_eq!(
+            hash,
+            crate::image_ingest::vision_hash(
+                "google/embeddinggemma-2-vision",
+                "fp32",
+                &[0x89, b'P', b'N', b'G']
+            )
+        );
+        assert_eq!(
+            store.meta_int("embedding_image_precision").expect("pin"),
+            Some(32),
+            "the precision followed the lane"
+        );
+        assert_eq!(
+            store.meta_text("embedding_image_space").expect("pin"),
+            Some("vision-space".into()),
+            "the space followed the lane, not the old precision"
+        );
+        assert_eq!(
+            store.meta_text("embedding_image_model").expect("pin"),
+            Some("google/embeddinggemma-2-vision".into()),
+            "the model pin never moved"
+        );
+        let lines = log.lines();
+        assert!(
+            lines.iter().any(|line| {
+                line.contains("repointing the image pins")
+                    && line.contains("from fp16")
+                    && line.contains("to fp32")
+            }),
+            "the repoint is logged: {lines:?}"
+        );
+    }
+
+    /// The same model at the same precision, but the lane writes another space
+    /// (an external host that renamed it, or a native revision bump): the space
+    /// pin follows when nothing is stored in the old one.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn a_new_space_for_the_same_model_repoints_the_space_pin() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (store, settings) = pin_store(dir.path(), Some("google/embeddinggemma-2-vision"));
+        pin_vision_at(&store, 32, "vision-space-old");
+        let host = PinVision {
+            model_id: "google/embeddinggemma-2-vision",
+            partner: Some("google/embeddinggemma-2"),
+        };
+        let log = LogCapture::new();
+        log.with(|| pin_image_graph(&store, &settings, &PinText, &host))
+            .expect("the old space is inert");
+        assert_eq!(
+            store.meta_text("embedding_image_space").expect("pin"),
+            Some("vision-space".into())
+        );
+        assert_eq!(
+            store.meta_int("embedding_image_precision").expect("pin"),
+            Some(32),
+            "the precision pin was already the lane's"
+        );
+        let lines = log.lines();
+        assert!(
+            lines.iter().any(|line| {
+                line.contains("repointing the image pins")
+                    && line.contains("vision-space-old")
+                    && line.contains("vision-space)")
+            }),
+            "the repoint is logged: {lines:?}"
+        );
+    }
+
+    /// The same vision model at another precision with a vision row still
+    /// stored: the pins describe that row, so the import keeps them, warns once
+    /// per ingest call with the remedy that unifies the graph, and encodes the
+    /// new asset at the configured precision.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn a_new_precision_behind_a_vision_row_warns_and_keeps_the_pins() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir_all(&bundle).expect("bundle");
+        std::fs::write(bundle.join("chart.png"), [0x89, b'P', b'N', b'G']).expect("image");
+        let path = dir.path().join("mixed-precision-pins.db");
+        Store::init(&path, 3).expect("init");
+        let settings = Settings {
+            db_path: path.to_string_lossy().into_owned(),
+            embedding_dim: 3,
+            model_id: "google/embeddinggemma-2".into(),
+            mode: "omni".into(),
+            image_model_id: Some("google/embeddinggemma-2-vision".into()),
+            ..Settings::default()
+        };
+        let store = Store::open_writable(&settings).expect("store");
+        store
+            .write(
+                "CREATE (:Concept {id: 'notes/q3', type: 'note', title: 'Q3'})",
+                vec![],
+            )
+            .expect("concept");
+        pin_vision_at(&store, 16, "vision-space-old");
+        add_vision_row(&store, "imgv");
+        let pools = Pools::new();
+        pools.vision.preload(std::sync::Arc::new(PinVision {
+            model_id: "google/embeddinggemma-2-vision",
+            partner: Some("google/embeddinggemma-2"),
+        }));
+
+        let log = LogCapture::new();
+        assert_eq!(
+            log.with(|| ingest_concept_images(
+                &store,
+                &settings,
+                &PinText,
+                &pools,
+                "notes/q3",
+                "![sales chart](chart.png)",
+                Some(&bundle),
+                Some(&bundle),
+            ))
+            .expect("a precision-only change is not refused"),
+            1
+        );
+        let new_id = store
+            .list_images("notes/q3")
+            .expect("images")
+            .iter()
+            .filter_map(|row| row.get("id").and_then(|value| value.as_str()))
+            .find(|id| *id != "imgv")
+            .expect("the imported asset")
+            .to_string();
+        let (route, _, _, hash, vector) = asset_row(&store, &new_id);
+        assert_eq!(route, "vision-onnx", "the import stays on the vision route");
+        assert_eq!(
+            hash,
+            crate::image_ingest::vision_hash(
+                "google/embeddinggemma-2-vision",
+                "fp32",
+                &[0x89, b'P', b'N', b'G']
+            ),
+            "the new row is encoded at the configured precision"
+        );
+        assert_eq!(vector, vec![1.0; 3]);
+        // The pins still describe the row that is stored, not the lane that
+        // just encoded a new one.
+        assert_eq!(
+            store.meta_int("embedding_image_precision").expect("pin"),
+            Some(16)
+        );
+        assert_eq!(
+            store.meta_text("embedding_image_space").expect("pin"),
+            Some("vision-space-old".into())
+        );
+        let warnings: Vec<String> = log
+            .lines()
+            .into_iter()
+            .filter(|line| line.contains("reembed --images reembed"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "one warning per ingest call");
+        for mention in ["fp16", "fp32", "vision-space-old", "vision-space"] {
+            assert!(
+                warnings[0].contains(mention),
+                "{mention} is missing: {}",
+                warnings[0]
+            );
         }
     }
 

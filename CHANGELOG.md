@@ -109,6 +109,18 @@ changed, and stops re-encoding an image whose bytes never moved.
 
 ### Fixed
 
+- **A precision change of the same vision model left the image pins behind.**
+  `pin_image_graph` wrote `embedding_image_precision` and
+  `embedding_image_space` only when they were absent, so `image_precision`
+  fp32 -> fp16 (or `auto` landing differently on another device) kept the old
+  values while imports hashed and encoded rows at the new one — and a native
+  space string names its precision. The pins now follow the configured lane in
+  the same transaction when no `vision-onnx` row depends on them (logged at
+  info); with rows stored they are kept, because they describe those rows, and
+  ingest warns once per call with the pinned and configured precision and the
+  remedy `okf reembed --images reembed`, which re-encodes only the rows written
+  at another precision and re-pins precision and space. A precision-only change
+  is never refused, and the model-mismatch handling is unchanged.
 - **A stale image-model pin dead-ended every import.** A graph an older
   unpaired fallback pinned (`embedding_image_model` = the jina nano vision
   model, plus its precision, space and text partner) refused any later vision

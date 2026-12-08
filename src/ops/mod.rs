@@ -6545,11 +6545,23 @@ mod tests {
         space: Option<&str>,
         refuse: Option<Vec<u8>>,
     ) -> Arc<AtomicUsize> {
+        install_vision_at(router, partner, space, "fp32", refuse)
+    }
+
+    /// The same stub reporting another precision: an `image_precision` change,
+    /// or `auto` resolving differently on this device.
+    fn install_vision_at(
+        router: &Router,
+        partner: Option<&str>,
+        space: Option<&str>,
+        precision: &'static str,
+        refuse: Option<Vec<u8>>,
+    ) -> Arc<AtomicUsize> {
         let calls = Arc::new(AtomicUsize::new(0));
         router.pools.vision.preload(Arc::new(StubVision {
             partner: partner.map(str::to_string),
             space: space.map(str::to_string),
-            precision: "fp32",
+            precision,
             calls: Arc::clone(&calls),
             refuse,
         }));
@@ -8065,6 +8077,151 @@ mod tests {
                 .unwrap(),
             Some(engine_space("test/text-new"))
         );
+    }
+
+    /// A graph one vision model encoded at two precisions — the state a
+    /// precision change behind stored rows leaves behind. `strict` keeps every
+    /// vision row (a precision-only change does not invalidate them) and says
+    /// nothing about the mix; `images=reembed` re-encodes only the rows whose
+    /// hash names another precision, skips the rest, and re-pins precision and
+    /// space, after which `images=reembed` takes its fast path.
+    #[test]
+    fn reembed_unifies_a_graph_encoded_at_two_precisions() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = reembed_vision_router(dir.path(), 32, "omni");
+        let old_bytes = [0x89u8, b'P', b'N', b'G'];
+        let new_bytes = [1u8, 2, 3];
+        add_image_full(
+            &router,
+            "imgv-old",
+            "vision-onnx",
+            "a chart of sales",
+            "sales chart",
+            &crate::image_ingest::vision_hash(VISION_MODEL, "fp16", &old_bytes),
+            9.0,
+            &old_bytes,
+        );
+        add_image_full(
+            &router,
+            "imgv-new",
+            "vision-onnx",
+            "a chart of costs",
+            "costs chart",
+            &crate::image_ingest::vision_hash(VISION_MODEL, "fp32", &new_bytes),
+            7.0,
+            &new_bytes,
+        );
+        // The pins of the lane that encoded `imgv-old`.
+        pin_image(
+            &router,
+            VISION_MODEL,
+            16,
+            "test/text-new",
+            "vision-space-old",
+        );
+        let calls = install_vision_at(
+            &router,
+            Some("test/text-new"),
+            Some("vision-space-new"),
+            "fp32",
+            None,
+        );
+
+        // `strict` never re-encodes a vision row, and a precision-only change
+        // keeps them valid: a caption-only plan, with no refusal and no remedy
+        // naming the mixed precisions.
+        let strict = router
+            .call("reembed", &dry_run_params())
+            .expect("strict dry run");
+        assert_eq!(strict["images"]["plan"], "captions_only");
+        assert_eq!(strict["images"]["vision"], 2);
+        assert_eq!(strict["images"]["caption"], 0);
+        assert!(
+            strict["images"].get("reason").is_none(),
+            "strict does not refuse: {strict}"
+        );
+
+        // The `images=reembed` fast path is keyed on the pinned precision, so
+        // it is skipped: the lane did not encode every stored row.
+        let dry = router
+            .call("reembed", &reembed_params(true))
+            .expect("dry run");
+        assert_eq!(dry["images"]["plan"], "vision", "no fast path here");
+        assert_eq!(dry["images"]["vision"], 2);
+        assert_eq!(dry["images"]["vision_model"], VISION_MODEL);
+        assert_eq!(dry["images"]["paired"], Json::Bool(true));
+        assert_eq!(dry["images"]["vision_identity"], "resolved");
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            0,
+            "a dry run encodes nothing"
+        );
+
+        let report = router
+            .call("reembed", &reembed_params(false))
+            .expect("reembed");
+        assert_eq!(
+            report["reembedded"]["images_vision"], 1,
+            "only the fp16 row was re-encoded"
+        );
+        assert_eq!(
+            report["images"]["vision_skipped"], 1,
+            "the fp32 row already carries this lane's hash"
+        );
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+
+        let old = image_row(&router, "imgv-old");
+        assert_eq!(old.vector, stub_vision_vector(&old_bytes));
+        assert_eq!(
+            old.hash,
+            crate::image_ingest::vision_hash(VISION_MODEL, "fp32", &old_bytes)
+        );
+        let kept = image_row(&router, "imgv-new");
+        assert_eq!(
+            kept.vector,
+            vec![7.0; REEMBED_DIM as usize],
+            "a row this lane wrote was not encoded again"
+        );
+        assert_eq!(
+            kept.hash,
+            crate::image_ingest::vision_hash(VISION_MODEL, "fp32", &new_bytes)
+        );
+        // One precision and one space again.
+        assert_eq!(
+            router.store.meta_int("embedding_image_precision").unwrap(),
+            Some(32)
+        );
+        assert_eq!(
+            router.store.meta_text("embedding_image_space").unwrap(),
+            Some("vision-space-new".into())
+        );
+        assert_eq!(
+            router.store.meta_text("embedding_image_model").unwrap(),
+            Some(VISION_MODEL.into())
+        );
+        assert_eq!(
+            router
+                .store
+                .meta_text("embedding_image_text_partner")
+                .unwrap(),
+            Some("test/text-new".into())
+        );
+        assert_eq!(
+            report["pins_after"]["image"]["pinned_precision"], "fp32",
+            "the report shows the graph's pins are one precision again"
+        );
+
+        // Unified: `images=reembed` now takes the fast path, and `strict` is
+        // still a caption-only plan.
+        let after = router
+            .call("reembed", &reembed_params(true))
+            .expect("dry run after");
+        assert_eq!(after["images"]["plan"], "captions_only");
+        let after_strict = router
+            .call("reembed", &dry_run_params())
+            .expect("strict dry run after");
+        assert_eq!(after_strict["images"]["plan"], "captions_only");
+        assert_eq!(calls.load(Ordering::Acquire), 1, "nothing else was encoded");
     }
 
     /// A graph that ingests images on the caption route would move the

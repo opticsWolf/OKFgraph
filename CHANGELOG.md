@@ -109,6 +109,24 @@ changed, and stops re-encoding an image whose bytes never moved.
 
 ### Fixed
 
+- **A shared `okf-asset://` image failed the second document's import.**
+  `asset_id` gave every document that references one stored asset the same
+  `ImageAsset` id, while the caption route hashed a fallback caption naming
+  *that* document and the image's index — different per document. The first
+  import wrote the row; the second one computed another hash, deleted the row
+  (which another document still linked, so nothing was deleted) and then failed
+  `CREATE (i:ImageAsset ...)` with `Found duplicated primary key value logo`,
+  after the document's text had already committed. Each image is now written in
+  one transaction that upserts the row (`MERGE` on the id, every column set),
+  links this document to it and bumps `write_epoch` once, so a shared asset is
+  rewritten instead of refused whatever document imports it, the last import
+  wins its text, and a failure between the old delete and create can no longer
+  leave the image gone until the next import. The orphan unlink and its epoch
+  bump move in one transaction too. The fallback caption of a *shared* asset is
+  now the asset name alone (no document, no index), since the one row serves
+  every document that links it; path-based images keep the caption they had
+  (their id already names the document, and changing it would re-encode every
+  existing caption row).
 - **A precision change of the same vision model left the image pins behind.**
   `pin_image_graph` wrote `embedding_image_precision` and
   `embedding_image_space` only when they were absent, so `image_precision`

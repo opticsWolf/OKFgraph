@@ -1338,7 +1338,19 @@ impl Store {
     }
 
     pub fn delete_image_asset(&self, concept_id: &str, asset_id: &str) -> Result<()> {
-        self.write(
+        self.with_write_conn(|conn| Self::delete_image_asset_on(conn, concept_id, asset_id))
+    }
+
+    /// Unlink one concept from an asset, and drop the asset only when no other
+    /// concept still links it. The `*_on` form lets the caller do it in the
+    /// same transaction as the `write_epoch` bump it needs.
+    pub fn delete_image_asset_on(
+        conn: &Connection<'_>,
+        concept_id: &str,
+        asset_id: &str,
+    ) -> Result<()> {
+        Self::write_on(
+            conn,
             "MATCH (c:Concept {id: $cid})-[r:INCLUDES_ASSET]->(i:ImageAsset {id: $iid}) \
              DELETE r \
              WITH i OPTIONAL MATCH (i)<-[:INCLUDES_ASSET]-(other:Concept) \
@@ -1351,12 +1363,70 @@ impl Store {
     }
 
     pub fn link_image_asset(&self, concept_id: &str, asset_id: &str) -> Result<()> {
-        self.write(
+        self.with_write_conn(|conn| Self::link_image_asset_on(conn, concept_id, asset_id))
+    }
+
+    pub fn link_image_asset_on(
+        conn: &Connection<'_>,
+        concept_id: &str,
+        asset_id: &str,
+    ) -> Result<()> {
+        Self::write_on(
+            conn,
             "MATCH (c:Concept {id: $cid}), (i:ImageAsset {id: $iid}) \
              MERGE (c)-[:INCLUDES_ASSET]->(i)",
             vec![
                 ("cid", Value::String(concept_id.into())),
                 ("iid", Value::String(asset_id.into())),
+            ],
+        )
+    }
+
+    /// Write one image row whether or not it exists, on an open transaction.
+    ///
+    /// `MERGE` on the primary key is what makes a shared `okf-asset://` row
+    /// writable from a second document: `CREATE` refuses the id the first
+    /// document already wrote, and deleting first would leave every importing
+    /// document's link (and the row) missing between two auto-committed
+    /// statements. Ladybug accepts `SET i.embedding` while `image_omni_idx`
+    /// exists and reflects the new vector in the index, so no index dance is
+    /// needed here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_image_asset_on(
+        conn: &Connection<'_>,
+        id: &str,
+        file_name: &str,
+        mime_type: &str,
+        alt_text: &str,
+        caption: &str,
+        route: &str,
+        content_hash: &str,
+        data: &[u8],
+        vector: &[f32],
+    ) -> Result<()> {
+        Self::write_on(
+            conn,
+            "MERGE (i:ImageAsset {id: $id}) \
+             SET i.file_name = $file_name, i.mime_type = $mime_type, \
+             i.alt_text = $alt_text, i.caption = $caption, \
+             i.embed_route = $route, i.content_hash = $hash, \
+             i.data = $data, i.embedding = $embedding",
+            vec![
+                ("id", Value::String(id.into())),
+                ("file_name", Value::String(file_name.into())),
+                ("mime_type", Value::String(mime_type.into())),
+                ("alt_text", Value::String(alt_text.into())),
+                ("caption", Value::String(caption.into())),
+                ("route", Value::String(route.into())),
+                ("hash", Value::String(content_hash.into())),
+                ("data", Value::Blob(data.to_vec())),
+                (
+                    "embedding",
+                    Value::List(
+                        LogicalType::Float,
+                        vector.iter().copied().map(Value::Float).collect(),
+                    ),
+                ),
             ],
         )
     }

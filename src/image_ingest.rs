@@ -10,7 +10,8 @@ use crate::error::Result;
 use crate::settings::Settings;
 use crate::store::Store;
 use base64::Engine;
-use lbug::{LogicalType, Value};
+#[cfg(all(test, any(feature = "vision", feature = "external")))]
+use lbug::Value;
 #[cfg(any(feature = "vision", feature = "external"))]
 use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
@@ -31,6 +32,10 @@ const NAMESPACE: &str = "6f6b6661-0000-0000-0000-6f6b66617373";
 struct Extracted {
     asset_id: String,
     index: usize,
+    /// The id came from `okf-asset://`, so every document that references the
+    /// same asset writes one row: its fallback caption may not name this
+    /// document or the image's position in it.
+    shared: bool,
     alt_text: Option<String>,
     filename: String,
     mime_type: String,
@@ -474,16 +479,27 @@ fn load_bytes(
     None
 }
 
-fn fallback_caption(filename: &str, index: usize, concept_id: &str) -> String {
+fn fallback_caption(img: &Extracted, concept_id: &str) -> String {
+    let filename = if img.filename.is_empty() {
+        "image"
+    } else {
+        img.filename.as_str()
+    };
+    // An `okf-asset://` id is shared: one row holds the one caption every
+    // document that links it shows, so it names the asset alone. A document id
+    // and an image index would be wrong in all but one of them, and would also
+    // hash differently per document, so a second import would try to write the
+    // row the first one already created. A path-based id is minted per concept
+    // and can never be shared, so its caption keeps the context it always had
+    // (changing it would re-encode every existing caption row).
+    if img.shared {
+        return filename.to_string();
+    }
     let where_ = concept_id.split('/').rfind(|part| !part.is_empty());
     format!(
         "{} (image {} in {})",
-        if filename.is_empty() {
-            "image"
-        } else {
-            filename
-        },
-        index,
+        filename,
+        img.index,
         where_.unwrap_or(if concept_id.is_empty() {
             "document"
         } else {
@@ -516,6 +532,7 @@ fn extract_images(
             Extracted {
                 asset_id: asset_id(concept_id, index, &src),
                 index,
+                shared: okf_asset_id(&src).is_some(),
                 alt_text: if alt.is_empty() { None } else { Some(alt) },
                 mime_type: sniff_mime(data.as_deref(), &filename),
                 filename,
@@ -527,7 +544,7 @@ fn extract_images(
 }
 
 fn route_and_caption(img: &Extracted, mode: &str, concept_id: &str) -> (Route, String) {
-    let fallback = fallback_caption(&img.filename, img.index, concept_id);
+    let fallback = fallback_caption(img, concept_id);
     match mode {
         "optional" if img.alt_text.is_some() => (Route::Text, img.alt_text.clone().unwrap()),
         // The vector comes from the bytes, but the row still keeps a caption:
@@ -545,7 +562,7 @@ fn caption_route(img: &Extracted, concept_id: &str) -> (Route, String) {
     let caption = img
         .alt_text
         .clone()
-        .unwrap_or_else(|| fallback_caption(&img.filename, img.index, concept_id));
+        .unwrap_or_else(|| fallback_caption(img, concept_id));
     (Route::Text, caption)
 }
 
@@ -954,13 +971,6 @@ fn pin_image_graph(
     })
 }
 
-fn vector_value(vector: &[f32]) -> Value {
-    Value::List(
-        LogicalType::Float,
-        vector.iter().copied().map(Value::Float).collect(),
-    )
-}
-
 /// Ingest the images referenced by one concept. Returns the number of linked
 /// assets, matching Python's `stats["total"] - stats["skipped"]`.
 #[allow(clippy::too_many_arguments)]
@@ -1129,44 +1139,42 @@ pub fn ingest_concept_images(
     }
     for (asset_id, _) in store.image_asset_fingerprints_for_concept(concept_id)? {
         if !planned.contains(&asset_id) {
-            store.delete_image_asset(concept_id, &asset_id)?;
-            store.bump_write_epoch()?;
+            // The row is reference counted across documents, so the unlink and
+            // the epoch bump that announces it move together: a half-applied
+            // orphan leaves a row no document links.
+            store.with_write_tx(|conn| {
+                Store::delete_image_asset_on(conn, concept_id, &asset_id)?;
+                Store::bump_write_epoch_on(conn)
+            })?;
         }
     }
     for (img, route, caption, content_hash, embedding) in pending {
-        store.delete_image_asset(concept_id, &img.asset_id)?;
-        store.bump_write_epoch()?;
         let route_name = if route == Route::Text {
             "text"
         } else {
             "vision-onnx"
         };
-        store.write(
-            "MATCH (c:Concept {id: $cid}) CREATE (i:ImageAsset { \
-             id: $id, file_name: $file_name, mime_type: $mime_type, \
-             alt_text: $alt_text, caption: $caption, embed_route: $route, \
-             content_hash: $hash, data: $data, embedding: $embedding}) \
-             MERGE (c)-[:INCLUDES_ASSET]->(i)",
-            vec![
-                ("cid", Value::String(concept_id.into())),
-                ("id", Value::String(img.asset_id.clone())),
-                ("file_name", Value::String(img.filename.clone())),
-                ("mime_type", Value::String(img.mime_type.clone())),
-                (
-                    "alt_text",
-                    img.alt_text
-                        .as_ref()
-                        .map(|text| Value::String(text.clone()))
-                        .unwrap_or_else(|| Value::String(String::new())),
-                ),
-                ("caption", Value::String(caption)),
-                ("route", Value::String(route_name.into())),
-                ("hash", Value::String(content_hash)),
-                ("data", Value::Blob(img.data.clone().unwrap_or_default())),
-                ("embedding", vector_value(&embedding)),
-            ],
-        )?;
-        store.bump_write_epoch()?;
+        let alt_text = img.alt_text.as_deref().unwrap_or_default();
+        // One image is one transaction: an upsert writes the row whether or not
+        // it exists (a shared `okf-asset://` row is already there), links this
+        // document to it, and bumps `write_epoch` once. A failure rolls all
+        // three back instead of leaving the image gone until the next import.
+        store.with_write_tx(|conn| {
+            Store::upsert_image_asset_on(
+                conn,
+                &img.asset_id,
+                &img.filename,
+                &img.mime_type,
+                alt_text,
+                &caption,
+                route_name,
+                &content_hash,
+                img.data.as_deref().unwrap_or_default(),
+                &embedding,
+            )?;
+            Store::link_image_asset_on(conn, concept_id, &img.asset_id)?;
+            Store::bump_write_epoch_on(conn)
+        })?;
     }
     Ok((total - skip) as i64)
 }
@@ -1179,10 +1187,11 @@ mod tests {
 
     #[test]
     fn vision_rows_keep_a_caption_for_demotion() {
-        use super::{route_and_caption, Extracted, Route};
-        let img = |alt: Option<&str>| Extracted {
+        use super::{caption_route, route_and_caption, Extracted, Route};
+        let img = |alt: Option<&str>, shared: bool| Extracted {
             asset_id: "a".into(),
             index: 2,
+            shared,
             alt_text: alt.map(str::to_string),
             filename: "chart.png".into(),
             mime_type: "image/png".into(),
@@ -1190,13 +1199,22 @@ mod tests {
             remote: false,
         };
         // omni ignores alt text for the route, but the row keeps it as caption.
-        let (route, caption) = route_and_caption(&img(Some("sales chart")), "omni", "notes/q3");
+        let (route, caption) =
+            route_and_caption(&img(Some("sales chart"), false), "omni", "notes/q3");
         assert_eq!(route, Route::Vision);
         assert_eq!(caption, "sales chart");
         // No alt text: the same fallback the caption route would write.
-        let (route, caption) = route_and_caption(&img(None), "optional", "notes/q3");
+        let (route, caption) = route_and_caption(&img(None, false), "optional", "notes/q3");
         assert_eq!(route, Route::Vision);
         assert_eq!(caption, "chart.png (image 2 in q3)");
+        // A shared `okf-asset://` image names the asset alone: the row it
+        // writes holds one caption for every document that links it.
+        let (route, caption) = route_and_caption(&img(None, true), "optional", "notes/q3");
+        assert_eq!(route, Route::Vision);
+        assert_eq!(caption, "chart.png");
+        let (route, caption) = caption_route(&img(None, true), "notes/q3");
+        assert_eq!(route, Route::Text);
+        assert_eq!(caption, "chart.png");
     }
 
     #[test]
@@ -1822,6 +1840,484 @@ mod tests {
         assert_ne!(changed, hash);
         assert_eq!(caption, "sales chart");
         assert_eq!(vector, vec![5.0, 5.0, 5.0]);
+    }
+
+    /// A caption-route text lane that counts its encodes, and can answer one
+    /// caption with a two-float vector: `FLOAT[3]` refuses it, so the failure
+    /// lands in the row write and not in the encoder.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    struct SharedText {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        short: Option<&'static str>,
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    impl std::fmt::Debug for SharedText {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("SharedText").finish()
+        }
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    impl Embedder for SharedText {
+        fn encode(&self, text: &str, _task: Task) -> Result<Vec<f32>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if self.short == Some(text) {
+                return Ok(vec![2.0; 2]);
+            }
+            Ok(vec![2.0; 3])
+        }
+        fn encode_many(&self, texts: &[String], task: Task) -> Result<Vec<Vec<f32>>> {
+            texts.iter().map(|text| self.encode(text, task)).collect()
+        }
+        fn count_tokens(&self, text: &str) -> Result<usize> {
+            Ok(text.split_whitespace().count())
+        }
+        fn dim(&self) -> usize {
+            3
+        }
+        fn model_id(&self) -> &str {
+            "google/embeddinggemma-2"
+        }
+        fn used_cuda(&self) -> bool {
+            false
+        }
+        fn precision(&self) -> &str {
+            "fp32"
+        }
+        fn max_len(&self) -> usize {
+            512
+        }
+    }
+
+    /// A bundle whose `_assets` store holds the shared `logo` asset (and a
+    /// `chart` one for the partial-failure test). The bytes matter: a
+    /// data-less `okf-asset://` reference with no stored row is skipped, so
+    /// only a real asset reaches the caption route.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    fn shared_bundle(dir: &std::path::Path) -> std::path::PathBuf {
+        let bundle = dir.join("bundle");
+        std::fs::create_dir_all(bundle.join("_assets")).expect("asset store");
+        for name in ["logo.png", "chart.png"] {
+            std::fs::write(bundle.join("_assets").join(name), [0x89, b'P', b'N', b'G'])
+                .expect("image");
+        }
+        bundle
+    }
+
+    /// A caption-route store: `mode = text` keeps every image on the caption
+    /// route, and the search indexes are created as a real import creates them,
+    /// so the row writes are exercised with `image_omni_idx` in place.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    fn shared_store(dir: &std::path::Path) -> (Store, Settings) {
+        let (store, mut settings) = ingest_store(dir);
+        settings.mode = "text".into();
+        store.create_search_indexes().expect("indexes");
+        (store, settings)
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    fn create_concepts(store: &Store, ids: &[&str]) {
+        for id in ids {
+            store
+                .write(
+                    "CREATE (:Concept {id: $id, type: 'note', title: $id})",
+                    vec![("id", Value::String((*id).into()))],
+                )
+                .expect("concept");
+        }
+    }
+
+    /// `(id, caption)` of every asset linked from one concept.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    fn linked_captions(store: &Store, concept_id: &str) -> Vec<(String, String)> {
+        store
+            .query(
+                "MATCH (c:Concept {id: $cid})-[:INCLUDES_ASSET]->(i:ImageAsset) \
+                 RETURN i.id AS id, i.caption AS caption ORDER BY i.id",
+                vec![("cid", Value::String(concept_id.into()))],
+            )
+            .expect("links")
+            .into_iter()
+            .map(|row| {
+                let text = |name: &str| {
+                    row.get(name)
+                        .and_then(|value: &serde_json::Value| value.as_str())
+                        .unwrap_or_default()
+                        .to_string()
+                };
+                (text("id"), text("caption"))
+            })
+            .collect()
+    }
+
+    /// Assets no concept links: a failed write must not leave one behind.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    fn unlinked_assets(store: &Store) -> i64 {
+        store
+            .query(
+                "MATCH (i:ImageAsset) WHERE NOT (i)<-[:INCLUDES_ASSET]-() \
+                 RETURN count(i) AS n",
+                vec![],
+            )
+            .expect("orphans")
+            .first()
+            .and_then(|row| row.get("n"))
+            .and_then(|value: &serde_json::Value| value.as_i64())
+            .unwrap_or(-1)
+    }
+
+    /// The same `okf-asset://` image referenced by two documents with no alt
+    /// text: both imports write and link the one row. The second one used to
+    /// fail with a duplicate primary key (`Found duplicated primary key value
+    /// logo`), leaving the document without its image.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn a_shared_asset_imports_from_a_second_document() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = shared_bundle(dir.path());
+        let (store, settings) = shared_store(dir.path());
+        create_concepts(&store, &["notes/a", "notes/b"]);
+        let pools = Pools::new();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let engine = SharedText {
+            calls: std::sync::Arc::clone(&calls),
+            short: None,
+        };
+        let ingest = |concept: &str| {
+            ingest_concept_images(
+                &store,
+                &settings,
+                &engine,
+                &pools,
+                concept,
+                "![](okf-asset://logo)",
+                Some(&bundle),
+                Some(&bundle),
+            )
+            .expect("ingest")
+        };
+
+        assert_eq!(ingest("notes/a"), 1);
+        let (route, alt, caption, hash, _) = asset_row(&store, "logo");
+        assert_eq!(route, "text");
+        assert_eq!(alt, "");
+        // The asset alone: no document and no index, because one row serves
+        // every document that links it.
+        assert_eq!(caption, "logo");
+        // A vector this test wrote, so a re-encode would overwrite it.
+        store
+            .set_reembedded_image_vector("logo", &[7.0, 7.0, 7.0])
+            .expect("marker vector");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 1);
+
+        assert_eq!(ingest("notes/b"), 1);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Acquire),
+            2,
+            "the caption route encodes before it compares the hash"
+        );
+        assert_eq!(store.count_image_assets().expect("assets"), 1);
+        assert_eq!(asset_row(&store, "logo").3, hash, "the row keeps its hash");
+        assert_eq!(
+            asset_row(&store, "logo").4,
+            vec![7.0, 7.0, 7.0],
+            "a matching hash keeps the vector"
+        );
+        assert_eq!(
+            linked_captions(&store, "notes/a"),
+            vec![("logo".to_string(), "logo".to_string())]
+        );
+        assert_eq!(
+            linked_captions(&store, "notes/b"),
+            vec![("logo".to_string(), "logo".to_string())]
+        );
+    }
+
+    /// Two documents, one shared asset, different alt text: the second import
+    /// rewrites the one row (last import wins) instead of failing on the id the
+    /// first one wrote, and neither document loses its link.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn a_shared_asset_takes_the_last_imports_caption() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = shared_bundle(dir.path());
+        let (store, settings) = shared_store(dir.path());
+        create_concepts(&store, &["notes/a", "notes/b"]);
+        let pools = Pools::new();
+        let engine = IngestText;
+        let ingest = |concept: &str, body: &str| {
+            ingest_concept_images(
+                &store,
+                &settings,
+                &engine,
+                &pools,
+                concept,
+                body,
+                Some(&bundle),
+                Some(&bundle),
+            )
+        };
+
+        assert_eq!(
+            ingest("notes/a", "![company logo](okf-asset://logo)").expect("first document"),
+            1
+        );
+        assert_eq!(
+            ingest("notes/b", "![our logo](okf-asset://logo)").expect("the shared asset"),
+            1
+        );
+        assert_eq!(store.count_image_assets().expect("assets"), 1);
+        let (route, alt, caption, _, _) = asset_row(&store, "logo");
+        assert_eq!(route, "text");
+        assert_eq!(alt, "our logo");
+        assert_eq!(caption, "our logo", "the last import wins");
+        assert_eq!(
+            linked_captions(&store, "notes/a"),
+            vec![("logo".to_string(), "our logo".to_string())]
+        );
+        assert_eq!(
+            linked_captions(&store, "notes/b"),
+            vec![("logo".to_string(), "our logo".to_string())]
+        );
+        assert_eq!(unlinked_assets(&store), 0);
+    }
+
+    /// Re-importing the first document after the second one linked the shared
+    /// asset: the row is rewritten with the first document's new caption, and
+    /// both links survive.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn a_shared_asset_reimports_after_another_document_linked_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = shared_bundle(dir.path());
+        let (store, settings) = shared_store(dir.path());
+        create_concepts(&store, &["notes/a", "notes/b"]);
+        let pools = Pools::new();
+        let engine = IngestText;
+        let ingest = |concept: &str, body: &str| {
+            ingest_concept_images(
+                &store,
+                &settings,
+                &engine,
+                &pools,
+                concept,
+                body,
+                Some(&bundle),
+                Some(&bundle),
+            )
+        };
+
+        ingest("notes/a", "![company logo](okf-asset://logo)").expect("first document");
+        ingest("notes/b", "![our logo](okf-asset://logo)").expect("second document");
+        assert_eq!(asset_row(&store, "logo").2, "our logo");
+
+        assert_eq!(
+            ingest("notes/a", "![the company logo](okf-asset://logo)")
+                .expect("the re-import that used to fail"),
+            1
+        );
+        assert_eq!(store.count_image_assets().expect("assets"), 1);
+        let (_, alt, caption, _, _) = asset_row(&store, "logo");
+        assert_eq!(alt, "the company logo");
+        assert_eq!(caption, "the company logo");
+        assert_eq!(
+            linked_captions(&store, "notes/a"),
+            vec![("logo".to_string(), "the company logo".to_string())]
+        );
+        assert_eq!(
+            linked_captions(&store, "notes/b"),
+            vec![("logo".to_string(), "the company logo".to_string())]
+        );
+        assert_eq!(unlinked_assets(&store), 0);
+    }
+
+    /// A shared row is reference counted: it outlives the document that stops
+    /// referencing it, and goes only when the last link does.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn a_shared_asset_outlives_the_first_document_that_drops_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = shared_bundle(dir.path());
+        let (store, settings) = shared_store(dir.path());
+        create_concepts(&store, &["notes/a", "notes/b"]);
+        let pools = Pools::new();
+        let engine = IngestText;
+        let ingest = |concept: &str, body: &str| {
+            ingest_concept_images(
+                &store,
+                &settings,
+                &engine,
+                &pools,
+                concept,
+                body,
+                Some(&bundle),
+                Some(&bundle),
+            )
+            .expect("ingest")
+        };
+
+        ingest("notes/a", "![](okf-asset://logo)");
+        ingest("notes/b", "![](okf-asset://logo)");
+
+        // A drops the image: B still links the row, so it stays.
+        assert_eq!(ingest("notes/a", "no images here"), 0);
+        assert!(linked_captions(&store, "notes/a").is_empty());
+        assert_eq!(
+            linked_captions(&store, "notes/b"),
+            vec![("logo".to_string(), "logo".to_string())]
+        );
+        assert_eq!(store.count_image_assets().expect("assets"), 1);
+
+        // B drops it too: the row goes with the last link.
+        assert_eq!(ingest("notes/b", "no images here"), 0);
+        assert_eq!(store.count_image_assets().expect("assets"), 0);
+        assert_eq!(unlinked_assets(&store), 0);
+    }
+
+    /// A row write that fails inside its transaction rolls back whole: the
+    /// earlier images of the import stay committed, the failing asset keeps the
+    /// row and the link it had, and nothing is left orphaned. The next import
+    /// with a working lane completes the same work.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn a_failed_shared_asset_write_rolls_back_and_the_next_import_completes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = shared_bundle(dir.path());
+        let (store, settings) = shared_store(dir.path());
+        create_concepts(&store, &["notes/a", "notes/b"]);
+        let pools = Pools::new();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ingest = |engine: &dyn Embedder, concept: &str, body: &str| {
+            ingest_concept_images(
+                &store,
+                &settings,
+                engine,
+                &pools,
+                concept,
+                body,
+                Some(&bundle),
+                Some(&bundle),
+            )
+        };
+
+        // The second document gives `chart` the row and the link it keeps.
+        let good = SharedText {
+            calls: std::sync::Arc::clone(&calls),
+            short: None,
+        };
+        ingest(&good, "notes/b", "![](okf-asset://chart)").expect("the chart row");
+        let (_, _, chart_caption, chart_hash, chart_vector) = asset_row(&store, "chart");
+        assert_eq!(chart_caption, "chart");
+        let epoch_before = store.meta_int("write_epoch").expect("epoch").unwrap_or(0);
+
+        // The first document wants two images: `logo` is new and commits, then
+        // `chart`'s row write is refused by the vector's width.
+        let broken = SharedText {
+            calls: std::sync::Arc::clone(&calls),
+            short: Some("broken"),
+        };
+        let err = ingest(
+            &broken,
+            "notes/a",
+            "![](okf-asset://logo)\n\n![broken](okf-asset://chart)",
+        )
+        .expect_err("the short vector fails the write");
+        assert!(err.message.contains("ARRAY"), "{}", err.message);
+
+        // The earlier image of that import is committed and linked.
+        assert_eq!(
+            linked_captions(&store, "notes/a"),
+            vec![("logo".to_string(), "logo".to_string())]
+        );
+        // The failed row write rolled back: `chart` is exactly as it was, and
+        // still linked to its document only.
+        let (_, alt, caption, hash, vector) = asset_row(&store, "chart");
+        assert_eq!(alt, "");
+        assert_eq!(caption, chart_caption);
+        assert_eq!(hash, chart_hash);
+        assert_eq!(vector, chart_vector);
+        assert_eq!(
+            linked_captions(&store, "notes/b"),
+            vec![("chart".to_string(), "chart".to_string())]
+        );
+        assert_eq!(
+            unlinked_assets(&store),
+            0,
+            "a rolled back write leaves no row and no dangling link"
+        );
+
+        // The same import with a working lane completes: each asset once, the
+        // links as the documents ask for them, and the epoch only forwards.
+        let epoch_after_failure = store.meta_int("write_epoch").expect("epoch").unwrap_or(0);
+        assert!(
+            epoch_after_failure > epoch_before,
+            "the logo write committed"
+        );
+        ingest(
+            &good,
+            "notes/a",
+            "![](okf-asset://logo)\n\n![broken](okf-asset://chart)",
+        )
+        .expect("the retry");
+        let epoch_after = store.meta_int("write_epoch").expect("epoch").unwrap_or(0);
+        assert!(epoch_after > epoch_after_failure);
+        assert_eq!(store.count_image_assets().expect("assets"), 2);
+        assert_eq!(
+            linked_captions(&store, "notes/a"),
+            vec![
+                ("chart".to_string(), "broken".to_string()),
+                ("logo".to_string(), "logo".to_string())
+            ]
+        );
+        assert_eq!(
+            linked_captions(&store, "notes/b"),
+            vec![("chart".to_string(), "broken".to_string())]
+        );
+        assert_eq!(unlinked_assets(&store), 0);
+    }
+
+    /// A path-based image keeps the fallback caption it always had: its id
+    /// names the document, so the row is never shared and the document and the
+    /// index in the caption cost nothing.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn a_path_image_keeps_the_document_in_its_fallback_caption() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = shared_bundle(dir.path());
+        std::fs::write(bundle.join("chart.png"), [0x89, b'P', b'N', b'G']).expect("image");
+        let (store, settings) = shared_store(dir.path());
+        create_concepts(&store, &["notes/a"]);
+        let pools = Pools::new();
+        assert_eq!(
+            ingest_concept_images(
+                &store,
+                &settings,
+                &IngestText,
+                &pools,
+                "notes/a",
+                "![](chart.png)",
+                Some(&bundle),
+                Some(&bundle),
+            )
+            .expect("ingest"),
+            1
+        );
+        let images = store.list_images("notes/a").expect("images");
+        let id = images[0]
+            .get("id")
+            .and_then(|value| value.as_str())
+            .expect("asset id")
+            .to_string();
+        assert!(
+            id.starts_with("img_"),
+            "a path-based id, not a shared okf-asset one: {id}"
+        );
+        assert_eq!(
+            asset_row(&store, &id).2,
+            "chart.png (image 1 in a)",
+            "the document and the index stay in a path-based caption"
+        );
     }
 
     /// A text model the registry pairs with no vision model: the implicit lane

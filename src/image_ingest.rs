@@ -626,14 +626,32 @@ pub(crate) fn precision_code(precision: &str) -> i64 {
 }
 
 /// The label of an `embedding_image_precision` code: the pins store the number,
-/// the log lines that report a precision change name both lanes in words.
+/// the log line that reports a precision change and the `images=strict` report
+/// name both lanes in words.
 #[cfg(any(feature = "vision", feature = "external"))]
-fn precision_label(code: i64) -> String {
+pub(crate) fn precision_label(code: i64) -> String {
     match code {
         8 => "int8".into(),
         16 => "fp16".into(),
         32 => "fp32".into(),
         other => other.to_string(),
+    }
+}
+
+/// The way out of a graph whose vision rows may sit at two encodings, as one
+/// clause the ingest warning and the `images=strict` report share, so the two
+/// cannot promise different remedies.
+///
+/// `images=reembed` refuses a lane that names no text partner, so such a lane
+/// is offered the paired-lane route and `images=demote` instead of a command
+/// that would refuse it — the same rule the model refusal follows.
+pub(crate) fn mixed_encoding_remedy(paired: bool) -> &'static str {
+    if paired {
+        "`okf reembed --images reembed` re-encodes the ones that differ and re-pins"
+    } else {
+        "`okf reembed --images reembed` refuses this lane, which names no text partner: \
+         configure a vision model paired with the graph's text model and run it, or move the \
+         rows to captions with `okf reembed --images demote`"
     }
 }
 
@@ -911,20 +929,14 @@ fn pin_image_graph(
                 // policies that can run from this state. `images=reembed`
                 // refuses a lane with no text partner, so it is named only for
                 // a lane that has one.
-                let remedy = if paired {
-                    "re-encode them and re-pin the graph with `okf reembed --images reembed`"
-                } else {
-                    "`okf reembed --images reembed` refuses this lane, which names no text \
-                     partner: configure a vision model paired with the graph's text model and \
-                     run it, or move the rows to captions with `okf reembed --images demote`"
-                };
                 tracing::warn!(
                     "image ingestion: graph is pinned to '{}' at {pinned_label} (space {}), but \
                      this lane now encodes at {configured_label} (space {}); the {vision_rows} \
-                     stored vision row(s) keep the pinned encoding, so {remedy}",
+                     stored vision row(s) keep the pinned encoding, so {}",
                     pins.model,
                     pinned_space.as_deref().unwrap_or("(unnamed)"),
-                    pins.space.as_deref().unwrap_or("(unnamed)")
+                    pins.space.as_deref().unwrap_or("(unnamed)"),
+                    mixed_encoding_remedy(paired)
                 );
             }
         }

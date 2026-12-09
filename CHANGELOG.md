@@ -121,6 +121,21 @@ changed, and stops re-encoding an image whose bytes never moved.
   remedy `okf reembed --images reembed`, which re-encodes only the rows written
   at another precision and re-pins precision and space. A precision-only change
   is never refused, and the model-mismatch handling is unchanged.
+- **A strict reembed said nothing about a graph at two vision encodings.** With
+  the precision and space pins describing the rows already stored and the
+  configured lane encoding new ones at another precision or space, the default
+  `strict` policy planned `captions_only` and reported nothing, so a user
+  running a plain `okf reembed` never learned that `images=reembed` makes the
+  rows uniform. The `images` block now carries `vision_encoding` —
+  `pinned_precision`, `configured_precision`, `pinned_space`,
+  `configured_space`, or `"deferred"` when only an open lane could name them
+  (`image_precision=auto`, an external host), resolved from settings and the
+  registry without opening a session or reading `data` — and a `note` naming
+  the remedy: `okf reembed --images reembed` for a lane paired with the graph's
+  text model, otherwise a paired lane or `okf reembed --images demote`. How
+  many rows sit at each encoding is not knowable (hashes are opaque), so the
+  note says "may be", never a count. Strict still never re-encodes a vision
+  row, and a dry run reports the same block as a real run.
 - **A stale image-model pin dead-ended every import.** A graph an older
   unpaired fallback pinned (`embedding_image_model` = the jina nano vision
   model, plus its precision, space and text partner) refused any later vision

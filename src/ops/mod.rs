@@ -9171,4 +9171,273 @@ mod tests {
             .collect();
         assert_eq!(sizes, vec![4, 0], "octet_length sizes a blob");
     }
+
+    /// The router copy of `pin_info` — what the MCP and CLI surfaces return —
+    /// lists an image mismatch only while a vision row depends on the pin: with
+    /// none, the leftover pin is inert and both lists stay empty.
+    #[test]
+    fn pin_info_reports_no_image_mismatch_without_a_vision_row() {
+        for mode in ["omni", "text"] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let router = reembed_router_mode(dir.path(), "test/text-new", 32, mode);
+            pin_image(
+                &router,
+                "acme/vision-old",
+                16,
+                "test/text-old",
+                "acme-space-old",
+            );
+            let info = router.pin_info().expect("pin info");
+            assert_eq!(
+                info["image"]["pinned_model"], "acme/vision-old",
+                "{mode}: the pin stays readable"
+            );
+            assert_eq!(
+                info["image_mismatch"],
+                Json::Array(Vec::new()),
+                "{mode}: no vision row gives the pin nothing to enforce"
+            );
+            assert_eq!(info["mismatch"], Json::Array(Vec::new()), "{mode}");
+
+            add_image_full(
+                &router,
+                "imgv",
+                "vision-onnx",
+                "a chart of sales",
+                "sales chart",
+                "hash-old",
+                9.0,
+                &[0x89, b'P', b'N', b'G'],
+            );
+            let info = router.pin_info().expect("pin info");
+            assert_eq!(
+                info["image_mismatch"],
+                serde_json::json!(["model_id"]),
+                "{mode}: the row holds a vector from the pin"
+            );
+            assert_eq!(
+                info["mismatch"],
+                serde_json::json!(["image_model_id"]),
+                "{mode}: the router copies the image mismatch into its list"
+            );
+        }
+    }
+
+    /// A graph whose vision lane is an external host, for `images=reembed`. No
+    /// host is preloaded and the configured address is unreachable, so anything
+    /// that opened the lane would fail instead of quietly passing.
+    fn reembed_external_router(dir: &Path) -> Router {
+        let settings = Settings {
+            db_path: dir.join("graph.db").to_string_lossy().into_owned(),
+            embedding_dim: REEMBED_DIM,
+            model_id: "test/text-new".into(),
+            batch_size: 32,
+            mode: "omni".into(),
+            image_backend: "external".into(),
+            image_endpoint_url: "http://127.0.0.1:9".into(),
+            ..Settings::default()
+        };
+        let router = Router::open(&settings).expect("router");
+        router.preload_embedder(Arc::new(StubTextEngine {
+            model_id: "test/text-new".into(),
+            space: Some(engine_space("test/text-new")),
+        }));
+        router
+    }
+
+    /// `images=reembed` with an external vision host, in the order a run meets
+    /// it: a host names itself only over HTTP, so a dry run reports the
+    /// identity as `deferred` and loads nothing, and the real run that follows
+    /// re-encodes the rows with the host and pins what the host declares —
+    /// never what the settings guessed.
+    #[test]
+    fn reembed_vision_defers_an_external_host_then_follows_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = reembed_external_router(dir.path());
+        let data = vec![0x89u8, b'P', b'N', b'G'];
+        add_image_full(
+            &router,
+            "imgv",
+            "vision-onnx",
+            "a chart of sales",
+            "sales chart",
+            "hash-old",
+            9.0,
+            &data,
+        );
+        pin_image(
+            &router,
+            "acme/vision-old",
+            32,
+            "test/text-new",
+            "acme-space-old",
+        );
+
+        // A dry run first: the host is unreachable and nothing is preloaded, so
+        // opening the lane would fail — and a dry run must not open it anyway.
+        let dry = router
+            .call("reembed", &reembed_params(true))
+            .expect("dry run");
+        assert_eq!(dry["images"]["plan"], "vision");
+        assert_eq!(dry["images"]["vision"], 1);
+        assert_eq!(dry["images"]["vision_missing_blob"], 0);
+        assert_eq!(
+            dry["images"]["vision_model"],
+            Json::Null,
+            "only an open host names its model"
+        );
+        assert_eq!(
+            dry["images"]["paired"],
+            Json::Null,
+            "the partner is the host's to declare"
+        );
+        assert_eq!(dry["images"]["vision_identity"], "deferred");
+        assert!(
+            !router.pools.vision.is_loaded(),
+            "a dry run never opens the vision lane"
+        );
+        assert_eq!(
+            image_row(&router, "imgv").vector,
+            vec![9.0; REEMBED_DIM as usize],
+            "a dry run plans only"
+        );
+        assert_eq!(
+            router.store.meta_text("embedding_image_model").unwrap(),
+            Some("acme/vision-old".into()),
+            "a dry run writes no pin"
+        );
+
+        // The host the dry run could not see: it names this graph's text model
+        // as its partner and a space of its own.
+        let calls = install_vision_at(
+            &router,
+            Some("test/text-new"),
+            Some("acme-vision-space"),
+            "fp16",
+            None,
+        );
+        let report = router
+            .call("reembed", &reembed_params(false))
+            .expect("reembed");
+        assert_eq!(report["images"]["plan"], "vision");
+        assert_eq!(report["reembedded"]["images_vision"], 1);
+        assert_eq!(calls.load(Ordering::Acquire), 1, "the host encoded the row");
+        let row = image_row(&router, "imgv");
+        assert_eq!(row.route, "vision-onnx");
+        assert_eq!(
+            row.vector,
+            stub_vision_vector(&data),
+            "the host's marker vector is what the graph holds"
+        );
+        assert_eq!(
+            row.hash,
+            crate::image_ingest::vision_hash(VISION_MODEL, "fp16", &data),
+            "the hash names the host's model and precision"
+        );
+        // Pin after pin, the group names the host: its model (not the one the
+        // settings would have defaulted to), the precision it reports, the
+        // space it serves and the partner it declared.
+        assert_eq!(
+            router.store.meta_text("embedding_image_model").unwrap(),
+            Some(VISION_MODEL.into())
+        );
+        assert_eq!(
+            router.store.meta_int("embedding_image_precision").unwrap(),
+            Some(16)
+        );
+        assert_eq!(
+            router.store.meta_text("embedding_image_space").unwrap(),
+            Some("acme-vision-space".into())
+        );
+        assert_eq!(
+            router
+                .store
+                .meta_text("embedding_image_text_partner")
+                .unwrap(),
+            Some("test/text-new".into())
+        );
+        assert_eq!(
+            router
+                .store
+                .meta_text("embedding_image_text_space")
+                .unwrap(),
+            Some(engine_space("test/text-new"))
+        );
+    }
+
+    /// An external host that declares another text model answers no query this
+    /// graph asks: the plan refuses and names the partner, and a real run
+    /// writes neither a row nor a pin.
+    #[test]
+    fn reembed_vision_refuses_an_external_host_declaring_another_partner() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = reembed_external_router(dir.path());
+        add_image_full(
+            &router,
+            "imgv",
+            "vision-onnx",
+            "a chart of sales",
+            "sales chart",
+            "hash-old",
+            9.0,
+            &[0x89, b'P', b'N', b'G'],
+        );
+        pin_image(
+            &router,
+            "acme/vision-old",
+            32,
+            "test/text-new",
+            "acme-space-old",
+        );
+        let (before_vector, before_hash) = image_state(&router, "imgv");
+        let calls = install_vision(
+            &router,
+            Some("test/text-other"),
+            Some("acme-vision-space"),
+            None,
+        );
+
+        let dry = router
+            .call("reembed", &reembed_params(true))
+            .expect("dry run");
+        assert_eq!(dry["images"]["plan"], "refuse");
+        let reason = dry["images"]["reason"].as_str().expect("reason");
+        assert!(reason.contains("test/text-other"), "{reason}");
+        assert!(reason.contains("test/text-new"), "{reason}");
+
+        let err = router
+            .call("reembed", &reembed_params(false))
+            .expect_err("a foreign partner is refused");
+        assert_eq!(err.code, "IMAGE_PIN_MISMATCH");
+        assert!(err.message.contains("test/text-other"), "{}", err.message);
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            0,
+            "a refused lane encodes nothing"
+        );
+        assert_eq!(
+            image_state(&router, "imgv"),
+            (before_vector, before_hash),
+            "the row keeps its vector and hash"
+        );
+        assert_eq!(
+            router.store.meta_text("embedding_image_model").unwrap(),
+            Some("acme/vision-old".into())
+        );
+        assert_eq!(
+            router.store.meta_int("embedding_image_precision").unwrap(),
+            Some(32)
+        );
+        assert_eq!(
+            router.store.meta_text("embedding_image_space").unwrap(),
+            Some("acme-space-old".into())
+        );
+        assert_eq!(
+            router
+                .store
+                .meta_text("embedding_image_text_partner")
+                .unwrap(),
+            Some("test/text-new".into())
+        );
+    }
 }

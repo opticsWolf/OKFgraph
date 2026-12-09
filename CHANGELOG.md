@@ -127,6 +127,16 @@ changed, and stops re-encoding an image whose bytes never moved.
   every document that links it; path-based images keep the caption they had
   (their id already names the document, and changing it would re-encode every
   existing caption row).
+- **`pin_info` reported an image-model mismatch nothing depended on.** A graph
+  whose vision rows are all gone, or one that ingests with `mode=text`, kept
+  `embedding_image_model` and reported it as a mismatch even though no stored
+  vector reads the pin: ingest replaces a pin like that on the next vision
+  import, and the reembed planner ignores it with no vision row. `pin_info`
+  now names the image mismatch only while at least one `vision-onnx` row
+  exists, asked as a `LIMIT 1` existence probe rather than a count (the
+  `embed_route` column has no index, so the scan stops at the first match);
+  the `mismatch` list the op surfaces follows it. The pinned values stay in
+  the `image` block either way, so a reader still sees what the graph holds.
 - **A precision change of the same vision model left the image pins behind.**
   `pin_image_graph` wrote `embedding_image_precision` and
   `embedding_image_space` only when they were absent, so `image_precision`

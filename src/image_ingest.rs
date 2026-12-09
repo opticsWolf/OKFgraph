@@ -2710,8 +2710,9 @@ mod tests {
             .expect("concept");
         // Nothing preloaded: opening the lane would need the ONNX weights.
         let pools = Pools::new();
+        let log = LogCapture::new();
         assert_eq!(
-            ingest_concept_images(
+            log.with(|| ingest_concept_images(
                 &store,
                 &settings,
                 &TextLane(text_model),
@@ -2720,10 +2721,28 @@ mod tests {
                 "![sales chart](chart.png)",
                 Some(&bundle),
                 Some(&bundle),
-            )
+            ))
             .expect("caption ingest"),
             1
         );
+        // The user has to be able to tell this fallback from a silent one:
+        // `with_default` records only on this thread, and the warning is
+        // emitted there, in the branch that decides the lane.
+        let lines = log.lines();
+        let warning = lines
+            .iter()
+            .find(|line| line.contains("using captions"))
+            .unwrap_or_else(|| panic!("the implicit-lane warning is logged: {lines:?}"));
+        for mention in [
+            "jina-v5-omni-nano-retrieval-vision",
+            text_model,
+            "using captions",
+        ] {
+            assert!(
+                warning.contains(mention),
+                "{mention} is named in: {warning}"
+            );
+        }
         assert!(
             !pools.vision.is_loaded(),
             "the implicit fallback is decided before the lane is opened"

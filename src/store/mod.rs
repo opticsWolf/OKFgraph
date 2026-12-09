@@ -2234,7 +2234,22 @@ impl Store {
             Some(other) => Some(other.to_string()),
             None => None,
         };
-        let image_mismatch = if pinned_image_model.is_some()
+        // Image pins constrain the graph only while a vision row holds a vector
+        // from them: ingest replaces a pin nothing depends on, and the reembed
+        // planner ignores them with no vision row. So a leftover pin — every
+        // vision row deleted, or a graph that ingests with mode=text — reports
+        // no mismatch, while the pinned values stay readable in `image`.
+        // `embed_route` carries no index, so ask for one id instead of a count:
+        // the scan stops at the first match.
+        let vision_rows = self
+            .scalar(
+                "MATCH (i:ImageAsset) WHERE i.embed_route = 'vision-onnx' \
+                 RETURN i.id AS id LIMIT 1",
+                vec![],
+            )?
+            .is_some();
+        let image_mismatch = if vision_rows
+            && pinned_image_model.is_some()
             && pinned_image_model.as_deref() != Some(configured_image_model.as_str())
         {
             vec!["model_id"]
@@ -2922,5 +2937,98 @@ mod tests {
         let store = Store::open(&settings).expect("open");
         assert_eq!(store.schema_version().expect("version"), 10);
         assert!(store.get_by_id("alpha").expect("get").is_some());
+    }
+
+    /// A graph whose image pins name a lane the settings no longer do, with no
+    /// vision row behind them: nothing reads the pins, so `pin_info` reports no
+    /// image mismatch and an import replaces them instead. The pinned values
+    /// stay in the `image` block for a reader. `mode=text` is the same graph
+    /// after a caption-only ingest: the pin is older still, and just as inert.
+    #[test]
+    fn pin_info_ignores_image_pins_no_vision_row_uses() {
+        for mode in ["omni", "text"] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = dir.path().join(format!("leftover-{mode}.db"));
+            Store::init(&path, 3).expect("init");
+            let settings = Settings::default()
+                .with("db_path", Json::String(path.to_string_lossy().into_owned()))
+                .and_then(|settings| {
+                    settings.with("image_model_id", Json::String("test/vision-new".into()))
+                })
+                .and_then(|settings| settings.with("mode", Json::String(mode.into())))
+                .expect("settings");
+            let store = Store::open_writable(&settings).expect("open");
+            store
+                .set_meta_text("embedding_image_model", "test/vision-old")
+                .expect("model pin");
+            store
+                .set_meta_int("embedding_image_precision", 16)
+                .expect("precision pin");
+            store
+                .set_meta_text("embedding_image_space", "vision-space-old")
+                .expect("space pin");
+
+            let info = store.pin_info().expect("pin info");
+            assert_eq!(
+                info["image"]["pinned_model"], "test/vision-old",
+                "{mode}: the pin stays readable"
+            );
+            assert_eq!(
+                info["image"]["configured_model"], "test/vision-new",
+                "{mode}: the configured lane is reported"
+            );
+            assert_eq!(
+                info["image_mismatch"],
+                Json::Array(Vec::new()),
+                "{mode}: no vision row gives the pin nothing to enforce"
+            );
+            assert_eq!(
+                info["mismatch"],
+                Json::Array(Vec::new()),
+                "{mode}: the text pins still match"
+            );
+        }
+    }
+
+    /// The same leftover pin once one `vision-onnx` row holds a vector from it:
+    /// the pin describes a stored vector, so the mismatch is reported as
+    /// before — and a pin the configured lane owns is no mismatch, which is the
+    /// other half of the gate.
+    #[test]
+    fn pin_info_reports_an_image_mismatch_a_vision_row_uses() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("vision-rows.db");
+        Store::init(&path, 3).expect("init");
+        let settings = Settings::default()
+            .with("db_path", Json::String(path.to_string_lossy().into_owned()))
+            .and_then(|settings| {
+                settings.with("image_model_id", Json::String("test/vision-new".into()))
+            })
+            .expect("settings");
+        let store = Store::open_writable(&settings).expect("open");
+        store
+            .write(
+                "CREATE (:ImageAsset {id: 'imgv', embed_route: 'vision-onnx', \
+                 content_hash: 'hash-v'})",
+                vec![],
+            )
+            .expect("vision row");
+        store
+            .set_meta_text("embedding_image_model", "test/vision-old")
+            .expect("model pin");
+
+        let info = store.pin_info().expect("pin info");
+        assert_eq!(info["image_mismatch"], serde_json::json!(["model_id"]));
+        assert_eq!(info["mismatch"], serde_json::json!(["image_model_id"]));
+
+        store
+            .set_meta_text("embedding_image_model", "test/vision-new")
+            .expect("model pin");
+        let info = store.pin_info().expect("pin info");
+        assert_eq!(
+            info["image_mismatch"],
+            Json::Array(Vec::new()),
+            "the configured lane owns the pin the row depends on"
+        );
     }
 }

@@ -334,6 +334,33 @@ impl Store {
         Ok(first.and_then(|values| values.into_iter().next().map(value_to_json)))
     }
 
+    /// Read every row on an open connection, the multi-row form of
+    /// [`Store::scalar_on`]: a `with_write_tx` closure reads through this, never
+    /// through `query`, which would re-enter the shared mutex and deadlock.
+    fn rows_on(
+        conn: &Connection<'_>,
+        sql: &str,
+        params: Vec<(&str, Value)>,
+    ) -> Result<Vec<Map<String, Json>>> {
+        let mut result = if params.is_empty() {
+            conn.query(sql).map_err(map_lbug)?
+        } else {
+            let mut stmt = conn.prepare(sql).map_err(map_lbug)?;
+            conn.execute(&mut stmt, params).map_err(map_lbug)?
+        };
+        let columns = result.get_column_names();
+        let mut rows = Vec::new();
+        for values in result.by_ref() {
+            let values = values.map_err(lbug::Error::from).map_err(map_lbug)?;
+            let mut row = Map::new();
+            for (name, value) in columns.iter().zip(values) {
+                row.insert(name.clone(), value_to_json(value));
+            }
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+
     /// Run `f` inside one explicit write transaction.
     ///
     /// Ladybug auto-commits each statement outside `BEGIN`/`COMMIT`, which is
@@ -935,25 +962,7 @@ impl Store {
 
     /// Query rows as JSON objects with stable column names.
     pub fn query(&self, sql: &str, params: Vec<(&str, Value)>) -> Result<Vec<Map<String, Json>>> {
-        self.with_conn(|conn| {
-            let mut result = if params.is_empty() {
-                conn.query(sql).map_err(map_lbug)?
-            } else {
-                let mut stmt = conn.prepare(sql).map_err(map_lbug)?;
-                conn.execute(&mut stmt, params).map_err(map_lbug)?
-            };
-            let columns = result.get_column_names();
-            let mut rows = Vec::new();
-            for values in result.by_ref() {
-                let values = values.map_err(lbug::Error::from).map_err(map_lbug)?;
-                let mut row = Map::new();
-                for (name, value) in columns.iter().zip(values) {
-                    row.insert(name.clone(), value_to_json(value));
-                }
-                rows.push(row);
-            }
-            Ok(rows)
-        })
+        self.with_conn(|conn| Self::rows_on(conn, sql, params))
     }
 
     /// Index inventory for `doctor`. Unlike `query`, this uses a connection
@@ -1363,6 +1372,28 @@ impl Store {
         )
     }
 
+    /// The asset ids one concept links, read on an open transaction.
+    ///
+    /// A replacement detaches the concept and recreates it, which takes every
+    /// `INCLUDES_ASSET` edge with it; the caller reads them first and links
+    /// them back, so the image ingest that follows still sees what the document
+    /// used to reference and can drop what it no longer does.
+    pub fn linked_image_asset_ids_on(
+        conn: &Connection<'_>,
+        concept_id: &str,
+    ) -> Result<Vec<String>> {
+        let rows = Self::rows_on(
+            conn,
+            "MATCH (c:Concept {id: $cid})-[:INCLUDES_ASSET]->(i:ImageAsset) \
+             RETURN i.id AS id ORDER BY i.id",
+            vec![("cid", Value::String(concept_id.into()))],
+        )?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| row.get("id")?.as_str().map(str::to_string))
+            .collect())
+    }
+
     pub fn image_asset_fingerprints_for_concept(
         &self,
         concept_id: &str,
@@ -1429,6 +1460,39 @@ impl Store {
         )?;
         Self::clear_image_pins_if_unused_on(conn)?;
         Ok(())
+    }
+
+    /// The ids of every image row no concept links any more: what a graph
+    /// keeps after a replacement lost the links before the rows could be
+    /// reference counted. Reads ids rather than a count because the sweep has
+    /// to know which rows to delete.
+    pub fn orphan_image_asset_ids_on(conn: &Connection<'_>) -> Result<Vec<String>> {
+        let rows = Self::rows_on(
+            conn,
+            "MATCH (i:ImageAsset) WHERE NOT (i)<-[:INCLUDES_ASSET]-() RETURN i.id AS id",
+            vec![],
+        )?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| row.get("id")?.as_str().map(str::to_string))
+            .collect())
+    }
+
+    /// Delete every image row no concept links, and the image pins with the
+    /// last vision one.
+    ///
+    /// One transaction for the whole sweep: a partial sweep must not clear pins
+    /// a row it never reached still needs, and the pin rule then runs once,
+    /// when the last vision row goes. Returns how many rows it removed.
+    pub fn sweep_orphan_image_assets(&self) -> Result<u64> {
+        self.with_write_tx(|conn| {
+            let mut removed = 0u64;
+            for id in Self::orphan_image_asset_ids_on(conn)? {
+                Self::delete_orphan_image_asset_on(conn, &id)?;
+                removed += 1;
+            }
+            Ok(removed)
+        })
     }
 
     /// The route an image row is stored on, or `None` for a row that does not
@@ -3121,6 +3185,126 @@ mod tests {
             info["image_mismatch"],
             Json::Array(Vec::new()),
             "the configured lane owns the pin the row depends on"
+        );
+    }
+
+    /// A writable store with one concept and the image pins a vision ingest
+    /// writes, for the sweep tests.
+    fn sweep_store(dir: &std::path::Path) -> Store {
+        let path = dir.join("sweep.db");
+        Store::init(&path, 3).expect("init");
+        let settings = Settings::default()
+            .with("db_path", Json::String(path.to_string_lossy().into_owned()))
+            .expect("settings");
+        let store = Store::open_writable(&settings).expect("open");
+        store
+            .write("CREATE (:Concept {id: 'notes/a'})", vec![])
+            .expect("concept");
+        for (key, value) in [
+            ("embedding_image_model", "test/vision-old"),
+            ("embedding_image_space", "vision-space-old"),
+            ("embedding_image_text_partner", "test/text"),
+            ("embedding_image_text_space", "text-space"),
+        ] {
+            store.set_meta_text(key, value).expect("pin");
+        }
+        store
+            .set_meta_int("embedding_image_precision", 32)
+            .expect("pin");
+        store
+    }
+
+    fn image_row(store: &Store, id: &str, route: &str) {
+        store
+            .write(
+                "CREATE (:ImageAsset {id: $id, embed_route: $route, content_hash: $hash})",
+                vec![
+                    ("id", Value::String(id.into())),
+                    ("route", Value::String(route.into())),
+                    ("hash", Value::String(format!("hash-{id}"))),
+                ],
+            )
+            .expect("row");
+    }
+
+    /// The sweep a graph that already leaked needs: every image row no concept
+    /// links goes, the linked ones stay, and the image pins clear with the last
+    /// vision row it removed — one transaction, so a partial sweep cannot leave
+    /// pins a row it never reached still needs. The second sweep finds nothing.
+    #[test]
+    fn sweeping_orphan_image_assets_leaves_linked_rows_and_clears_the_pins() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = sweep_store(dir.path());
+        image_row(&store, "kept", "text");
+        image_row(&store, "leaked-vision", "vision-onnx");
+        image_row(&store, "leaked-caption", "text");
+        store
+            .write(
+                "MATCH (c:Concept {id: 'notes/a'}), (i:ImageAsset {id: 'kept'}) \
+                 MERGE (c)-[:INCLUDES_ASSET]->(i)",
+                vec![],
+            )
+            .expect("link");
+
+        assert_eq!(store.sweep_orphan_image_assets().expect("sweep"), 2);
+        assert_eq!(store.count_image_assets().expect("assets"), 1);
+        assert_eq!(
+            store.list_images("notes/a").expect("images").len(),
+            1,
+            "the linked row stays, and stays linked"
+        );
+        assert_eq!(
+            store.meta_text("embedding_image_model").expect("pin"),
+            None,
+            "the sweep took the last vision row with it"
+        );
+        assert_eq!(
+            store.meta_int("embedding_image_precision").expect("pin"),
+            None
+        );
+        assert_eq!(
+            store
+                .meta_text("embedding_image_text_space")
+                .expect("pin")
+                .as_deref(),
+            Some("text-space"),
+            "the caption row still lives in the text space"
+        );
+        assert_eq!(
+            store.sweep_orphan_image_assets().expect("resweep"),
+            0,
+            "a second sweep finds nothing"
+        );
+    }
+
+    /// The other half of the pin rule: a vision row a concept still links keeps
+    /// the pins, even while the sweep removes a leaked caption row next to it.
+    #[test]
+    fn sweeping_orphan_image_assets_keeps_the_pins_a_linked_vision_row_uses() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = sweep_store(dir.path());
+        image_row(&store, "kept-vision", "vision-onnx");
+        image_row(&store, "leaked-caption", "text");
+        store
+            .write(
+                "MATCH (c:Concept {id: 'notes/a'}), (i:ImageAsset {id: 'kept-vision'}) \
+                 MERGE (c)-[:INCLUDES_ASSET]->(i)",
+                vec![],
+            )
+            .expect("link");
+
+        assert_eq!(store.sweep_orphan_image_assets().expect("sweep"), 1);
+        assert_eq!(store.count_image_assets().expect("assets"), 1);
+        assert_eq!(
+            store
+                .meta_text("embedding_image_model")
+                .expect("pin")
+                .as_deref(),
+            Some("test/vision-old")
+        );
+        assert_eq!(
+            store.meta_int("embedding_image_precision").expect("pin"),
+            Some(32)
         );
     }
 }

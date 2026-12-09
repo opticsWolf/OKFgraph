@@ -3698,9 +3698,10 @@ impl Router {
         Ok(result)
     }
 
-    /// Safe doctor repairs: link repair plus orphan delta rows. Timestamp
-    /// normalization and reviewed-concept skipping are the remaining
-    /// compatibility refinements tracked by BUG-045.
+    /// Safe doctor repairs: link repair plus orphan delta rows, and the image
+    /// rows no concept links any more. Timestamp normalization and
+    /// reviewed-concept skipping are the remaining compatibility refinements
+    /// tracked by BUG-045.
     fn doctor_fix(&self) -> Result<Json> {
         let mut skipped: BTreeSet<String> = BTreeSet::new();
         for row in self.store.query(
@@ -3776,6 +3777,14 @@ impl Router {
         for dir in dirs {
             self.store.delete_dir_hash(&dir)?;
             cleared_dirs += 1;
+        }
+        // Image rows no concept links: what an older replacement left behind
+        // when it detached the concept before the image ingest could reference
+        // count the rows. One transaction, so the image pins clear once with
+        // the last vision row.
+        let cleared_images = self.store.sweep_orphan_image_assets()?;
+        if cleared_images > 0 {
+            tracing::info!("doctor: removed {cleared_images} image asset row(s) no concept links");
         }
         Ok(serde_json::json!({
             "repaired_links": repaired,
@@ -9649,6 +9658,73 @@ mod tests {
                 .meta_text("embedding_image_text_partner")
                 .unwrap(),
             Some("test/text-new".into())
+        );
+    }
+
+    /// `doctor --fix` is where a graph that already leaked gets its rows back:
+    /// an image row no concept links is the same family as the orphan delta row
+    /// the op already clears. The pins that described its vector go with the
+    /// last vision row, and the result keeps exactly the shape the recorded
+    /// contract fixture pins — the count is logged, not returned.
+    #[test]
+    fn doctor_fix_sweeps_an_image_row_no_concept_links() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let settings = Settings {
+            db_path: dir.path().join("doctor.db").to_string_lossy().into_owned(),
+            embedding_dim: REEMBED_DIM,
+            ..Settings::default()
+        };
+        let router = Router::open(&settings).expect("router");
+        router
+            .store
+            .write("CREATE (:Concept {id: 'notes/a'})", vec![])
+            .expect("concept");
+        add_image_full(
+            &router,
+            "leaked",
+            "vision-onnx",
+            "a chart of sales",
+            "sales chart",
+            "hash-leaked",
+            1.0,
+            &[0x89u8, b'P', b'N', b'G'],
+        );
+        pin_image(
+            &router,
+            "acme/vision-old",
+            32,
+            "test/text-new",
+            "acme-space-old",
+        );
+
+        let fixed = router.doctor_fix().expect("doctor fix");
+
+        assert_eq!(router.store.count_image_assets().expect("assets"), 0);
+        assert_eq!(
+            router
+                .store
+                .meta_text("embedding_image_model")
+                .expect("pin"),
+            None,
+            "the swept row held the graph's only vision vector"
+        );
+        let mut keys: Vec<&str> = fixed
+            .as_object()
+            .expect("fixed is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "cleared_dir_hashes",
+                "cleared_orphan_hashes",
+                "normalized_timestamps",
+                "repaired_links",
+                "skipped_reviewed",
+            ],
+            "the recorded contract fixture pins this result shape"
         );
     }
 }

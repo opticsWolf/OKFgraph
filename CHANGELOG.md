@@ -144,6 +144,26 @@ changed, and stops re-encoding an image whose bytes never moved.
   the graph's text model. A same-model precision or space change reports
   exactly what it did, a deferred identity stays `"deferred"`, and strict still
   re-encodes no vision row.
+- **A re-import leaked the image rows a document stopped referencing.** A
+  replacement deletes and recreates the concept (`import_one`'s `DETACH
+  DELETE c`), which took the concept's `INCLUDES_ASSET` edges with it before
+  `ingest_concept_images` ran, so its orphan loop — the reference count that
+  drops a row once no document links it — had nothing to look at. An image the
+  document stopped referencing stayed as an `ImageAsset` row no concept linked,
+  keeping its bytes, its vector in `image_omni_idx`, and (for a vision row) the
+  image pins that described it. The replacement now reads the linked asset ids
+  in its own transaction (`Store::linked_image_asset_ids_on`) and MERGEs the
+  edges back after the concept is recreated, so the existing orphan loop
+  deletes what the document dropped, with its reference counting and its pin
+  handling. Every path through `import_one` gets this: an explicit
+  `import_files`, an `import_bundle` (bulk or not, and the `rebuild=force`
+  index drop), and `update`/`supersede` through `write_and_import`. A graph
+  that already leaked is repaired by `doctor --fix`, which now sweeps every
+  `ImageAsset` row no concept links in one `with_write_tx`
+  (`Store::sweep_orphan_image_assets`, through
+  `Store::delete_orphan_image_asset_on`) so the image pins clear once, with the
+  last vision row; the count is logged rather than returned, because the
+  recorded `okf-ops/1` contract fixture pins the `fixed` result shape.
 - **The image pins outlived the last vision row.** The pins
   (`embedding_image_model`, `embedding_image_space`,
   `embedding_image_text_partner`, `embedding_image_precision`) describe the

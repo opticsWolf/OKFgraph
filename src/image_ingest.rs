@@ -1181,17 +1181,6 @@ pub fn ingest_concept_images(
             embedding.unwrap_or_default(),
         ));
     }
-    for (asset_id, _) in store.image_asset_fingerprints_for_concept(concept_id)? {
-        if !planned.contains(&asset_id) {
-            // The row is reference counted across documents, so the unlink and
-            // the epoch bump that announces it move together: a half-applied
-            // orphan leaves a row no document links.
-            store.with_write_tx(|conn| {
-                Store::delete_image_asset_on(conn, concept_id, &asset_id)?;
-                Store::bump_write_epoch_on(conn)
-            })?;
-        }
-    }
     for (img, route, caption, content_hash, embedding) in pending {
         let route_name = if route == Route::Text {
             "text"
@@ -1227,6 +1216,22 @@ pub fn ingest_concept_images(
             }
             Store::bump_write_epoch_on(conn)
         })?;
+    }
+    // The rows this document stopped referencing go last, after the ones it
+    // still references are written: the image pins must be judged on the graph
+    // the import leaves behind, and a document that drops one image while
+    // adding another (a renamed file is a new asset id) leaves a vision row
+    // that still needs them.
+    for (asset_id, _) in store.image_asset_fingerprints_for_concept(concept_id)? {
+        if !planned.contains(&asset_id) {
+            // The row is reference counted across documents, so the unlink and
+            // the epoch bump that announces it move together: a half-applied
+            // orphan leaves a row no document links.
+            store.with_write_tx(|conn| {
+                Store::delete_image_asset_on(conn, concept_id, &asset_id)?;
+                Store::bump_write_epoch_on(conn)
+            })?;
+        }
     }
     Ok((total - skip) as i64)
 }
@@ -4018,5 +4023,314 @@ mod tests {
         assert_eq!(info["image"]["pinned_model"], "test/vision-new");
         assert_eq!(info["image"]["pinned_space"], "vision-space-new");
         assert_eq!(info["image"]["pinned_precision"], "fp16");
+    }
+
+    /// A bundle with one file per name, each holding distinct bytes so two
+    /// images never share a hash by accident.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    fn image_bundle(dir: &std::path::Path, names: &[&str]) -> std::path::PathBuf {
+        let bundle = dir.join("bundle");
+        std::fs::create_dir_all(&bundle).expect("bundle");
+        for (index, name) in names.iter().enumerate() {
+            let bytes = [0x89, b'P', b'N', b'G', b'-', b'0' + index as u8];
+            std::fs::write(bundle.join(name), bytes).expect("image");
+        }
+        bundle
+    }
+
+    /// One document as the importer builds it: a bundle file, a body, a content
+    /// signature.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    fn parsed_doc(
+        bundle: &std::path::Path,
+        rel: &str,
+        body: &str,
+        sig: &str,
+    ) -> crate::ingest::Parsed {
+        crate::ingest::Parsed {
+            id: rel.trim_end_matches(".md").to_string(),
+            title: rel.to_string(),
+            concept_type: "note".into(),
+            description: None,
+            resource: None,
+            tags: Vec::new(),
+            timestamp: None,
+            authored: std::collections::BTreeMap::new(),
+            body: body.into(),
+            search_text_override: None,
+            extra: std::collections::BTreeMap::new(),
+            sig: sig.into(),
+            path: bundle.join(rel),
+            alias: String::new(),
+            source_root: Some(bundle.to_path_buf()),
+            synthetic: true,
+        }
+    }
+
+    /// Import one document through the real path: `commit_parsed` replaces the
+    /// concept and then runs the image step, exactly as an import does. A leak
+    /// test must go through it, because the replacement is what the image step
+    /// reads.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    fn import_doc(
+        store: &Store,
+        settings: &Settings,
+        engine: &dyn Embedder,
+        pools: &Pools,
+        bundle: &std::path::Path,
+        item: &crate::ingest::Parsed,
+    ) {
+        crate::ingest::commit_parsed(
+            store,
+            settings,
+            engine,
+            pools,
+            std::slice::from_ref(item),
+            Some(bundle),
+            true,
+            true,
+        )
+        .expect("import");
+    }
+
+    /// The leak, through the real import path: `import_one` detaches the
+    /// concept and recreates it, and the image step finds the images a document
+    /// dropped through the concept's `INCLUDES_ASSET` edges. The detach took
+    /// them with it, so the dropped row stayed unlinked — with its bytes and its
+    /// vector in `image_omni_idx` — forever.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn a_re_import_drops_the_image_row_the_document_no_longer_references() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = image_bundle(dir.path(), &["chart.png", "chart-old.png"]);
+        let (store, settings) = ingest_store(dir.path());
+        let pools = Pools::new();
+        pools.vision.preload(std::sync::Arc::new(PinVision {
+            model_id: "google/embeddinggemma-2-vision",
+            partner: Some("google/embeddinggemma-2"),
+        }));
+        let first = parsed_doc(
+            &bundle,
+            "notes/q3.md",
+            "![sales chart](chart.png)\n\n![sales chart, last quarter](chart-old.png)",
+            "sig-one",
+        );
+        import_doc(&store, &settings, &PinText, &pools, &bundle, &first);
+        assert_eq!(store.count_image_assets().expect("assets"), 2);
+        assert_eq!(store.list_images("notes/q3").expect("images").len(), 2);
+
+        let second = parsed_doc(
+            &bundle,
+            "notes/q3.md",
+            "![sales chart](chart.png)",
+            "sig-two",
+        );
+        import_doc(&store, &settings, &PinText, &pools, &bundle, &second);
+
+        assert_eq!(store.list_images("notes/q3").expect("images").len(), 1);
+        assert_eq!(
+            store.count_image_assets().expect("assets"),
+            1,
+            "the row the document stopped referencing is deleted, not left unlinked"
+        );
+        assert_eq!(unlinked_assets(&store), 0, "and nothing is left unlinked");
+    }
+
+    /// A shared `okf-asset://` row is reference counted across documents: the
+    /// re-import that drops the reference keeps it while another document still
+    /// links it, and the re-import that drops the last one deletes it.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn a_re_import_keeps_a_shared_asset_row_another_document_links() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = shared_bundle(dir.path());
+        let (store, settings) = shared_store(dir.path());
+        let pools = Pools::new();
+        let engine = SharedText {
+            calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            short: None,
+        };
+        let with_logo = "![logo](okf-asset://logo)";
+        let without = "the logo moved to the cover";
+        let a = parsed_doc(&bundle, "notes/a.md", with_logo, "sig-a1");
+        let b = parsed_doc(&bundle, "notes/b.md", with_logo, "sig-b1");
+        import_doc(&store, &settings, &engine, &pools, &bundle, &a);
+        import_doc(&store, &settings, &engine, &pools, &bundle, &b);
+        assert_eq!(store.count_image_assets().expect("assets"), 1);
+        assert_eq!(store.list_images("notes/a").expect("images").len(), 1);
+        assert_eq!(store.list_images("notes/b").expect("images").len(), 1);
+
+        let a2 = parsed_doc(&bundle, "notes/a.md", without, "sig-a2");
+        import_doc(&store, &settings, &engine, &pools, &bundle, &a2);
+        assert_eq!(
+            store.count_image_assets().expect("assets"),
+            1,
+            "another document still links the shared row"
+        );
+        assert_eq!(store.list_images("notes/a").expect("images").len(), 0);
+        assert_eq!(store.list_images("notes/b").expect("images").len(), 1);
+        assert_eq!(unlinked_assets(&store), 0);
+
+        let b2 = parsed_doc(&bundle, "notes/b.md", without, "sig-b2");
+        import_doc(&store, &settings, &engine, &pools, &bundle, &b2);
+        assert_eq!(
+            store.count_image_assets().expect("assets"),
+            0,
+            "the last document that referenced it stopped doing so"
+        );
+        assert_eq!(store.list_images("notes/b").expect("images").len(), 0);
+    }
+
+    /// The replacement keeps what the document still references: every row, the
+    /// link to it, and its hash, so the re-import encodes no image again. With
+    /// chunking off the concept embed is the only encode a re-import pays for.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn a_re_import_that_keeps_every_image_keeps_every_row_and_encodes_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = image_bundle(dir.path(), &["chart.png", "table.png"]);
+        let (store, mut settings) = shared_store(dir.path());
+        settings.enable_chunking = false;
+        let pools = Pools::new();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let engine = SharedText {
+            calls: std::sync::Arc::clone(&calls),
+            short: None,
+        };
+        let body = "![sales chart](chart.png)\n\n![table](table.png)";
+        let doc = |sig| parsed_doc(&bundle, "notes/q3.md", body, sig);
+        import_doc(&store, &settings, &engine, &pools, &bundle, &doc("sig-one"));
+        assert_eq!(store.list_images("notes/q3").expect("images").len(), 2);
+        let before = calls.load(std::sync::atomic::Ordering::Acquire);
+        assert_eq!(before, 3, "two captions and the concept");
+
+        import_doc(&store, &settings, &engine, &pools, &bundle, &doc("sig-two"));
+
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Acquire),
+            before + 1,
+            "the stored hashes match, so no image is encoded again"
+        );
+        assert_eq!(store.count_image_assets().expect("assets"), 2);
+        assert_eq!(
+            store.list_images("notes/q3").expect("images").len(),
+            2,
+            "both links survive the replacement"
+        );
+        assert_eq!(unlinked_assets(&store), 0);
+    }
+
+    /// 65b514c's rule through the real path: the re-import that drops the
+    /// graph's last vision image takes the row, and the pins that described its
+    /// vector, in one transaction. The text space pin stays: the caption rows
+    /// still live in that space.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn a_re_import_that_drops_the_last_vision_row_clears_the_image_pins() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = image_bundle(dir.path(), &["chart.png"]);
+        let (store, settings) = ingest_store(dir.path());
+        let pools = Pools::new();
+        pools.vision.preload(std::sync::Arc::new(PinVision {
+            model_id: "google/embeddinggemma-2-vision",
+            partner: Some("google/embeddinggemma-2"),
+        }));
+        let first = parsed_doc(
+            &bundle,
+            "notes/q3.md",
+            "![sales chart](chart.png)",
+            "sig-one",
+        );
+        import_doc(&store, &settings, &PinText, &pools, &bundle, &first);
+        let id = store.list_images("notes/q3").expect("images")[0]
+            .get("id")
+            .and_then(|value| value.as_str())
+            .expect("asset id")
+            .to_string();
+        assert_eq!(asset_row(&store, &id).0, "vision-onnx");
+        assert_eq!(
+            store
+                .meta_text("embedding_image_model")
+                .expect("pin")
+                .as_deref(),
+            Some("google/embeddinggemma-2-vision")
+        );
+        let text_space = store
+            .meta_text("embedding_image_text_space")
+            .expect("pin")
+            .expect("text space pin");
+
+        let second = parsed_doc(&bundle, "notes/q3.md", "the chart is gone", "sig-two");
+        import_doc(&store, &settings, &PinText, &pools, &bundle, &second);
+
+        assert_eq!(store.count_image_assets().expect("assets"), 0);
+        assert!(
+            store
+                .meta_text("embedding_image_model")
+                .expect("pin")
+                .is_none(),
+            "the pins went with the last vision row"
+        );
+        assert!(store
+            .meta_int("embedding_image_precision")
+            .expect("pin")
+            .is_none());
+        assert_eq!(
+            store
+                .meta_text("embedding_image_text_space")
+                .expect("pin")
+                .as_deref(),
+            Some(text_space.as_str())
+        );
+        assert_eq!(
+            store.pin_info().expect("pin info")["image"]["pinned_model"],
+            Json::Null
+        );
+    }
+
+    /// A document that renames an image keeps the pins the new row needs: the
+    /// dropped row goes, but it goes after the replacement was written, because
+    /// the image pins are judged on the graph the import leaves behind. Judged
+    /// before it, the old row is the last vision row and the import would end
+    /// with a `vision-onnx` row and no pin describing it.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn a_re_import_that_replaces_a_vision_row_keeps_the_image_pins() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = image_bundle(dir.path(), &["chart.png", "sales.png"]);
+        let (store, settings) = ingest_store(dir.path());
+        let pools = Pools::new();
+        pools.vision.preload(std::sync::Arc::new(PinVision {
+            model_id: "google/embeddinggemma-2-vision",
+            partner: Some("google/embeddinggemma-2"),
+        }));
+        let first = parsed_doc(&bundle, "notes/q3.md", "![chart](chart.png)", "sig-one");
+        import_doc(&store, &settings, &PinText, &pools, &bundle, &first);
+
+        let second = parsed_doc(&bundle, "notes/q3.md", "![chart](sales.png)", "sig-two");
+        import_doc(&store, &settings, &PinText, &pools, &bundle, &second);
+
+        let images = store.list_images("notes/q3").expect("images");
+        assert_eq!(images.len(), 1);
+        let id = images[0]
+            .get("id")
+            .and_then(|value| value.as_str())
+            .expect("asset id")
+            .to_string();
+        assert_eq!(asset_row(&store, &id).0, "vision-onnx");
+        assert_eq!(
+            store.count_image_assets().expect("assets"),
+            1,
+            "the renamed image's old row is deleted, not leaked"
+        );
+        assert_eq!(
+            store.pin_info().expect("pin info")["image"]["pinned_model"],
+            "google/embeddinggemma-2-vision",
+            "the row the import left behind still needs its pins"
+        );
+        assert_eq!(
+            store.meta_int("embedding_image_precision").expect("pin"),
+            Some(32)
+        );
     }
 }

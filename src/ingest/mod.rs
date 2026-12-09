@@ -1437,6 +1437,13 @@ fn import_one(
     store.with_write_tx(|conn| {
         // One transaction for the whole replacement: delete + chunks +
         // concept + PART_OF + ledger row either all commit or all roll back.
+        //
+        // The links the concept carried are read before it is detached and
+        // written back after it is recreated. The image ingest that follows
+        // this replacement finds the images a document dropped through those
+        // edges: without them it cannot see — so cannot delete — the rows the
+        // document stopped referencing, and they leak with their vectors.
+        let linked_assets = Store::linked_image_asset_ids_on(conn, &item.id)?;
         Store::write_on(
             conn,
             "MATCH (ch:Chunk {parent_doc_id: $id}) DETACH DELETE ch",
@@ -1463,6 +1470,9 @@ fn import_one(
             &updated_at,
             &effective_at,
         )?;
+        for asset_id in &linked_assets {
+            Store::link_image_asset_on(conn, &item.id, asset_id)?;
+        }
         if !bulk {
             Store::bump_write_epoch_on(conn)?;
         }

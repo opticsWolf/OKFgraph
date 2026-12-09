@@ -8,7 +8,7 @@ use crate::embed::VisionEncoder;
 use crate::embed::{Embedder, Pools, Task};
 use crate::error::Result;
 use crate::settings::Settings;
-use crate::store::Store;
+use crate::store::{ImageAssetState, Store};
 use base64::Engine;
 #[cfg(all(test, any(feature = "vision", feature = "external")))]
 use lbug::Value;
@@ -971,6 +971,28 @@ fn pin_image_graph(
     })
 }
 
+/// `(content_hash, vector-or-None)` for one caption, hashed before anything is
+/// encoded — the caption route's half of what the vision route already does
+/// with `vision_hash`.
+///
+/// `text_hash` is a pure function of the caption, so a row already carrying it
+/// needs no encode at all: the caller's hash-matched branch links the row and
+/// refreshes its text, and returns the `None` this helper hands back there
+/// instead of a placeholder vector. Nothing is written on that path, so a
+/// text-model change is still the reembed's job, exactly as it was when the
+/// vector computed on a matched hash was thrown away.
+fn caption_hash_and_vector(
+    engine: &dyn Embedder,
+    caption: &str,
+    known: Option<&ImageAssetState>,
+) -> Result<(String, Option<Vec<f32>>)> {
+    let hash = text_hash(caption);
+    if known.is_some_and(|state| state.content_hash == hash) {
+        return Ok((hash, None));
+    }
+    Ok((hash, Some(engine.encode(caption, Task::Document)?)))
+}
+
 /// Ingest the images referenced by one concept. Returns the number of linked
 /// assets, matching Python's `stats["total"] - stats["skipped"]`.
 #[allow(clippy::too_many_arguments)]
@@ -1061,10 +1083,7 @@ pub fn ingest_concept_images(
         )]
         let data = img.data.clone().unwrap_or_default();
         let (content_hash, embedding) = match route {
-            Route::Text => (
-                text_hash(&caption),
-                engine.encode(&caption, Task::Document)?,
-            ),
+            Route::Text => caption_hash_and_vector(engine, &caption, known.as_ref())?,
             Route::Vision => {
                 #[cfg(any(feature = "vision", feature = "external"))]
                 {
@@ -1087,7 +1106,7 @@ pub fn ingest_concept_images(
                     match encoded {
                         // The matched-hash branch below links the row and
                         // refreshes its text; the placeholder is never written.
-                        Ok((hash, embedding)) => (hash, embedding.unwrap_or_default()),
+                        Ok(hash_and_vector) => hash_and_vector,
                         Err(err) if is_lane_outage(&err) => return Err(err),
                         Err(err) => {
                             // Undecodable bytes or a host refusing one image:
@@ -1099,10 +1118,9 @@ pub fn ingest_concept_images(
                                 err.message.chars().take(160).collect::<String>()
                             );
                             (route, caption) = caption_route(&img, concept_id);
-                            (
-                                text_hash(&caption),
-                                engine.encode(&caption, Task::Document)?,
-                            )
+                            // Hashed first like the text route: a row already
+                            // stored under this caption needs no encode.
+                            caption_hash_and_vector(engine, &caption, known.as_ref())?
                         }
                     }
                 }
@@ -1135,7 +1153,20 @@ pub fn ingest_concept_images(
             store.link_image_asset(concept_id, &img.asset_id)?;
             continue;
         }
-        pending.push((img, route, caption, content_hash, embedding));
+        // No vector means the stored hash already matched, and that branch
+        // returned above: what is queued here always carries a real encode,
+        // never the placeholder.
+        debug_assert!(
+            embedding.is_some(),
+            "a hash-matched image returns before it is queued for writing"
+        );
+        pending.push((
+            img,
+            route,
+            caption,
+            content_hash,
+            embedding.unwrap_or_default(),
+        ));
     }
     for (asset_id, _) in store.image_asset_fingerprints_for_concept(concept_id)? {
         if !planned.contains(&asset_id) {
@@ -1968,9 +1999,11 @@ mod tests {
     }
 
     /// The same `okf-asset://` image referenced by two documents with no alt
-    /// text: both imports write and link the one row. The second one used to
-    /// fail with a duplicate primary key (`Found duplicated primary key value
-    /// logo`), leaving the document without its image.
+    /// text: both imports link the one row, which the first one writes and the
+    /// second one finds under the caption's hash, so it encodes nothing. The
+    /// second import used to fail with a duplicate primary key (`Found
+    /// duplicated primary key value logo`), leaving the document without its
+    /// image.
     #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn a_shared_asset_imports_from_a_second_document() {
@@ -2005,24 +2038,22 @@ mod tests {
         // The asset alone: no document and no index, because one row serves
         // every document that links it.
         assert_eq!(caption, "logo");
-        // A vector this test wrote, so a re-encode would overwrite it.
-        store
-            .set_reembedded_image_vector("logo", &[7.0, 7.0, 7.0])
-            .expect("marker vector");
+        // The shared fallback caption is the asset alone, so this import's
+        // `text_hash` is the stored one.
         assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 1);
 
         assert_eq!(ingest("notes/b"), 1);
         assert_eq!(
             calls.load(std::sync::atomic::Ordering::Acquire),
-            2,
-            "the caption route encodes before it compares the hash"
+            1,
+            "the caption is stored already: the second import encodes nothing"
         );
         assert_eq!(store.count_image_assets().expect("assets"), 1);
         assert_eq!(asset_row(&store, "logo").3, hash, "the row keeps its hash");
         assert_eq!(
             asset_row(&store, "logo").4,
-            vec![7.0, 7.0, 7.0],
-            "a matching hash keeps the vector"
+            vec![2.0, 2.0, 2.0],
+            "a matching hash keeps the vector the first import wrote"
         );
         assert_eq!(
             linked_captions(&store, "notes/a"),
@@ -2032,6 +2063,334 @@ mod tests {
             linked_captions(&store, "notes/b"),
             vec![("logo".to_string(), "logo".to_string())]
         );
+    }
+
+    /// A caption-route text engine that counts its encodes and answers each
+    /// caption with a vector derived from it, so a test can tell a re-encode
+    /// from the vector the first import wrote. `space` lets it pose as a
+    /// declared host (llama.cpp, TEI), whose queries cannot reach image
+    /// vectors: ingest then keeps every image on captions and opens no lane.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    struct CaptionText {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        space: Option<&'static str>,
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    impl std::fmt::Debug for CaptionText {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("CaptionText").finish()
+        }
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    impl Embedder for CaptionText {
+        fn encode(&self, text: &str, _task: Task) -> Result<Vec<f32>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Ok(vec![text.chars().count() as f32; 3])
+        }
+        fn encode_many(&self, texts: &[String], task: Task) -> Result<Vec<Vec<f32>>> {
+            texts.iter().map(|text| self.encode(text, task)).collect()
+        }
+        fn count_tokens(&self, text: &str) -> Result<usize> {
+            Ok(text.split_whitespace().count())
+        }
+        fn dim(&self) -> usize {
+            3
+        }
+        fn model_id(&self) -> &str {
+            "google/embeddinggemma-2"
+        }
+        fn used_cuda(&self) -> bool {
+            false
+        }
+        fn precision(&self) -> &str {
+            "fp32"
+        }
+        fn max_len(&self) -> usize {
+            512
+        }
+        fn space(&self) -> Option<String> {
+            self.space.map(str::to_string)
+        }
+    }
+
+    /// A vision lane that opens and then refuses the image, so ingest takes
+    /// its caption fallback: the route that used to encode the caption before
+    /// it compared the hash.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    struct RefusingVision;
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    impl std::fmt::Debug for RefusingVision {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("RefusingVision").finish()
+        }
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    impl VisionEncoder for RefusingVision {
+        fn encode_image(&self, _data: &[u8]) -> Result<Vec<f32>> {
+            Err(crate::error::OkfError::new(
+                "IMAGE_DECODE",
+                "not a decodable image",
+            ))
+        }
+        fn model_id(&self) -> &str {
+            "google/embeddinggemma-2-vision"
+        }
+        fn dim(&self) -> usize {
+            3
+        }
+        fn used_cuda(&self) -> bool {
+            false
+        }
+        fn precision(&self) -> &str {
+            "fp32"
+        }
+        fn space(&self) -> Option<String> {
+            Some("vision-space".into())
+        }
+        fn text_partner(&self) -> Option<&str> {
+            Some("google/embeddinggemma-2")
+        }
+    }
+
+    /// An unchanged caption is hashed, not encoded: the stored `content_hash`
+    /// is the `text_hash` this import computes, so the row is linked and its
+    /// text refreshed without a text-model pass.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn an_unchanged_caption_image_is_not_encoded_again() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = shared_bundle(dir.path());
+        let (store, settings) = shared_store(dir.path());
+        create_concepts(&store, &["notes/a"]);
+        let pools = Pools::new();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let engine = CaptionText {
+            calls: std::sync::Arc::clone(&calls),
+            space: None,
+        };
+        let ingest = || {
+            ingest_concept_images(
+                &store,
+                &settings,
+                &engine,
+                &pools,
+                "notes/a",
+                "![company logo](okf-asset://logo)",
+                Some(&bundle),
+                Some(&bundle),
+            )
+            .expect("ingest")
+        };
+
+        assert_eq!(ingest(), 1);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 1);
+        let (route, alt, caption, hash, vector) = asset_row(&store, "logo");
+        assert_eq!(route, "text");
+        assert_eq!(alt, "company logo");
+        assert_eq!(caption, "company logo");
+        assert_eq!(hash, crate::image_ingest::text_hash("company logo"));
+        assert_eq!(vector.len(), 3, "the first import encodes the caption");
+
+        // Same caption: the hash matches before anything is encoded, and the
+        // placeholder standing in for the skipped encode is never written.
+        assert_eq!(ingest(), 1);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "an unchanged caption is not encoded again"
+        );
+        let (after_route, after_alt, after_caption, after_hash, after_vector) =
+            asset_row(&store, "logo");
+        assert_eq!(after_route, "text");
+        assert_eq!(after_alt, "company logo");
+        assert_eq!(after_caption, "company logo");
+        assert_eq!(after_hash, hash);
+        assert_eq!(after_vector, vector, "the row keeps its vector");
+        assert_eq!(
+            linked_captions(&store, "notes/a"),
+            vec![("logo".to_string(), "company logo".to_string())],
+            "the re-import keeps the link"
+        );
+    }
+
+    /// The same on the caption route `optional` lands on when the text lane is
+    /// a declared host: an unchanged alt text needs no second encode either.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn an_unchanged_caption_image_is_not_encoded_again_in_optional_mode() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = shared_bundle(dir.path());
+        let (store, mut settings) = shared_store(dir.path());
+        settings.mode = "optional".into();
+        create_concepts(&store, &["notes/a"]);
+        let pools = Pools::new();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let engine = CaptionText {
+            calls: std::sync::Arc::clone(&calls),
+            space: Some("declared/llama.cpp"),
+        };
+        let ingest = || {
+            ingest_concept_images(
+                &store,
+                &settings,
+                &engine,
+                &pools,
+                "notes/a",
+                "![company logo](okf-asset://logo)",
+                Some(&bundle),
+                Some(&bundle),
+            )
+            .expect("ingest")
+        };
+
+        assert_eq!(ingest(), 1);
+        assert!(
+            !pools.vision.is_loaded(),
+            "a declared text host leaves the vision lane closed"
+        );
+        let (route, alt, caption, hash, vector) = asset_row(&store, "logo");
+        assert_eq!(route, "text");
+        assert_eq!(alt, "company logo");
+        assert_eq!(caption, "company logo");
+        assert_eq!(hash, crate::image_ingest::text_hash("company logo"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Acquire), 1);
+
+        assert_eq!(ingest(), 1);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "an unchanged caption is not encoded again"
+        );
+        let (_, _, _, after_hash, after_vector) = asset_row(&store, "logo");
+        assert_eq!(after_hash, hash);
+        assert_eq!(after_vector, vector);
+        assert_eq!(
+            linked_captions(&store, "notes/a"),
+            vec![("logo".to_string(), "company logo".to_string())]
+        );
+    }
+
+    /// A different alt text is a different caption, hence a different
+    /// `text_hash`: the row is encoded once and rewritten with the new vector
+    /// and hash.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn a_changed_caption_is_encoded_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = shared_bundle(dir.path());
+        let (store, settings) = shared_store(dir.path());
+        create_concepts(&store, &["notes/a"]);
+        let pools = Pools::new();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let engine = CaptionText {
+            calls: std::sync::Arc::clone(&calls),
+            space: None,
+        };
+        let ingest = |body: &str| {
+            ingest_concept_images(
+                &store,
+                &settings,
+                &engine,
+                &pools,
+                "notes/a",
+                body,
+                Some(&bundle),
+                Some(&bundle),
+            )
+            .expect("ingest")
+        };
+
+        assert_eq!(ingest("![company logo](okf-asset://logo)"), 1);
+        let (_, _, _, before, vector) = asset_row(&store, "logo");
+        assert_eq!(before, crate::image_ingest::text_hash("company logo"));
+
+        assert_eq!(ingest("![our logo](okf-asset://logo)"), 1);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Acquire),
+            2,
+            "a changed caption is encoded once"
+        );
+        let (route, alt, caption, after, changed) = asset_row(&store, "logo");
+        assert_eq!(route, "text");
+        assert_eq!(alt, "our logo");
+        assert_eq!(caption, "our logo");
+        assert_eq!(after, crate::image_ingest::text_hash("our logo"));
+        assert_ne!(changed, vector, "the new caption's vector is written");
+        assert_eq!(changed.len(), 3);
+        assert_eq!(
+            linked_captions(&store, "notes/a"),
+            vec![("logo".to_string(), "our logo".to_string())]
+        );
+    }
+
+    /// The vision lane refusing the bytes falls back to a caption; that
+    /// fallback hashes first too, so a row already stored under the caption's
+    /// hash is not encoded again on the next import.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn a_caption_fallback_for_refused_bytes_is_not_encoded_again() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir_all(&bundle).expect("bundle");
+        std::fs::write(bundle.join("chart.png"), [0x89, b'P', b'N', b'G']).expect("image");
+        let (store, settings) = ingest_store(dir.path());
+        store
+            .write(
+                "CREATE (:Concept {id: 'notes/q3', type: 'note', title: 'Q3'})",
+                vec![],
+            )
+            .expect("concept");
+        let pools = Pools::new();
+        pools.vision.preload(std::sync::Arc::new(RefusingVision));
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let engine = CaptionText {
+            calls: std::sync::Arc::clone(&calls),
+            space: None,
+        };
+        let ingest = || {
+            ingest_concept_images(
+                &store,
+                &settings,
+                &engine,
+                &pools,
+                "notes/q3",
+                "![](chart.png)",
+                Some(&bundle),
+                Some(&bundle),
+            )
+            .expect("ingest")
+        };
+
+        assert_eq!(ingest(), 1);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "the fallback encodes the caption it falls back to"
+        );
+        let id = store.list_images("notes/q3").expect("images")[0]
+            .get("id")
+            .and_then(|value| value.as_str())
+            .expect("asset id")
+            .to_string();
+        let (route, _, caption, hash, vector) = asset_row(&store, &id);
+        assert_eq!(route, "text", "the refused image keeps a caption row");
+        assert_eq!(hash, crate::image_ingest::text_hash(&caption));
+        assert_eq!(vector.len(), 3);
+
+        assert_eq!(ingest(), 1);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "the stored caption matches: nothing is encoded again"
+        );
+        let (_, _, after_caption, after_hash, after_vector) = asset_row(&store, &id);
+        assert_eq!(after_caption, caption);
+        assert_eq!(after_hash, hash);
+        assert_eq!(after_vector, vector);
     }
 
     /// Two documents, one shared asset, different alt text: the second import

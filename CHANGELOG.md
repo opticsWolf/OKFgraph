@@ -194,6 +194,15 @@ changed, and stops re-encoding an image whose bytes never moved.
   `vision.model_id()`, its precision and the bytes up front, so unchanged
   bytes take the existing hash-matched branch (link the row, refresh its
   text) without touching the encoder; only new bytes are encoded.
+- **Re-importing an unchanged caption image paid a full text encode.** The
+  caption route encoded the caption first and compared the hash afterwards, so
+  every re-import ran the text model once per caption that had not changed and
+  then threw the vector away (the hash-matched branch links the row and
+  refreshes its text). Ingest now hashes the caption up front, exactly as the
+  vision route hashes the bytes, and encodes only when the stored
+  `content_hash` differs — including the caption fallback of an image the
+  vision lane refused. `text_hash` is model independent, so a text-model change
+  is still the reembed's job, as before.
 - **A cancelled or failed `reembed` left the vector indexes dropped.** Both
   cancellation returns and any `?` error in the batch loop skipped
   `create_search_indexes`, and `reindex if_dirty` cannot repair it because a

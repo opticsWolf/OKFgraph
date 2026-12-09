@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 0a6e20211c50386a229409d7b1f94255c46b6fe8805d32594e0c115b204e8257 # shrinks to text = "\r\r\n\r"
+cc 00731630728b1467b04bb3b94a30a9452e28dad8f5784dd8e98487c90c93bdef # shrinks to text = "/\n/aa\r\n-|\n- "

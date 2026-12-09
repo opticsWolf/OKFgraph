@@ -753,22 +753,6 @@ fn stale_pin_refusal(
     vision_rows: i64,
     paired: bool,
 ) -> crate::error::OkfError {
-    let mut options = Vec::new();
-    if paired {
-        options.push(format!(
-            "`okf reembed --images reembed`: re-encode the {vision_rows} vision row(s) with \
-             '{}' and re-pin the graph",
-            pins.model
-        ));
-    }
-    options.push(format!(
-        "`okf reembed --images demote`: re-encode the {vision_rows} vision row(s) from their \
-         captions and clear the image pins (it holds once mode=text, or once ingest routes \
-         images to captions)"
-    ));
-    options.push(format!(
-        "set embedding.image_model_id back to '{pinned}' to keep this graph's vision space"
-    ));
     crate::error::OkfError::new(
         "IMAGE_PIN_MISMATCH",
         format!(
@@ -779,7 +763,36 @@ fn stale_pin_refusal(
     .field("pinned_model", Json::String(pinned.into()))
     .field("configured_model", Json::String(pins.model.clone()))
     .field("vision_rows", Json::from(vision_rows))
-    .remedy(options.join("; "))
+    .remedy(stale_pin_options(pinned, &pins.model, vision_rows, paired).join("; "))
+}
+
+/// Every way out of a pin the configured lane does not own, one option each.
+///
+/// The refusal above and the `strict` report (`VisionEncodingDiff::note`) both
+/// name them, so a graph that will refuse the next import is told the same
+/// three things whether it learns that from an import or from a reembed.
+pub(crate) fn stale_pin_options(
+    pinned: &str,
+    configured: &str,
+    vision_rows: i64,
+    paired: bool,
+) -> Vec<String> {
+    let mut options = Vec::new();
+    if paired {
+        options.push(format!(
+            "`okf reembed --images reembed`: re-encode the {vision_rows} vision row(s) with \
+             '{configured}' and re-pin the graph"
+        ));
+    }
+    options.push(format!(
+        "`okf reembed --images demote`: re-encode the {vision_rows} vision row(s) from their \
+         captions and clear the image pins (it holds once mode=text, or once ingest routes \
+         images to captions)"
+    ));
+    options.push(format!(
+        "set embedding.image_model_id back to '{pinned}' to keep this graph's vision space"
+    ));
+    options
 }
 
 /// Write one vision lane's image pins into the graph, once per graph.

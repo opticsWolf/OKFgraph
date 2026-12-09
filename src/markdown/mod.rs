@@ -6,6 +6,7 @@
 use mordant::chunker::MarkdownChunker;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub const CONTINUATION_SUFFIX: &str = "+";
 
@@ -36,40 +37,105 @@ pub fn word_count(text: &str) -> usize {
 ///
 /// `counter` is the token counter in production and the word-count fallback
 /// in cold paths/tests. It must match the oracle's counter for exact offsets.
+///
+/// mordant 0.11.0's chunker panics on some bodies (`byte range starts at 2 but
+/// ends at 0`: a node whose end precedes its start, opticsWolf/mordant#1), which
+/// used to abort the import of the document carrying them. The call is caught,
+/// and a body mordant cannot chunk is stored as one paragraph over the same
+/// offsets, so the tiling and size-cap contracts still hold.
 pub fn split_into_chunks(
     body: &str,
     document_id: &str,
     chunk_size: usize,
     counter: impl Fn(&str) -> usize,
 ) -> Vec<Chunk> {
-    let mut chunker = MarkdownChunker::new(body.to_string());
     let mut chunks = Vec::new();
     let mut current_heading = String::new();
-    for mordant in chunker.get_all_chunks() {
-        let block_type = mordant.block_type.as_str().to_string();
-        let is_heading = block_type == "Heading";
-        if is_heading {
-            current_heading = mordant.text.clone();
+    match mordant_blocks(body, document_id) {
+        Some(blocks) => {
+            for mordant in blocks {
+                let block_type = mordant.block_type.as_str().to_string();
+                let is_heading = block_type == "Heading";
+                if is_heading {
+                    current_heading = mordant.text.clone();
+                }
+                let base = Chunk {
+                    parent_doc_id: document_id.to_string(),
+                    chunk_text: mordant.text,
+                    block_type,
+                    start_offset: mordant.start_offset as i64,
+                    end_offset: mordant.end_offset as i64,
+                    chunk_index: -1,
+                    heading_context: if is_heading {
+                        String::new()
+                    } else {
+                        current_heading.clone()
+                    },
+                };
+                chunks.extend(cap_chunk_budget(&base, chunk_size, &counter));
+            }
         }
-        let base = Chunk {
-            parent_doc_id: document_id.to_string(),
-            chunk_text: mordant.text,
-            block_type,
-            start_offset: mordant.start_offset as i64,
-            end_offset: mordant.end_offset as i64,
-            chunk_index: -1,
-            heading_context: if is_heading {
-                String::new()
-            } else {
-                current_heading.clone()
-            },
-        };
-        chunks.extend(cap_chunk_budget(&base, chunk_size, &counter));
+        // mordant panicked: store the body as one paragraph. A body with no
+        // non-space byte has nothing to store, as the chunker itself would say.
+        None => {
+            if let Some(base) = paragraph_chunk(body, document_id) {
+                chunks.extend(cap_chunk_budget(&base, chunk_size, &counter));
+            }
+        }
     }
     for (index, chunk) in chunks.iter_mut().enumerate() {
         chunk.chunk_index = index as i64;
     }
     chunks
+}
+
+/// mordant's blocks for `body`, or `None` when its chunker panicked.
+///
+/// The chunker is built inside the closure too: `MarkdownChunker::new` runs the
+/// parser, which shares the node ranges the chunker walks. The panic hook still
+/// prints the panic to stderr — `set_hook` is process-global and would race
+/// every other thread in a server — so the warning below is what names the
+/// document.
+fn mordant_blocks(body: &str, document_id: &str) -> Option<Vec<mordant::chunker::Chunk>> {
+    catch_unwind(AssertUnwindSafe(|| {
+        MarkdownChunker::new(body.to_string()).get_all_chunks()
+    }))
+    .map_err(|panic| {
+        tracing::warn!(
+            "mordant panicked chunking document '{document_id}' ({}), storing the body as one \
+             paragraph chunk",
+            panic_message(panic.as_ref())
+        );
+    })
+    .ok()
+}
+
+/// The block a body mordant cannot chunk is stored as: a paragraph from byte 0
+/// to the body's last non-space byte, which is the range `get_all_chunks` itself
+/// reports for a block it reads whole.
+fn paragraph_chunk(body: &str, document_id: &str) -> Option<Chunk> {
+    let trimmed = body.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(Chunk {
+        parent_doc_id: document_id.to_string(),
+        chunk_text: trimmed.to_string(),
+        block_type: "Paragraph".into(),
+        start_offset: 0,
+        end_offset: trimmed.len() as i64,
+        chunk_index: -1,
+        heading_context: String::new(),
+    })
+}
+
+/// The message a caught panic carries, when it is one a log line can read.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message")
 }
 
 /// Subdivide an oversized block. Pieces tile the parent exactly: text, byte
@@ -860,6 +926,46 @@ mod tests {
             reconstruct_document(&chunks).as_deref(),
             Some(body.trim_end())
         );
+    }
+
+    /// mordant 0.11.0's chunker panics on this body (`byte range starts at 2 but
+    /// ends at 0`, opticsWolf/mordant#1), which used to take the whole import of
+    /// a document carrying it. The body becomes one paragraph chunk instead, and
+    /// the size cap still splits that chunk into exact-tiling continuations.
+    #[test]
+    fn a_chunker_panic_still_yields_a_tiled_paragraph_chunk() {
+        let body = "/\n:\n-:\n- ";
+        let chunks = split_into_chunks(body, "doc", 1000, word_count);
+        assert_eq!(chunks.len(), 1, "one block for the whole body");
+        let chunk = &chunks[0];
+        assert_eq!(chunk.block_type, "Paragraph");
+        assert_eq!(chunk.start_offset, 0);
+        assert_eq!(chunk.end_offset, body.trim_end().len() as i64);
+        assert_eq!(chunk.chunk_text, body.trim_end());
+        assert_eq!(chunk.chunk_index, 0);
+        assert_eq!(
+            reconstruct_document(&chunks).as_deref(),
+            Some(body.trim_end())
+        );
+
+        let capped = split_into_chunks(body, "doc", 1, word_count);
+        assert!(capped.len() > 1, "the word cap still applies");
+        let mut previous_end = 0;
+        for (index, piece) in capped.iter().enumerate() {
+            assert_eq!(piece.chunk_index, index as i64);
+            assert_eq!(piece.start_offset, previous_end, "the pieces tile the body");
+            assert!(
+                piece.block_type == "Paragraph"
+                    || piece.block_type == format!("Paragraph{CONTINUATION_SUFFIX}"),
+                "{piece:?}"
+            );
+            assert_eq!(
+                piece.chunk_text,
+                &body[piece.start_offset as usize..piece.end_offset as usize]
+            );
+            previous_end = piece.end_offset;
+        }
+        assert_eq!(previous_end, body.trim_end().len() as i64);
     }
 
     #[test]

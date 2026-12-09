@@ -109,6 +109,41 @@ changed, and stops re-encoding an image whose bytes never moved.
 
 ### Fixed
 
+- **A markdown body mordant cannot chunk aborted the document's import.**
+  mordant 0.11.0's `MarkdownChunker::get_all_chunks` panics with `byte range
+  starts at 2 but ends at 0` on a body like `"/\n:\n-:\n- "` (a node whose end
+  precedes its start; opticsWolf/mordant#1,
+  https://github.com/opticsWolf/mordant/issues/1, unfixed on main), and
+  `split_into_chunks` called it unguarded, so one document carrying that shape
+  failed its own import — and the process, for a caller that does not catch
+  it. The call is wrapped in `std::panic::catch_unwind`, and a panic falls back
+  to one `Paragraph` chunk from byte 0 to the body's last non-space byte, still
+  through `cap_chunk_budget`, so the size caps and the offset-tiling contract
+  hold; a `tracing::warn!` names the document and the panic message. The
+  default panic hook still prints the panic to stderr — silencing it around one
+  call needs `set_hook`, which is process-global and would race every other
+  thread in a server. The parser, linter, meta and `BasicReader` entry points
+  were audited on the crashing body and on 4000 generated ones and did not
+  panic, so only the chunker is guarded. The shrunk body is a unit test, and
+  the proptest regression seed that found it stays in
+  `tests/fuzz_robustness.proptest-regressions`.
+- **A strict reembed reported a vision model change as an encoding
+  difference.** `strict_vision_encoding` compared the precision and space pins
+  only, so switching `image_model_id` to another vision model paired with the
+  same text model planned `captions_only` and reported a space difference,
+  while the next image import fails `IMAGE_PIN_MISMATCH` until those rows move
+  — a note that never said so. The configured model id (`vision_identity`, no
+  session opened) is now compared with `embedding_image_model`, by id, exactly
+  as ingest decides whether the pins may follow the lane: when it differs, the
+  `images` block's `vision_encoding` carries `pinned_model` and
+  `configured_model` beside the precision and space fields it already had, and
+  the `note` says the graph's N vision rows were encoded by the pinned model,
+  that the next import is refused, and lists the ways out that refusal names —
+  one function builds them for both (`stale_pin_options`), and
+  `okf reembed --images reembed` is still offered only for a lane paired with
+  the graph's text model. A same-model precision or space change reports
+  exactly what it did, a deferred identity stays `"deferred"`, and strict still
+  re-encodes no vision row.
 - **A shared `okf-asset://` image failed the second document's import.**
   `asset_id` gave every document that references one stored asset the same
   `ImageAsset` id, while the caption route hashed a fallback caption naming

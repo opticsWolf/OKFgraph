@@ -483,6 +483,10 @@ impl VisionIdentity {
 /// that unifies it instead. The exact split is not knowable: hashes are opaque
 /// and blobs are never read, so nothing here counts rows per encoding.
 ///
+/// Another model is a switch, not a second encoding: ingest refuses it outright
+/// (`IMAGE_PIN_MISMATCH`) while a vision row still depends on the pins, so the
+/// report has to name that too or the note reads as a harmless precision move.
+///
 /// A build with no vision lane (`store,producer-sqlite` only) has nothing to
 /// compare, so neither variant is ever built there.
 #[cfg_attr(not(any(feature = "vision", feature = "external")), allow(dead_code))]
@@ -491,13 +495,18 @@ enum VisionEncoding {
     /// The lane stayed closed (`image_precision = auto`, or an external host
     /// with no session): nothing is guessed from settings alone.
     Deferred,
-    /// The configured lane encodes at another precision or space than the pins.
+    /// The configured lane names another model than the pins, or encodes at
+    /// another precision or space.
     Differs(VisionEncodingDiff),
 }
 
 /// The two sides of a [`VisionEncoding::Differs`], as the report names them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct VisionEncodingDiff {
+    /// The configured model and the one the graph's vision rows were encoded
+    /// with, when they are not the same. `None` keeps a same-model precision or
+    /// space change reporting exactly what it did before.
+    model_switch: Option<(String, String)>,
     pinned_precision: Option<String>,
     configured_precision: Option<String>,
     pinned_space: Option<String>,
@@ -509,7 +518,7 @@ struct VisionEncodingDiff {
 
 impl VisionEncodingDiff {
     fn json(&self) -> Map<String, Json> {
-        Map::from_iter([
+        let mut out = Map::from_iter([
             (
                 "pinned_precision".to_string(),
                 self.pinned_precision
@@ -538,19 +547,37 @@ impl VisionEncodingDiff {
                     .map(Json::String)
                     .unwrap_or(Json::Null),
             ),
-        ])
+        ]);
+        if let Some((pinned, configured)) = &self.model_switch {
+            out.insert("pinned_model".into(), Json::String(pinned.clone()));
+            out.insert("configured_model".into(), Json::String(configured.clone()));
+        }
+        out
     }
 
     /// The sentence the `images` block carries, naming both sides and the
     /// remedy. `vision` is how many rows may be spread over the two encodings:
     /// which of them are at which is not knowable, so it says "may be".
+    ///
+    /// A model switch is not a split: every vision row was encoded by the pinned
+    /// model, and the next import refuses until they move, so the note says what
+    /// the refusal would say and names the same ways out of it.
     fn note(&self, vision: i64) -> String {
+        let Some((pinned, configured)) = &self.model_switch else {
+            return format!(
+                "the graph is pinned to {} but the vision lane encodes at {}; some of the \
+                 {vision} vision row(s) may be at either encoding; {}",
+                encoding_side(&self.pinned_precision, &self.pinned_space),
+                encoding_side(&self.configured_precision, &self.configured_space),
+                crate::image_ingest::mixed_encoding_remedy(self.paired)
+            );
+        };
         format!(
-            "the graph is pinned to {} but the vision lane encodes at {}; some of the {vision} \
-             vision row(s) may be at either encoding; {}",
-            encoding_side(&self.pinned_precision, &self.pinned_space),
-            encoding_side(&self.configured_precision, &self.configured_space),
-            crate::image_ingest::mixed_encoding_remedy(self.paired)
+            "the graph's {vision} vision row(s) were encoded by '{pinned}', the configured lane is \
+             '{configured}'; the next image import is refused (IMAGE_PIN_MISMATCH) until they \
+             move; {}",
+            crate::image_ingest::stale_pin_options(pinned, configured, vision, self.paired)
+                .join("; ")
         )
     }
 }
@@ -1368,12 +1395,22 @@ impl Router {
     /// Only a comparison happens here: `strict` itself never re-encodes a
     /// vision row, so the report names the state and leaves the remedy to the
     /// plan's `note`.
+    ///
+    /// Another model is compared first and by id, exactly as ingest decides
+    /// whether the pins may follow the lane: no pin (a graph from before image
+    /// pins) is not a mismatch, and a pin naming another model is a switch that
+    /// the next import refuses while a vision row still depends on it.
     #[cfg(any(feature = "vision", feature = "external"))]
     fn strict_vision_encoding(&self) -> Result<Option<VisionEncoding>> {
         let identity = self.vision_identity()?;
         if !identity.resolved {
             return Ok(Some(VisionEncoding::Deferred));
         }
+        let pinned_model = self.store.meta_text("embedding_image_model")?;
+        let model_switch = pinned_model
+            .as_deref()
+            .filter(|pinned| *pinned != identity.model.as_str())
+            .map(|pinned| (pinned.to_string(), identity.model.clone()));
         // An external host serves its vectors under a name of its own and
         // names no numerics, so only a precision it states is compared.
         let configured_precision = identity
@@ -1396,11 +1433,12 @@ impl Router {
             (Some(pinned), Some(configured)) => pinned != configured,
             _ => false,
         };
-        if !precision_moved && !space_moved {
+        if model_switch.is_none() && !precision_moved && !space_moved {
             return Ok(None);
         }
         let paired = identity.partner.as_deref() == Some(self.settings.model_id.as_str());
         Ok(Some(VisionEncoding::Differs(VisionEncodingDiff {
+            model_switch,
             pinned_precision: pinned_code.map(crate::image_ingest::precision_label),
             configured_precision,
             pinned_space,
@@ -8633,6 +8671,180 @@ mod tests {
         assert!(
             !note.contains("re-encodes the ones that differ"),
             "the remedy must be one that runs: {note}"
+        );
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+    }
+
+    /// A vision model switch that keeps the text partner: `strict` still plans
+    /// `captions_only` — the stored rows answer the graph's text model — but the
+    /// report names the two models and the refusal the next import would make,
+    /// with every way out that refusal names. The configured lane lands on the
+    /// pinned precision and space, so the model is the only difference there is.
+    /// Nothing is re-encoded, and the pins and the stored vector stay as they
+    /// were.
+    #[test]
+    fn strict_names_a_vision_model_switch_and_the_refusal_it_earns() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut router = reembed_vision_router(dir.path(), 32, "omni");
+        let data = [0x89u8, b'P', b'N', b'G'];
+        add_image_full(
+            &router,
+            "imgv",
+            "vision-onnx",
+            "a chart of sales",
+            "sales chart",
+            &crate::image_ingest::vision_hash(VISION_MODEL, "fp16", &data),
+            9.0,
+            &data,
+        );
+        // The row carries the pinned lane's hash; another vision model now
+        // answers to the same text model, at the same precision and space.
+        pin_image(
+            &router,
+            VISION_MODEL,
+            16,
+            "test/text-new",
+            "vision-space-old",
+        );
+        let calls = install_vision_at(
+            &router,
+            Some("test/text-new"),
+            Some("vision-space-old"),
+            "fp16",
+            None,
+        );
+        router.settings.image_model_id = Some("test/vision-2".into());
+
+        let dry = router
+            .call("reembed", &dry_run_params())
+            .expect("strict dry run");
+        assert_eq!(dry["images"]["plan"], "captions_only", "{dry}");
+        assert_eq!(dry["images"]["vision"], 1);
+        let encoding = &dry["images"]["vision_encoding"];
+        assert_eq!(encoding["pinned_model"], VISION_MODEL);
+        assert_eq!(encoding["configured_model"], "test/vision-2");
+        assert_eq!(encoding["pinned_precision"], "fp16");
+        assert_eq!(encoding["configured_precision"], "fp16");
+        assert_eq!(
+            encoding["pinned_space"], encoding["configured_space"],
+            "the space did not move: the model is the whole difference"
+        );
+        let note = dry["images"]["note"].as_str().expect("a note");
+        for mention in [
+            "1 vision row(s) were encoded by 'test/vision-1'",
+            "IMAGE_PIN_MISMATCH",
+            "`okf reembed --images reembed`: re-encode the 1 vision row(s) with 'test/vision-2'",
+            "`okf reembed --images demote`",
+            "set embedding.image_model_id back to 'test/vision-1'",
+        ] {
+            assert!(note.contains(mention), "{mention} is missing: {note}");
+        }
+        assert!(
+            dry["images"].get("reason").is_none(),
+            "strict does not refuse: {dry}"
+        );
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            0,
+            "a dry run encodes nothing"
+        );
+
+        let report = router.call("reembed", &Map::new()).expect("strict reembed");
+        assert_eq!(report["images"]["plan"], "captions_only", "{report}");
+        assert_eq!(
+            report["images"]["vision_encoding"], dry["images"]["vision_encoding"],
+            "the same block on the real run"
+        );
+        assert_eq!(report["images"]["note"], dry["images"]["note"]);
+        assert_eq!(report["images"]["vision_kept"], 1);
+        let row = image_row(&router, "imgv");
+        assert_eq!(row.vector, vec![9.0; REEMBED_DIM as usize]);
+        assert_eq!(
+            row.hash,
+            crate::image_ingest::vision_hash(VISION_MODEL, "fp16", &data)
+        );
+        // The pins still describe the stored row: strict moved nothing.
+        assert_eq!(
+            router.store.meta_text("embedding_image_model").unwrap(),
+            Some(VISION_MODEL.into())
+        );
+        assert_eq!(
+            router.store.meta_int("embedding_image_precision").unwrap(),
+            Some(16)
+        );
+        assert_eq!(
+            router.store.meta_text("embedding_image_space").unwrap(),
+            Some("vision-space-old".into())
+        );
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            0,
+            "strict re-encodes no vision row"
+        );
+    }
+
+    /// The same switch with a configured lane that answers another text model:
+    /// `images=reembed` would refuse it, so the note keeps the refusal and the
+    /// remedies that can run, and never names a command that would dead-end.
+    #[test]
+    fn strict_omits_the_reembed_remedy_for_an_unpaired_model_switch() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut router = reembed_vision_router(dir.path(), 32, "omni");
+        let data = [0x89u8, b'P', b'N', b'G'];
+        add_image_full(
+            &router,
+            "imgv",
+            "vision-onnx",
+            "a chart of sales",
+            "sales chart",
+            &crate::image_ingest::vision_hash(VISION_MODEL, "fp16", &data),
+            9.0,
+            &data,
+        );
+        pin_image(
+            &router,
+            VISION_MODEL,
+            16,
+            "test/text-new",
+            "vision-space-old",
+        );
+        let calls = install_vision_at(
+            &router,
+            Some("test/text-old"),
+            Some("vision-space-new"),
+            "fp16",
+            None,
+        );
+        router.settings.image_model_id = Some("test/vision-2".into());
+
+        let dry = router
+            .call("reembed", &dry_run_params())
+            .expect("strict dry run");
+        assert_eq!(dry["images"]["plan"], "captions_only", "{dry}");
+        let encoding = &dry["images"]["vision_encoding"];
+        assert_eq!(encoding["pinned_model"], VISION_MODEL);
+        assert_eq!(encoding["configured_model"], "test/vision-2");
+        let note = dry["images"]["note"].as_str().expect("a note");
+        for mention in [
+            "1 vision row(s) were encoded by 'test/vision-1'",
+            "IMAGE_PIN_MISMATCH",
+            "`okf reembed --images demote`",
+            "set embedding.image_model_id back to 'test/vision-1'",
+        ] {
+            assert!(note.contains(mention), "{mention} is missing: {note}");
+        }
+        assert!(
+            !note.contains("re-encode the 1 vision row(s) with"),
+            "reembed refuses this lane, so it is no remedy: {note}"
+        );
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+
+        let report = router.call("reembed", &Map::new()).expect("strict reembed");
+        assert_eq!(report["images"]["plan"], "captions_only", "{report}");
+        assert_eq!(report["images"]["note"], dry["images"]["note"]);
+        assert_eq!(
+            image_row(&router, "imgv").vector,
+            vec![9.0; REEMBED_DIM as usize]
         );
         assert_eq!(calls.load(Ordering::Acquire), 0);
     }

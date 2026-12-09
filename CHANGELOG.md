@@ -88,8 +88,8 @@ changed, and stops re-encoding an image whose bytes never moved.
   model (a custom repo, a mirror) keeps today's behaviour: no pairing is
   claimed, so none is refused. A graph an older fallback pinned re-imports
   without a pin error and moves its unreachable vision rows onto the caption
-  route (their `vision_hash` no longer matches the `text_hash`), leaving the
-  stale pins for a demote to clear.
+  route (their `vision_hash` no longer matches the `text_hash`); the import
+  that moves the last one clears the pins that described it.
 - **`images=demote` also holds in `optional`/`omni` when the vision lane is
   the implicit mismatched fallback.** The mode gate exists because a re-import
   would re-promote demoted rows; with an implicit lane ingest now routes to
@@ -144,6 +144,23 @@ changed, and stops re-encoding an image whose bytes never moved.
   the graph's text model. A same-model precision or space change reports
   exactly what it did, a deferred identity stays `"deferred"`, and strict still
   re-encodes no vision row.
+- **The image pins outlived the last vision row.** The pins
+  (`embedding_image_model`, `embedding_image_space`,
+  `embedding_image_text_partner`, `embedding_image_precision`) describe the
+  encoding of the stored vision vectors, but only a vision import
+  (`pin_image_graph`) or `images=demote` ever removed them, so a graph that
+  deleted or rewrote its last vision row kept naming an encoder it no longer
+  held. Every path that removes an `ImageAsset` row or moves one off the vision
+  route — a concept purge (`purge_concept`, shared by the tombstone sweep and
+  the deleted-file sweep), ingest's orphan unlink
+  (`Store::delete_image_asset_on`) and an import that rewrites a vision row as
+  a caption row — now runs the removal, a `LIMIT 1` `vision-onnx` existence
+  probe (`Store::has_vision_rows_on`, the probe `pin_info` already used) and
+  the pin deletion (`Store::clear_image_pins_if_unused_on`) in one
+  `with_write_tx`, logging one `tracing::info!` when it clears them. Caption
+  rows never keep the vision pins alive, and `embedding_image_text_space` is
+  not part of the group: it names the text engine's space, which the caption
+  rows still hold vectors in.
 - **A shared `okf-asset://` image failed the second document's import.**
   `asset_id` gave every document that references one stored asset the same
   `ImageAsset` id, while the caption route hashed a fallback caption naming

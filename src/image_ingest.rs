@@ -1204,6 +1204,11 @@ pub fn ingest_concept_images(
         // document to it, and bumps `write_epoch` once. A failure rolls all
         // three back instead of leaving the image gone until the next import.
         store.with_write_tx(|conn| {
+            // A vision row rewritten as a caption row is the graph losing a
+            // vision vector: the pins that described the old encoding go with
+            // it when this was the last one.
+            let was_vision =
+                Store::image_asset_route_on(conn, &img.asset_id)?.as_deref() == Some("vision-onnx");
             Store::upsert_image_asset_on(
                 conn,
                 &img.asset_id,
@@ -1217,6 +1222,9 @@ pub fn ingest_concept_images(
                 &embedding,
             )?;
             Store::link_image_asset_on(conn, concept_id, &img.asset_id)?;
+            if was_vision && route_name != "vision-onnx" {
+                Store::clear_image_pins_if_unused_on(conn)?;
+            }
             Store::bump_write_epoch_on(conn)
         })?;
     }
@@ -3003,12 +3011,21 @@ mod tests {
         assert_eq!(caption, "sales chart");
         assert_eq!(hash, crate::image_ingest::text_hash("sales chart"));
         assert_eq!(vector, vec![3.0, 3.0, 3.0], "encoded by the text lane");
-        // Ingest never moves a pin: the stale ones stay until a demote clears
-        // them, and the next import still routes to captions.
-        assert_eq!(
-            store.meta_text("embedding_image_model").expect("pin"),
-            Some(nano_vision.into())
+        // The row that held the fallback's vector is a caption row now, so the
+        // import clears the pins that described it: nothing claims a vision
+        // encoding this graph no longer holds, and the next import still routes
+        // to captions.
+        assert!(
+            store
+                .meta_text("embedding_image_model")
+                .expect("pin")
+                .is_none(),
+            "the last vision row took the pins with it"
         );
+        assert!(store
+            .meta_int("embedding_image_precision")
+            .expect("pin")
+            .is_none());
         assert_eq!(
             ingest(
                 &now,
@@ -3731,5 +3748,275 @@ mod tests {
         assert!(super::ip_blocked("fe80::1".parse().unwrap()));
         assert!(super::ip_blocked("ff02::1".parse().unwrap()));
         assert!(!super::ip_blocked("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    /// A second vision lane: another model, another space and another
+    /// precision, so the pins it writes differ from the ones a graph carried
+    /// before its rows went away.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    struct NewLaneVision;
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    impl std::fmt::Debug for NewLaneVision {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("NewLaneVision").finish()
+        }
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    impl VisionEncoder for NewLaneVision {
+        fn encode_image(&self, _data: &[u8]) -> Result<Vec<f32>> {
+            Ok(vec![5.0; 3])
+        }
+        fn model_id(&self) -> &str {
+            "test/vision-new"
+        }
+        fn dim(&self) -> usize {
+            3
+        }
+        fn used_cuda(&self) -> bool {
+            false
+        }
+        fn precision(&self) -> &str {
+            "fp16"
+        }
+        fn space(&self) -> Option<String> {
+            Some("vision-space-new".into())
+        }
+        fn text_partner(&self) -> Option<&str> {
+            Some("google/embeddinggemma-2")
+        }
+    }
+
+    /// A bundle with one image, a concept that imports it, and the pinned
+    /// vision lane `PinVision` behind a preloaded pool.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    fn vision_import_store(dir: &std::path::Path) -> (Store, Settings, Pools, std::path::PathBuf) {
+        let bundle = dir.join("bundle");
+        std::fs::create_dir_all(&bundle).expect("bundle");
+        std::fs::write(bundle.join("chart.png"), [0x89, b'P', b'N', b'G']).expect("image");
+        let (store, settings) = ingest_store(dir);
+        store
+            .write(
+                "CREATE (:Concept {id: 'notes/q3', type: 'note', title: 'Q3'})",
+                vec![],
+            )
+            .expect("concept");
+        let pools = Pools::new();
+        pools.vision.preload(std::sync::Arc::new(PinVision {
+            model_id: "google/embeddinggemma-2-vision",
+            partner: Some("google/embeddinggemma-2"),
+        }));
+        (store, settings, pools, bundle)
+    }
+
+    /// The orphan unlink is a removal path: when the document stops referencing
+    /// the graph's last vision row, the row and the image pins that described it
+    /// go in one transaction, so nothing keeps naming an encoder the graph no
+    /// longer holds.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn orphaning_the_last_vision_row_clears_the_image_pins() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (store, settings, pools, bundle) = vision_import_store(dir.path());
+        let ingest = |body: &str| {
+            ingest_concept_images(
+                &store,
+                &settings,
+                &PinText,
+                &pools,
+                "notes/q3",
+                body,
+                Some(&bundle),
+                Some(&bundle),
+            )
+            .expect("ingest")
+        };
+        assert_eq!(ingest("![sales chart](chart.png)"), 1);
+        assert_eq!(
+            store
+                .meta_text("embedding_image_model")
+                .expect("pin")
+                .as_deref(),
+            Some("google/embeddinggemma-2-vision")
+        );
+
+        assert_eq!(ingest("the chart is gone"), 0);
+
+        assert_eq!(store.count_image_assets().expect("assets"), 0);
+        assert!(
+            store
+                .meta_text("embedding_image_model")
+                .expect("pin")
+                .is_none(),
+            "the pins went with the last vision row"
+        );
+        assert!(store
+            .meta_text("embedding_image_space")
+            .expect("pin")
+            .is_none());
+        assert!(store
+            .meta_text("embedding_image_text_partner")
+            .expect("pin")
+            .is_none());
+        assert!(store
+            .meta_int("embedding_image_precision")
+            .expect("pin")
+            .is_none());
+        assert_eq!(
+            store.pin_info().expect("pin info")["image"]["pinned_model"],
+            Json::Null
+        );
+    }
+
+    /// An import that routes the rows to captions rewrites a stored vision row
+    /// onto the text route. That is the graph losing a vision vector without
+    /// deleting a row, so the pins go with it — and the text space pin, which
+    /// names the space the caption vector now lives in, stays.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn a_caption_rewrite_of_the_last_vision_row_clears_the_image_pins() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (store, settings, pools, bundle) = vision_import_store(dir.path());
+        assert_eq!(
+            ingest_concept_images(
+                &store,
+                &settings,
+                &PinText,
+                &pools,
+                "notes/q3",
+                "![sales chart](chart.png)",
+                Some(&bundle),
+                Some(&bundle),
+            )
+            .expect("vision ingest"),
+            1
+        );
+        let id = store.list_images("notes/q3").expect("images")[0]
+            .get("id")
+            .and_then(|value| value.as_str())
+            .expect("asset id")
+            .to_string();
+        let (route, ..) = asset_row(&store, &id);
+        assert_eq!(route, "vision-onnx");
+        let text_space = store
+            .meta_text("embedding_image_text_space")
+            .expect("pin")
+            .expect("text space pin");
+
+        let mut caption_settings = settings.clone();
+        caption_settings.mode = "text".into();
+        assert_eq!(
+            ingest_concept_images(
+                &store,
+                &caption_settings,
+                &PinText,
+                &pools,
+                "notes/q3",
+                "![sales chart](chart.png)",
+                Some(&bundle),
+                Some(&bundle),
+            )
+            .expect("caption ingest"),
+            1
+        );
+
+        let (route, ..) = asset_row(&store, &id);
+        assert_eq!(route, "text", "the row moved off the vision route");
+        assert!(store
+            .meta_text("embedding_image_model")
+            .expect("pin")
+            .is_none());
+        assert!(store
+            .meta_int("embedding_image_precision")
+            .expect("pin")
+            .is_none());
+        assert_eq!(
+            store
+                .meta_text("embedding_image_text_space")
+                .expect("pin")
+                .as_deref(),
+            Some(text_space.as_str()),
+            "the caption vector still lives in the pinned text space"
+        );
+    }
+
+    /// Once the last vision row is gone, the pins are too, so a vision import of
+    /// a lane that differs from them pins itself: no stale-pin refusal, and
+    /// `pin_info` names the lane that actually encoded the rows.
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn a_vision_import_re_pins_a_graph_whose_last_vision_row_was_purged() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (store, settings, pools, bundle) = vision_import_store(dir.path());
+        assert_eq!(
+            ingest_concept_images(
+                &store,
+                &settings,
+                &PinText,
+                &pools,
+                "notes/q3",
+                "![sales chart](chart.png)",
+                Some(&bundle),
+                Some(&bundle),
+            )
+            .expect("vision ingest"),
+            1
+        );
+        crate::purge::purge_concept(&store, "notes/q3").expect("purge");
+        assert_eq!(store.count_image_assets().expect("assets"), 0);
+        assert!(store
+            .meta_text("embedding_image_model")
+            .expect("pin")
+            .is_none());
+
+        // Another lane, another space and another precision: the graph holds no
+        // vector from the old pins, so nothing may refuse the new ones.
+        let mut new_settings = settings.clone();
+        new_settings.image_model_id = Some("test/vision-new".into());
+        pools.vision.preload(std::sync::Arc::new(NewLaneVision));
+        store
+            .write(
+                "CREATE (:Concept {id: 'notes/q3', type: 'note', title: 'Q3'})",
+                vec![],
+            )
+            .expect("concept");
+        assert_eq!(
+            ingest_concept_images(
+                &store,
+                &new_settings,
+                &PinText,
+                &pools,
+                "notes/q3",
+                "![sales chart](chart.png)",
+                Some(&bundle),
+                Some(&bundle),
+            )
+            .expect("a graph with no vision row refuses no lane"),
+            1
+        );
+
+        assert_eq!(
+            store
+                .meta_text("embedding_image_model")
+                .expect("pin")
+                .as_deref(),
+            Some("test/vision-new")
+        );
+        assert_eq!(
+            store
+                .meta_text("embedding_image_space")
+                .expect("pin")
+                .as_deref(),
+            Some("vision-space-new")
+        );
+        assert_eq!(
+            store.meta_int("embedding_image_precision").expect("pin"),
+            Some(16)
+        );
+        let info = store.pin_info().expect("pin info");
+        assert_eq!(info["image"]["pinned_model"], "test/vision-new");
+        assert_eq!(info["image"]["pinned_space"], "vision-space-new");
+        assert_eq!(info["image"]["pinned_precision"], "fp16");
     }
 }

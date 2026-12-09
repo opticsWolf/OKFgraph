@@ -317,25 +317,17 @@ pub fn purge_concept(store: &Store, concept_id: &str) -> Result<()> {
         "MATCH (c:Concept {id: $id}) DETACH DELETE c",
         vec![("id", Value::String(concept_id.into()))],
     )?;
-    for row in assets {
-        let asset_id = row.get("id").and_then(Json::as_str).unwrap_or_default();
-        let refs = store.query(
-            "MATCH (i:ImageAsset {id: $id}) OPTIONAL MATCH (i)<-[:INCLUDES_ASSET]-(c:Concept) \
-             RETURN count(c) AS n",
-            vec![("id", Value::String(asset_id.into()))],
-        )?;
-        let refs = refs
-            .first()
-            .and_then(|row| row.get("n"))
-            .and_then(Json::as_i64)
-            .unwrap_or(0);
-        if refs == 0 {
-            store.write(
-                "MATCH (i:ImageAsset {id: $id}) DELETE i",
-                vec![("id", Value::String(asset_id.into()))],
-            )?;
+    // The rows the detached concept left behind, and the image pins with them.
+    // One transaction: a purge that takes the graph's last vision vector away
+    // must not leave the pins claiming a vision encoding nothing holds, and a
+    // partial purge must not clear pins a surviving row still needs.
+    store.with_write_tx(|conn| {
+        for row in &assets {
+            let asset_id = row.get("id").and_then(Json::as_str).unwrap_or_default();
+            Store::delete_orphan_image_asset_on(conn, asset_id)?;
         }
-    }
+        Ok(())
+    })?;
     store.write(
         "MATCH (b:BrokenLink {source_id: $id}) DELETE b",
         vec![("id", Value::String(concept_id.into()))],
@@ -532,5 +524,157 @@ mod tests {
             )
             .expect("backdate tombstone");
         assert!(!recover(&store, "alpha").expect("recover"));
+    }
+
+    /// A graph the image pins of one vision import describe: the model, its
+    /// native space, the text partner its vectors answer to, the precision —
+    /// and the text space, which belongs to the text engine rather than to the
+    /// vision lane.
+    fn pinned_store(path: &std::path::Path) -> Store {
+        Store::init(path, 3).expect("init");
+        let settings = Settings::from_map(&Map::from_iter([(
+            "db_path".to_string(),
+            Json::String(path.to_string_lossy().into_owned()),
+        )]))
+        .expect("settings");
+        let store = Store::open_writable(&settings).expect("store");
+        store
+            .set_meta_text("embedding_image_model", "test/vision-old")
+            .expect("model pin");
+        store
+            .set_meta_text("embedding_image_space", "vision-space-old")
+            .expect("space pin");
+        store
+            .set_meta_text("embedding_image_text_partner", "test/text")
+            .expect("partner pin");
+        store
+            .set_meta_int("embedding_image_precision", 16)
+            .expect("precision pin");
+        store
+            .set_meta_text("embedding_image_text_space", "text-space")
+            .expect("text space pin");
+        store
+    }
+
+    /// One concept, linked to one image row on `route`.
+    fn concept_with_image(store: &Store, concept_id: &str, asset_id: &str, route: &str) {
+        store
+            .write(
+                "CREATE (:Concept {id: $id, type: 'note', title: $id})",
+                vec![("id", Value::String(concept_id.into()))],
+            )
+            .expect("concept");
+        store
+            .write(
+                "CREATE (:ImageAsset {id: $id, embed_route: $route, content_hash: 'hash'})",
+                vec![
+                    ("id", Value::String(asset_id.into())),
+                    ("route", Value::String(route.into())),
+                ],
+            )
+            .expect("asset");
+        store
+            .write(
+                "MATCH (c:Concept {id: $cid}), (i:ImageAsset {id: $iid}) \
+                 MERGE (c)-[:INCLUDES_ASSET]->(i)",
+                vec![
+                    ("cid", Value::String(concept_id.into())),
+                    ("iid", Value::String(asset_id.into())),
+                ],
+            )
+            .expect("link");
+    }
+
+    /// The four vision pins are gone; `embedding_image_text_space` stays, since
+    /// the caption rows still hold vectors in the space it names, and `pin_info`
+    /// no longer names a pinned image model.
+    fn assert_vision_pins_cleared(store: &Store) {
+        assert!(
+            store
+                .meta_text("embedding_image_model")
+                .expect("pin")
+                .is_none(),
+            "the model pin went with the last vision row"
+        );
+        assert!(store
+            .meta_text("embedding_image_space")
+            .expect("pin")
+            .is_none());
+        assert!(store
+            .meta_text("embedding_image_text_partner")
+            .expect("pin")
+            .is_none());
+        assert!(store
+            .meta_int("embedding_image_precision")
+            .expect("pin")
+            .is_none());
+        assert_eq!(
+            store
+                .meta_text("embedding_image_text_space")
+                .expect("pin")
+                .as_deref(),
+            Some("text-space"),
+            "the text space is not a vision pin"
+        );
+        assert_eq!(
+            store.pin_info().expect("pin info")["image"]["pinned_model"],
+            Json::Null
+        );
+    }
+
+    /// A purge that takes the graph's last vision vector away takes the image
+    /// pins with it: nothing keeps naming an encoder the graph no longer holds.
+    #[test]
+    fn purging_the_last_vision_row_clears_the_image_pins() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = pinned_store(&dir.path().join("purge-last-vision.db"));
+        concept_with_image(&store, "notes/a", "img-v", "vision-onnx");
+
+        purge_concept(&store, "notes/a").expect("purge");
+
+        assert_eq!(store.count_image_assets().expect("assets"), 0);
+        assert_vision_pins_cleared(&store);
+    }
+
+    /// Another vision row still holds a vector from the pins, so the purge that
+    /// removed one of two leaves them alone.
+    #[test]
+    fn purging_one_vision_row_keeps_the_pins_another_one_uses() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = pinned_store(&dir.path().join("purge-one-vision.db"));
+        concept_with_image(&store, "notes/a", "img-a", "vision-onnx");
+        concept_with_image(&store, "notes/b", "img-b", "vision-onnx");
+
+        purge_concept(&store, "notes/a").expect("purge");
+
+        assert_eq!(store.count_image_assets().expect("assets"), 1);
+        assert_eq!(
+            store
+                .meta_text("embedding_image_model")
+                .expect("pin")
+                .as_deref(),
+            Some("test/vision-old"),
+            "a stored vision vector still reads the pin"
+        );
+        assert_eq!(
+            store.meta_int("embedding_image_precision").expect("pin"),
+            Some(16)
+        );
+    }
+
+    /// Caption rows never keep the vision pins alive: a graph whose only image
+    /// left holds a text-engine vector keeps the text space pin and drops the
+    /// vision ones.
+    #[test]
+    fn a_caption_only_graph_clears_the_stale_vision_pins() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = pinned_store(&dir.path().join("purge-caption-only.db"));
+        concept_with_image(&store, "notes/a", "img-v", "vision-onnx");
+        concept_with_image(&store, "notes/b", "img-c", "text");
+
+        purge_concept(&store, "notes/a").expect("purge");
+
+        assert_eq!(store.count_image_assets().expect("assets"), 1);
+        assert_vision_pins_cleared(&store);
     }
 }

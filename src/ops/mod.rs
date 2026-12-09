@@ -1964,10 +1964,9 @@ impl Router {
             // One transaction: a graph is either fully demoted — no vision
             // pin left, nothing naming a vision space — or unchanged.
             ImagePlan::Demote { .. } => self.store.with_write_tx(|conn| {
-                Store::delete_meta_text_on(conn, "embedding_image_model")?;
-                Store::delete_meta_text_on(conn, "embedding_image_space")?;
-                Store::delete_meta_text_on(conn, "embedding_image_text_partner")?;
-                Store::delete_meta_int_on(conn, "embedding_image_precision")?;
+                Store::clear_image_pins_on(conn)?;
+                // A demote re-encodes every row itself, so the text space is
+                // rewritten from the lane below rather than trusted.
                 Store::delete_meta_text_on(conn, "embedding_image_text_space")?;
                 Ok(())
             })?,

@@ -467,6 +467,55 @@ impl Store {
         )
     }
 
+    /// Whether any image pin is stored: the model the vision rows answer to, or
+    /// the precision its vectors were encoded at. Cheap enough to gate a vision
+    /// row probe that has no index behind it.
+    fn has_image_pins_on(conn: &Connection<'_>) -> Result<bool> {
+        Ok(Self::meta_text_on(conn, "embedding_image_model")?.is_some()
+            || Self::meta_int_on(conn, "embedding_image_precision")?.is_some())
+    }
+
+    /// Delete the image pins only a vision row can keep true: the model
+    /// (`embedding_image_model`), the space its vectors live in
+    /// (`embedding_image_space`), the text model those vectors answer to
+    /// (`embedding_image_text_partner`) and their precision
+    /// (`embedding_image_precision`).
+    ///
+    /// `embedding_image_text_space` stays: it names the text engine's space,
+    /// which the caption rows still hold vectors in, and both writers of it
+    /// (ingest's set-if-absent and a reembed) rewrite it from the live lane. A
+    /// pin nothing depends on names an encoding the graph no longer holds, so
+    /// the next vision import must be free to re-pin from its own lane.
+    pub fn clear_image_pins_on(conn: &Connection<'_>) -> Result<()> {
+        for key in [
+            "embedding_image_model",
+            "embedding_image_space",
+            "embedding_image_text_partner",
+        ] {
+            Self::delete_meta_text_on(conn, key)?;
+        }
+        Self::delete_meta_int_on(conn, "embedding_image_precision")
+    }
+
+    /// Clear the image pins when the last vision row is gone. Call it in the
+    /// same transaction as the removal: a graph is never left claiming a vision
+    /// encoding it does not hold, and a caller that removed a row and then finds
+    /// a survivor here leaves the pins alone.
+    ///
+    /// Caption rows never keep the pins alive — they hold a vector from the text
+    /// engine, which the text pins already describe.
+    pub fn clear_image_pins_if_unused_on(conn: &Connection<'_>) -> Result<bool> {
+        if !Self::has_image_pins_on(conn)? || Self::has_vision_rows_on(conn)? {
+            return Ok(false);
+        }
+        Self::clear_image_pins_on(conn)?;
+        tracing::info!(
+            "image pins cleared: no vision row holds a vector from them any more, so the next \
+             vision import pins its own lane"
+        );
+        Ok(true)
+    }
+
     pub fn drop_search_indexes(&self) -> Result<()> {
         self.with_write_conn(|conn| {
             for sql in [
@@ -1338,12 +1387,16 @@ impl Store {
     }
 
     pub fn delete_image_asset(&self, concept_id: &str, asset_id: &str) -> Result<()> {
-        self.with_write_conn(|conn| Self::delete_image_asset_on(conn, concept_id, asset_id))
+        self.with_write_tx(|conn| Self::delete_image_asset_on(conn, concept_id, asset_id))
     }
 
     /// Unlink one concept from an asset, and drop the asset only when no other
     /// concept still links it. The `*_on` form lets the caller do it in the
     /// same transaction as the `write_epoch` bump it needs.
+    ///
+    /// A dropped row is the last chance the image pins have: the probe and the
+    /// pin deletion run here, inside the caller's transaction, so an unlink that
+    /// takes the last vision row away also takes the pins that described it.
     pub fn delete_image_asset_on(
         conn: &Connection<'_>,
         concept_id: &str,
@@ -1359,7 +1412,35 @@ impl Store {
                 ("cid", Value::String(concept_id.into())),
                 ("iid", Value::String(asset_id.into())),
             ],
-        )
+        )?;
+        Self::clear_image_pins_if_unused_on(conn)?;
+        Ok(())
+    }
+
+    /// Drop one asset that no concept links any more, and the image pins with
+    /// it when it held the last vision vector. A purge deletes the concept
+    /// first, so the links are gone before the rows are: the guard here is the
+    /// only reference count left.
+    pub fn delete_orphan_image_asset_on(conn: &Connection<'_>, asset_id: &str) -> Result<()> {
+        Self::write_on(
+            conn,
+            "MATCH (i:ImageAsset {id: $id}) WHERE NOT (i)<-[:INCLUDES_ASSET]-() DELETE i",
+            vec![("id", Value::String(asset_id.into()))],
+        )?;
+        Self::clear_image_pins_if_unused_on(conn)?;
+        Ok(())
+    }
+
+    /// The route an image row is stored on, or `None` for a row that does not
+    /// exist yet. Ingest asks before it overwrites a row: a vision row rewritten
+    /// as a caption row is the last vision vector going away.
+    pub fn image_asset_route_on(conn: &Connection<'_>, asset_id: &str) -> Result<Option<String>> {
+        Ok(Self::scalar_on(
+            conn,
+            "MATCH (i:ImageAsset {id: $id}) RETURN i.embed_route AS route",
+            vec![("id", Value::String(asset_id.into()))],
+        )?
+        .and_then(|value| value.as_str().map(str::to_string)))
     }
 
     pub fn link_image_asset(&self, concept_id: &str, asset_id: &str) -> Result<()> {
@@ -1525,6 +1606,26 @@ impl Store {
             .and_then(|value| value.as_i64())
             .unwrap_or(0);
         Ok((caption, total - caption))
+    }
+
+    /// Whether one row holds a vector from a vision space. `embed_route` carries
+    /// no index, so this asks for one id instead of a count: the scan stops at
+    /// the first match.
+    pub fn has_vision_rows(&self) -> Result<bool> {
+        self.with_conn(Self::has_vision_rows_on)
+    }
+
+    /// The [`Store::has_vision_rows`] probe on an open transaction: the pin
+    /// writes and every image removal ask it whether the pins still describe a
+    /// stored vector before they move or delete them.
+    pub fn has_vision_rows_on(conn: &Connection<'_>) -> Result<bool> {
+        Ok(Self::scalar_on(
+            conn,
+            "MATCH (i:ImageAsset) WHERE i.embed_route = 'vision-onnx' \
+             RETURN i.id AS id LIMIT 1",
+            vec![],
+        )?
+        .is_some())
     }
 
     /// How many rows hold a vector from a vision space, counted on an open
@@ -2236,18 +2337,9 @@ impl Store {
         };
         // Image pins constrain the graph only while a vision row holds a vector
         // from them: ingest replaces a pin nothing depends on, and the reembed
-        // planner ignores them with no vision row. So a leftover pin — every
-        // vision row deleted, or a graph that ingests with mode=text — reports
-        // no mismatch, while the pinned values stay readable in `image`.
-        // `embed_route` carries no index, so ask for one id instead of a count:
-        // the scan stops at the first match.
-        let vision_rows = self
-            .scalar(
-                "MATCH (i:ImageAsset) WHERE i.embed_route = 'vision-onnx' \
-                 RETURN i.id AS id LIMIT 1",
-                vec![],
-            )?
-            .is_some();
+        // planner ignores them with no vision row. So a leftover pin reports no
+        // mismatch, while the pinned values stay readable in `image`.
+        let vision_rows = self.has_vision_rows()?;
         let image_mismatch = if vision_rows
             && pinned_image_model.is_some()
             && pinned_image_model.as_deref() != Some(configured_image_model.as_str())

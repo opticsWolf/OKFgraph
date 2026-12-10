@@ -16,6 +16,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod image;
+
 struct TempDir(PathBuf);
 
 impl Drop for TempDir {
@@ -49,6 +51,18 @@ const THOUGHTS_HONOURS: &[&str] = &[
     "folder",
 ];
 const PDF_HONOURS: &[&str] = &["pdf_path", "output_dir"];
+const IMAGE_HONOURS: &[&str] = &[
+    "image_path",
+    "caption",
+    "concept_id",
+    "title",
+    "description",
+    "tags",
+    "type",
+    "extra",
+    "materialize",
+    "folder",
+];
 /// Params Python accepts for every kind but does not include in the
 /// per-kind ignored-param check (they select the shared import pipeline).
 const COMMON_INGEST_PARAMS: &[&str] = &[
@@ -83,6 +97,7 @@ fn honours(kind: &str) -> &'static [&'static str] {
         "bib" => BIB_HONOURS,
         "thoughts" => THOUGHTS_HONOURS,
         "pdf" => PDF_HONOURS,
+        "image" => IMAGE_HONOURS,
         _ => &[],
     }
 }
@@ -92,7 +107,7 @@ fn validate(kind: &str, params: &Map<String, Json>) -> Result<()> {
     if allowed.is_empty() {
         return Err(OkfError::new(
             "BAD_VALUE",
-            format!("kind must be 'md', 'pdf', 'thoughts' or 'bib', got '{kind}'"),
+            format!("kind must be 'md', 'pdf', 'thoughts', 'image' or 'bib', got '{kind}'"),
         )
         .field("kind", Json::String(kind.into())));
     }
@@ -1806,9 +1821,10 @@ pub fn ingest(
         "bib" => ingest_bib(store, &settings, embedder, pools, params),
         "pdf" => ingest_pdf(store, &settings, embedder, pools, params),
         "thoughts" => ingest_thoughts(store, &settings, embedder, pools, params),
+        "image" => image::ingest_image(store, &settings, embedder, pools, params),
         _ => Err(OkfError::new(
             "BAD_VALUE",
-            format!("kind must be 'md', 'pdf', 'thoughts' or 'bib', got '{kind}'"),
+            format!("kind must be 'md', 'pdf', 'thoughts', 'image' or 'bib', got '{kind}'"),
         )
         .field("kind", Json::String(kind.into()))
         .op("ingest")),

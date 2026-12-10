@@ -64,7 +64,7 @@ tools (8 read/ingest + 3 write).
 | Follow CONTAINS / LINKS_TO | `traverse` start_id, relationship, depth 1–3 |
 | How two concepts connect | `traverse` start_id, target |
 | Browse a directory | `traverse` (empty start_id = root) |
-| Store markdown / PDF / reasoning / bibliography | `ingest` kind="md"\|"pdf"\|"thoughts"\|"bib" (okfgraph-ingest skill) |
+| Store markdown / PDF / reasoning / bibliography / an image | `ingest` kind="md"\|"pdf"\|"thoughts"\|"bib"\|"image" (okfgraph-ingest skill) |
 | Export | `export_bundle` output_dir (+ filters, flavor); `export_concept` concept_id, output_dir |
 | Edit knowledge in place | `update` concept_id (+ title/description/type/tags/add_tags/remove_tags) — pre-approved or harness-gated |
 | Retire a superseded decision | `supersede` old_id, new_id (typed supersedes link + 'superseded' tag; both markdown files rewritten) |

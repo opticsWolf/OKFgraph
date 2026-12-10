@@ -282,15 +282,17 @@ fn command_specs() -> Vec<Spec> {
         ),
         (
             "ingest",
-            "Add content: markdown, PDF/Office, thoughts or BibTeX",
+            "Add content: markdown, PDF/Office, thoughts, images or BibTeX",
             vec![
                 Arg::new("kind")
                     .long("kind")
                     .required(true)
-                    .value_parser(["md", "pdf", "thoughts", "bib"]),
+                    .value_parser(["md", "pdf", "thoughts", "bib", "image"]),
                 text("md-path"),
                 text("bib-path"),
                 Arg::new("pdf-path").long("pdf-path").num_args(1..),
+                text("image-path"),
+                text("caption"),
                 text("thoughts"),
                 text("topic"),
                 text("concept-id"),
@@ -1329,6 +1331,8 @@ fn ingest_cmd(
     for key in [
         "md-path",
         "bib-path",
+        "image-path",
+        "caption",
         "thoughts",
         "topic",
         "concept-id",
@@ -1420,6 +1424,7 @@ fn diff_params_key(name: &str) -> String {
         "md-path" => "md_path",
         "bib-path" => "bib_path",
         "pdf-path" => "pdf_path",
+        "image-path" => "image_path",
         "concept-id" => "concept_id",
         "output-dir" => "output_dir",
         "routing-mode" => "routing_mode",

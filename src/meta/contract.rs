@@ -278,9 +278,10 @@ ops! {
     ]
     /// `embed`: vectors from the graph's text engine.
     "embed" => EmbedParams -> EmbedResult { texts: Vec<String> } [task: String]
-    /// `ingest`: convert a source (`kind`: md, bib, thoughts, pdf, ...) into concepts.
+    /// `ingest`: convert a source (`kind`: md, bib, thoughts, pdf, image) into concepts.
     "ingest" => IngestParams -> Value { kind: String } [
-        md_path: String, bib_path: String, pdf_path: String, concept_id: String,
+        md_path: String, bib_path: String, pdf_path: String, image_path: String,
+        caption: String, concept_id: String,
         tags: Vec<String>, extra: Map<String, Value>, topic: String, materialize: bool,
         description: String, r#type: String, related: Value, thoughts: Value, title: String,
         folder: String, output_dir: String, auto_import: bool, force: bool, mode: String,

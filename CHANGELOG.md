@@ -14,6 +14,23 @@ changed, and stops re-encoding an image whose bytes never moved.
 
 ### Added
 
+- **`ingest kind="image"`**: a standalone png/jpeg/gif/webp file — or a
+  directory of them (no recursion, name order; what it cannot take is listed
+  in `skipped`) — becomes one small concept per image, with
+  `image_path`, `caption` (the alt text), and the `concept_id`, `title`,
+  `description`, `tags`, `type` (default `image`), `folder`, `extra` and
+  `materialize` parameters the markdown and thought kinds already have. The
+  format is read from the bytes, never the extension. The bytes are copied
+  into the bundle root's `_assets` store under a content-derived id
+  (`<sha256-prefix>.<ext>`) and the concept body references them as
+  `![caption](okf-asset://<id>)`, so the normal import pipeline writes the
+  ImageAsset row: no second image-writing path, the same image ingested
+  twice (or referenced from a markdown document) is one shared row, and a
+  re-ingest writes no row and no encode twice. The caption is also a
+  paragraph under the image, so the concept's own text search finds it. `mode`
+  decides the route as for any image (caption, or the pinned vision lane).
+  `materialize=true` also writes `<concept_id>.md` under the bundle root, so
+  `sync` and export keep working.
 - **`images` on `reembed`** (`okf reembed --images strict`, the default).
   Before an index is dropped or a vector written, the op plans the
   ImageAsset rows from pins and counts only — the `data` column is not read

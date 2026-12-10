@@ -25,7 +25,9 @@ use std::path::{Path, PathBuf};
 
 #[cfg(any(feature = "vision", feature = "external"))]
 const VISION_CONTRACT: &str = "smart32/min262144/max1310720/bicubic-rgb";
-const ASSET_STORE_DIRNAME: &str = "_assets";
+/// The directory inside a bundle root that holds the stored asset bytes.
+/// `pub(crate)` so `kind="image"` writes into the store this module reads.
+pub(crate) const ASSET_STORE_DIRNAME: &str = "_assets";
 const NAMESPACE: &str = "6f6b6661-0000-0000-0000-6f6b66617373";
 
 #[derive(Debug)]
@@ -220,19 +222,30 @@ impl IfEmpty for String {
     }
 }
 
+/// The MIME type of an image's leading bytes, or `None` when they are no
+/// format this crate stores. `pub(crate)` so `kind="image"` decides what it
+/// accepts from the same signature list the import uses: an extension alone
+/// never makes a file an image.
+pub(crate) fn sniff_signature(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return Some("image/png");
+    }
+    if head.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some("image/jpeg");
+    }
+    if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
 fn sniff_mime(data: Option<&[u8]>, filename: &str) -> String {
     if let Some(head) = data {
-        if head.starts_with(&[0x89, b'P', b'N', b'G']) {
-            return "image/png".into();
-        }
-        if head.starts_with(&[0xff, 0xd8, 0xff]) {
-            return "image/jpeg".into();
-        }
-        if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
-            return "image/gif".into();
-        }
-        if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
-            return "image/webp".into();
+        if let Some(mime) = sniff_signature(head) {
+            return mime.into();
         }
     }
     let lower = filename.to_ascii_lowercase();

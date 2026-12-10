@@ -2,9 +2,9 @@
 name: okfgraph-ingest
 description: >
   Feeding the OKFgraph knowledge graph: what to store, which ingest kind
-  to use (md, pdf, thoughts, bib), converter modes, and topic discipline. Use
+  to use (md, pdf, thoughts, bib, image), converter modes, and topic discipline. Use
   whenever persisting project knowledge — decisions, docs, papers,
-  bibliographies, or reasoning — through MCP (ingest) or CLI (okf ingest). Complements the
+  bibliographies, images, or reasoning — through MCP (ingest) or CLI (okf ingest). Complements the
   okfgraph-mcp and okfgraph-cli skills, which cover finding knowledge.
 ---
 
@@ -21,6 +21,7 @@ early, feed it structured.
 | Existing markdown (docs, notes, ADRs) | `md` | One file per call; bulk dirs via `okf import`. |
 | Papers, reports, scans | `pdf` (`--pdf-path` also takes Office: docx/xlsx/pptx, legacy doc/xls/ppt — bobine dispatches on extension; on the CLI also a folder or `*.pdf` pattern) | See converter modes below. |
 | Bibliography file | `bib` | One `reference` concept per `@entry` as `refs/<key>` (stable IDs — re-ingesting the same file upserts); malformed entries are reported, never fatal. |
+| A standalone image (diagram, screenshot, chart) | `image` | One small concept per file, body `![caption](okf-asset://<hash>)`; the bytes are copied into the bundle's `_assets` store, so the same image twice (or a document referencing it) is one shared row. |
 | Whole bundle directory changed | `okf import` (CLI) | Delta-aware: only changed files re-embed. |
 
 Rule of thumb: thoughts > md > pdf. Reasoning you already hold beats
@@ -62,6 +63,20 @@ re-extracting it from files.
 - `kind="bib"`: `bib_path` (+ optional `tags`, applied to every entry).
   IDs are `refs/<key>`; `data` → `{concept_ids, entry_count,
   skipped_entries}`.
+- `kind="image"`: `image_path` — one png/jpeg/gif/webp file, or a directory
+  of them (no recursion; anything else in it is listed in `skipped`). By
+  content, not extension: a text file named `.png` is `BAD_VALUE`. ID is
+  `images/<slug of the file stem>` (or `<folder>/<slug>`, or `concept_id`);
+  `title` defaults to the file stem, `type` to `image`. The bytes are copied
+  into `<bundle_root>/_assets/<content hash>.<ext>` and the body references
+  them as `![caption](okf-asset://<id>)` — the normal import pipeline writes
+  the row, so re-ingesting is idempotent and no re-encode happens. `data` →
+  `{concept_id, asset_id, file_name, mime_type, route, image_count,
+  chunk_count, title, type, tags, asset_path}`; a directory → `{images,
+  skipped}` and refuses `concept_id`/`title`/`caption` (nothing there can be
+  per-file). `mode=text` captions the row; `omni` uses the vision lane when
+  it is paired with the text model. `materialize=true` also writes
+  `<concept_id>.md` under the bundle root.
 - `kind="pdf"`: `pdf_path` (+ `routing_mode`, `extract_images`, `mode`),
   one file per call — folders and patterns are CLI-only, so for many files
   suggest `okf ingest --kind pdf --pdf-path DIR` to the user. A file bobine can't convert is `CONVERSION_FAILED` (that file only:
@@ -70,7 +85,9 @@ re-extracting it from files.
 - `data` per kind: md → `{concept_id, title, chunk_count, image_count,
   lint_issues, ...}`; thoughts → `{concept_id, topic, chunk_count, ...}`;
   pdf → `{concept_ids, page_count, md_path, image_dir}`;
-  bib → `{concept_ids, entry_count, skipped_entries}`. Params that
+  bib → `{concept_ids, entry_count, skipped_entries}`; image →
+  `{concept_id, asset_id, route, image_count, ...}` (a directory → `{images,
+  skipped}`). Params that
   belong to another kind are refused, not ignored.
 - md ingest never modifies `md_path`: `lint_issues` (`fixable_count`,
   `unfixable_count`, `error_count`) is a report only. `image_count` counts
@@ -93,6 +110,9 @@ re-extracting it from files.
   unless `--apply`; CLI-only
 - `--kind md --md-path F [--concept-id ID] [--title T] [--tags a,b]`
 - `--kind bib --bib-path F [--tags a,b]` — one `refs/<key>` concept per entry
+- `--kind image --image-path F|DIR [--caption TEXT] [--concept-id ID]
+  [--folder DIR] [--materialize]` — one concept per image; the same image
+  twice is a refresh, not a dupe
 - `--kind pdf --pdf-path F|DIR|PATTERN [...] [--routing-mode ...]` — auto-imports by
   default; `--no-auto-import` converts only (next to the source, or
   `--output-dir DIR`), then `okf import --all --bundle-path DIR`. Several

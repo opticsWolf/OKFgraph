@@ -210,6 +210,12 @@ struct IngestRequest {
     md_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pdf_path: Option<String>,
+    /// One image file or a directory of them (`kind="image"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image_path: Option<String>,
+    /// The alt text of that image's concept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    caption: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thoughts: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -343,7 +349,7 @@ impl OkfMcp {
     }
 
     #[tool(
-        description = "Add content: a markdown/PDF/Office file or a thought. Returns the new concept ID(s).",
+        description = "Add content: a markdown/PDF/Office file, an image, a bibliography or a thought. Returns the new concept ID(s).",
         annotations(
             title = "ingest",
             read_only_hint = false,

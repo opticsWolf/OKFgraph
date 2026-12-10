@@ -1475,4 +1475,163 @@ mod tests {
         assert_eq!(fixture.asset_rows(), 0);
         assert_eq!(fs::read(&file).expect("kept asset"), PNG);
     }
+
+    // -----------------------------------------------------------------------
+    // `@alias/...` concept ids: the named root owns the asset store
+    //
+    // `asset_root` sends the bytes to the root the alias names, and refuses an
+    // alias no `[[roots]]` entry defines, so a namespaced concept, its asset
+    // file and its row all live under that root and never under the primary one.
+    // -----------------------------------------------------------------------
+
+    /// Adds a configured second root to the fixture, as a router opened with
+    /// `[[roots]]` gives: a sibling of the primary bundle root, so the two
+    /// trees do not overlap.
+    fn configure_alias_root(fixture: &mut Fixture, alias: &str) -> PathBuf {
+        let root = fixture.dir.path().join(alias);
+        fs::create_dir_all(&root).expect("alias root");
+        fixture
+            .settings
+            .roots
+            .insert(alias.to_string(), root.to_string_lossy().into_owned());
+        root
+    }
+
+    /// The concepts that link `asset_id`, so a namespaced ingest is shown to
+    /// link its own concept and not another one.
+    fn linked_concepts(fixture: &Fixture, asset_id: &str) -> Vec<String> {
+        fixture
+            .store
+            .query(
+                "MATCH (c:Concept)-[:INCLUDES_ASSET]->(i:ImageAsset {id: $id}) RETURN c.id AS id",
+                vec![("id", lbug::Value::String(asset_id.into()))],
+            )
+            .expect("links")
+            .into_iter()
+            .filter_map(|row| row.get("id").and_then(Json::as_str).map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn an_alias_concept_keeps_its_asset_under_the_alias_root() {
+        let mut fixture = Fixture::new("text");
+        let alias_root = configure_alias_root(&mut fixture, "work");
+        let path = fixture.write("logo.png", PNG);
+        let params = [
+            ("image_path", Json::String(path)),
+            ("concept_id", Json::String("@work/pics/logo".into())),
+            ("caption", Json::String("the logo".into())),
+        ];
+        let report = fixture.ingest(&params).expect("ingest");
+        assert_eq!(report["concept_id"], "@work/pics/logo");
+        assert_eq!(report["title"], "logo");
+        assert_eq!(report["route"], "text");
+        let asset_id = report["asset_id"].as_str().expect("asset id").to_string();
+        // The alias root's store holds the bytes, under the id the body names.
+        let alias_asset = alias_root.join(ASSET_STORE_DIRNAME).join(&asset_id);
+        assert_eq!(fs::read(&alias_asset).expect("alias asset file"), PNG);
+        assert_eq!(report["asset_path"], alias_asset.to_string_lossy().as_ref());
+        // The primary root's store was never even created.
+        assert!(!fixture.bundle().join(ASSET_STORE_DIRNAME).exists());
+        // The concept exists under the namespaced id and owns the row.
+        let body = fixture
+            .store
+            .concept_raw("@work/pics/logo")
+            .expect("concept")
+            .and_then(|row| row.get("body").and_then(Json::as_str).map(str::to_string))
+            .expect("concept exists");
+        assert_eq!(
+            body,
+            format!("![the logo](okf-asset://{asset_id})\n\nthe logo\n")
+        );
+        assert_eq!(fixture.asset_rows(), 1);
+        assert_eq!(linked_concepts(&fixture, &asset_id), ["@work/pics/logo"]);
+        let row = fixture.asset_row(&asset_id);
+        assert_eq!(row["caption"], "the logo");
+        assert_eq!(row["alt_text"], "the logo");
+        assert_eq!(row["mime_type"], "image/png");
+        assert_eq!(report["image_count"], 1);
+        // Re-ingest: the same concept and row, nothing encoded or written anew.
+        let again = fixture.ingest(&params).expect("re-ingest");
+        assert_eq!(again["asset_id"], report["asset_id"]);
+        assert_eq!(again["concept_id"], "@work/pics/logo");
+        assert_eq!(fixture.asset_rows(), 1);
+        assert_eq!(fixture.count_concepts(), 1);
+        assert_eq!(linked_concepts(&fixture, &asset_id), ["@work/pics/logo"]);
+        assert_eq!(fixture.encodes("the logo"), 1);
+        assert!(!fixture.bundle().join(ASSET_STORE_DIRNAME).exists());
+    }
+
+    #[test]
+    fn materialize_under_an_alias_writes_the_markdown_in_that_root() {
+        let mut fixture = Fixture::new("text");
+        let alias_root = configure_alias_root(&mut fixture, "work");
+        let path = fixture.write("logo.png", PNG);
+        let report = fixture
+            .ingest(&[
+                ("image_path", Json::String(path)),
+                ("concept_id", Json::String("@work/pics/logo".into())),
+                ("caption", Json::String("the logo".into())),
+                ("materialize", Json::Bool(true)),
+            ])
+            .expect("ingest");
+        assert_eq!(report["materialized"], Json::Bool(true));
+        assert_eq!(report["concept_id"], "@work/pics/logo");
+        let written = PathBuf::from(report["path"].as_str().expect("path"));
+        assert_eq!(
+            fs::canonicalize(&written).expect("written"),
+            fs::canonicalize(alias_root.join("pics").join("logo.md")).expect("expected")
+        );
+        let asset_id = report["asset_id"].as_str().expect("asset id").to_string();
+        let text = fs::read_to_string(&written).expect("materialized file");
+        assert!(
+            text.contains(&format!("![the logo](okf-asset://{asset_id})")),
+            "{text}"
+        );
+        // The file names the concept the way the graph does: title and type.
+        assert!(text.contains("title: logo"), "{text}");
+        assert!(text.contains("type: image"), "{text}");
+        // The bytes and the markdown are both the alias root's; the primary
+        // root got neither.
+        assert!(alias_root
+            .join(ASSET_STORE_DIRNAME)
+            .join(&asset_id)
+            .exists());
+        assert!(!fixture.bundle().join("pics").exists());
+        assert!(!fixture.bundle().join(ASSET_STORE_DIRNAME).exists());
+        // One concept, one row, linked to the namespaced concept.
+        assert_eq!(fixture.asset_rows(), 1);
+        assert_eq!(linked_concepts(&fixture, &asset_id), ["@work/pics/logo"]);
+        assert!(fixture
+            .store
+            .concept_raw("@work/pics/logo")
+            .expect("concept")
+            .is_some());
+    }
+
+    #[test]
+    fn an_unknown_alias_is_refused_and_writes_in_neither_root() {
+        let mut fixture = Fixture::new("text");
+        let alias_root = configure_alias_root(&mut fixture, "work");
+        let path = fixture.write("logo.png", PNG);
+        let err = fixture
+            .ingest(&[
+                ("image_path", Json::String(path)),
+                ("concept_id", Json::String("@volumes/pics/logo".into())),
+            ])
+            .expect_err("unknown alias");
+        assert_eq!(err.code, "BAD_VALUE");
+        assert!(
+            err.message.contains("unknown root alias"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("@volumes"), "{}", err.message);
+        assert_eq!(err.fields["concept_id"], "@volumes/pics/logo");
+        // Neither the configured root nor the primary one was touched.
+        assert!(!alias_root.join(ASSET_STORE_DIRNAME).exists());
+        assert!(!fixture.bundle().join(ASSET_STORE_DIRNAME).exists());
+        assert_eq!(fixture.asset_rows(), 0);
+        assert_eq!(fixture.count_concepts(), 0);
+    }
 }

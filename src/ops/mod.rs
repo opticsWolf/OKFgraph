@@ -4389,51 +4389,42 @@ impl Router {
     /// Text-query search over the image-vector index. The oracle encodes the
     /// query with the paired text model; stored rows may be caption or vision
     /// route vectors, both in the same space.
+    ///
+    /// Only a row a concept owns through `INCLUDES_ASSET` can be a result: an
+    /// unlinked one (a graph that leaked before a re-import dropped its rows)
+    /// has no owner to name, so its `id` and `concept_id` would be null. It
+    /// still takes an index slot, so the fetch asks for more until `limit`
+    /// linked rows are found or the index runs out, and the linked rows are
+    /// trimmed to `limit` in the order the index returned them.
     fn search_images(&self, params: &SearchParams, query_vector: &[f32]) -> Result<Json> {
-        let hits = self.store.vector_hits_raw(
-            "ImageAsset",
-            "image_omni_idx",
-            query_vector,
-            params.limit as i64,
-            None,
-        )?;
-        let asset_ids: Vec<String> = hits
-            .iter()
-            .filter_map(|(node, _)| node.get("id").and_then(Json::as_str).map(str::to_string))
-            .collect();
-        let mut owners: BTreeMap<String, String> = BTreeMap::new();
-        if !asset_ids.is_empty() {
-            let values = lbug::Value::List(
-                lbug::LogicalType::String,
-                asset_ids.iter().cloned().map(lbug::Value::String).collect(),
-            );
-            for row in self.store.query(
-                "MATCH (c:Concept)-[:INCLUDES_ASSET]->(i:ImageAsset) \
-                 WHERE i.id IN $aids RETURN i.id AS aid, c.id AS cid",
-                vec![("aids", values)],
-            )? {
-                let (Some(aid), Some(cid)) = (
-                    row.get("aid").and_then(Json::as_str),
-                    row.get("cid").and_then(Json::as_str),
-                ) else {
-                    continue;
-                };
-                let current = owners.get(aid).map(String::as_str).unwrap_or("");
-                if current.is_empty() || cid < current {
-                    owners.insert(aid.to_string(), cid.to_string());
-                }
+        let limit = params.limit;
+        let mut k = limit as i64;
+        let (hits, owners) = loop {
+            let hits = self.store.vector_hits_raw(
+                "ImageAsset",
+                "image_omni_idx",
+                query_vector,
+                k,
+                None,
+            )?;
+            let owners = self.image_owners(&hits)?;
+            // `full` only when the index had at least `k` rows to give: a short
+            // page is the whole index, so asking again cannot find an owner.
+            let full = hits.len() as i64 >= k;
+            match search::deeper_k(k, owners.len(), limit, full) {
+                Some(deeper) => k = deeper,
+                None => break (hits, owners),
             }
-        }
+        };
         let mut rows = Vec::new();
         for (node, distance) in hits {
             let asset_id = node.get("id").and_then(Json::as_str).unwrap_or("");
-            let owner = owners
-                .get(asset_id)
-                .map(|id| Json::String(id.clone()))
-                .unwrap_or(Json::Null);
+            let Some(owner) = owners.get(asset_id) else {
+                continue;
+            };
             rows.push(serde_json::json!({
-                "id": owner,
-                "concept_id": owners.get(asset_id).map(|id| Json::String(id.clone())).unwrap_or(Json::Null),
+                "id": Json::String(owner.clone()),
+                "concept_id": Json::String(owner.clone()),
                 "asset_id": asset_id,
                 "file_name": node.get("file_name").cloned().unwrap_or(Json::Null),
                 "alt_text": node.get("alt_text").cloned().unwrap_or(Json::Null),
@@ -4441,8 +4432,45 @@ impl Router {
                 "distance": json_number(distance),
                 "relevance_score": json_number(1.0 - distance),
             }));
+            if rows.len() >= limit {
+                break;
+            }
         }
         Ok(Json::Array(rows))
+    }
+
+    /// The concept that owns each image hit: the smallest `Concept.id` the asset
+    /// is linked to through `INCLUDES_ASSET`. A row nothing links has no entry.
+    fn image_owners(&self, hits: &[(Json, f64)]) -> Result<BTreeMap<String, String>> {
+        let asset_ids: Vec<String> = hits
+            .iter()
+            .filter_map(|(node, _)| node.get("id").and_then(Json::as_str).map(str::to_string))
+            .collect();
+        let mut owners: BTreeMap<String, String> = BTreeMap::new();
+        if asset_ids.is_empty() {
+            return Ok(owners);
+        }
+        let values = lbug::Value::List(
+            lbug::LogicalType::String,
+            asset_ids.into_iter().map(lbug::Value::String).collect(),
+        );
+        for row in self.store.query(
+            "MATCH (c:Concept)-[:INCLUDES_ASSET]->(i:ImageAsset) \
+             WHERE i.id IN $aids RETURN i.id AS aid, c.id AS cid",
+            vec![("aids", values)],
+        )? {
+            let (Some(aid), Some(cid)) = (
+                row.get("aid").and_then(Json::as_str),
+                row.get("cid").and_then(Json::as_str),
+            ) else {
+                continue;
+            };
+            let current = owners.get(aid).map(String::as_str).unwrap_or("");
+            if current.is_empty() || cid < current {
+                owners.insert(aid.to_string(), cid.to_string());
+            }
+        }
+        Ok(owners)
     }
 
     fn query_vector(&self, query: &str, explicit: Option<Vec<f32>>) -> Result<Vec<f32>> {
@@ -6964,6 +6992,160 @@ mod tests {
                 .unwrap_or_default()
                 .to_string(),
         }
+    }
+
+    /// A graph wide enough for the image-search vectors with no embedder: the
+    /// tests hand the query vector to `search` themselves.
+    fn image_search_router(dir: &Path) -> Router {
+        let settings = Settings {
+            db_path: dir.join("images.db").to_string_lossy().into_owned(),
+            embedding_dim: REEMBED_DIM,
+            ..Settings::default()
+        };
+        Router::open(&settings).expect("router")
+    }
+
+    /// The query every image-search test runs: the first axis, unit length.
+    fn image_search_query() -> Vec<f32> {
+        let mut vector = vec![0.0; REEMBED_DIM as usize];
+        vector[0] = 1.0;
+        vector
+    }
+
+    /// A unit vector `cos` similar to [`image_search_query`], so a row placed
+    /// with it sits at cosine distance `1 - cos` from that query.
+    fn image_vector_at(cos: f32) -> Vec<f32> {
+        let mut vector = vec![0.0; REEMBED_DIM as usize];
+        vector[0] = cos;
+        vector[1] = (1.0 - cos * cos).max(0.0).sqrt();
+        vector
+    }
+
+    /// One ImageAsset row at distance `1 - cos` from the query, owned by
+    /// `concept` through `INCLUDES_ASSET` when it is given, and left unlinked —
+    /// the leak a graph that dropped rows before 6260e18 still holds — otherwise.
+    fn add_image_at(router: &Router, asset: &str, concept: Option<&str>, cos: f32) {
+        add_image(
+            router,
+            asset,
+            "caption",
+            "a chart of sales",
+            &format!("hash-{asset}"),
+            0.0,
+        );
+        router
+            .store
+            .set_reembedded_image_vector(asset, &image_vector_at(cos))
+            .expect("image vector");
+        if let Some(concept_id) = concept {
+            add_concept(router, concept_id);
+            router
+                .store
+                .link_image_asset(concept_id, asset)
+                .expect("link");
+        }
+    }
+
+    /// `search --target images` for the shared query axis.
+    fn image_search(router: &Router, limit: i64) -> Vec<Json> {
+        let params = Map::from_iter([
+            ("query".to_string(), Json::String("a chart of sales".into())),
+            ("target".to_string(), Json::String("images".into())),
+            ("limit".to_string(), Json::from(limit)),
+            (
+                "query_vector".to_string(),
+                Json::Array(image_search_query().into_iter().map(Json::from).collect()),
+            ),
+        ]);
+        router
+            .call("search", &params)
+            .expect("image search")
+            .as_array()
+            .cloned()
+            .expect("rows")
+    }
+
+    /// Every result slot goes to a linked row: the two leaks below are the
+    /// query's nearest neighbours, so before the fix they took two of the three
+    /// slots and came back with a null `concept_id`.
+    #[test]
+    fn image_search_spends_its_slots_on_linked_rows() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = image_search_router(dir.path());
+        for (asset, concept, cos) in [
+            ("img-a", "notes/a", 0.7),
+            ("img-b", "notes/b", 0.5),
+            ("img-c", "notes/c", 0.3),
+        ] {
+            add_image_at(&router, asset, Some(concept), cos);
+        }
+        add_image_at(&router, "leak-near", None, 1.0);
+        add_image_at(&router, "leak-next", None, 0.9);
+        router.store.create_search_indexes().expect("indexes");
+
+        let rows = image_search(&router, 3);
+
+        let assets: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| row["asset_id"].as_str())
+            .collect();
+        assert_eq!(assets, ["img-a", "img-b", "img-c"], "{rows:?}");
+        for row in &rows {
+            assert_eq!(row["id"], row["concept_id"], "{row}");
+            assert!(row["concept_id"].is_string(), "an owner names both: {row}");
+        }
+        let distances: Vec<f64> = rows
+            .iter()
+            .filter_map(|row| row["distance"].as_f64())
+            .collect();
+        for (distance, want) in distances.iter().zip([0.3, 0.5, 0.7]) {
+            assert!(
+                (distance - want).abs() < 1e-4,
+                "distance {distance} is not {want}: {rows:?}"
+            );
+        }
+    }
+
+    /// Fewer linked rows than `limit`: all of them, and none of the leaks that
+    /// outrank them.
+    #[test]
+    fn image_search_returns_every_linked_row_when_the_index_runs_out() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = image_search_router(dir.path());
+        add_image_at(&router, "img-only", Some("notes/only"), 0.4);
+        add_image_at(&router, "leak-near", None, 1.0);
+        add_image_at(&router, "leak-next", None, 0.9);
+        router.store.create_search_indexes().expect("indexes");
+
+        let rows = image_search(&router, 5);
+
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["asset_id"], "img-only");
+        assert_eq!(rows[0]["concept_id"], "notes/only");
+        assert_eq!(rows[0]["id"], "notes/only");
+    }
+
+    /// The image path still takes only `query`/`limit`: a filter is refused
+    /// rather than silently dropped, so over-fetching in the path did not widen
+    /// what it honours.
+    #[test]
+    fn image_search_still_refuses_a_filter_it_ignores() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = image_search_router(dir.path());
+        let params = Map::from_iter([
+            ("query".to_string(), Json::String("a chart of sales".into())),
+            ("target".to_string(), Json::String("images".into())),
+            ("limit".to_string(), Json::from(3)),
+            (
+                "tags".to_string(),
+                Json::Array(vec![Json::String("keep".into())]),
+            ),
+        ]);
+
+        let err = router.call("search", &params).expect_err("refused");
+
+        assert_eq!(err.code, "BAD_VALUE");
+        assert!(err.message.contains("ignores: tags"), "{}", err.message);
     }
 
     fn image_state(router: &Router, id: &str) -> (Vec<f32>, String) {

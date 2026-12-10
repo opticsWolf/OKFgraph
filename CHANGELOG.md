@@ -145,6 +145,20 @@ changed, and stops re-encoding an image whose bytes never moved.
   a warning, never an op failure. The copy a failed commit made is taken back
   too, while a file that was already there (a shared asset, or one placed for a
   markdown reference) stays.
+- **`search --target images` spent result slots on images no concept owns.**
+  The image path asked the vector index for exactly `limit` hits and looked
+  their owners up afterwards, so an `ImageAsset` row no `INCLUDES_ASSET` edge
+  reaches — the leak a graph built before a re-import dropped its rows still
+  holds until `doctor --fix` runs — came back with a null `id` and `concept_id`
+  and used up a slot an owned image should have had. The fetch now grows when
+  the owned rows fall short: `search::deeper_k` takes the index query from
+  `limit` to at most `FETCH_CAP` (1000) hits until `limit` linked rows are found
+  or the index is exhausted, unlinked rows are dropped before the trim, and the
+  rows keep the order the index returned them, so `distance`, `relevance_score`
+  and the smallest-cid owner choice are unchanged, as is the result shape the
+  recorded `okf-ops/1` fixtures pin. Two lib tests cover it: a graph whose two
+  nearest neighbours are leaks still answers with its three linked images, and
+  a graph with fewer linked images than `limit` answers with all of them.
 - **A markdown body mordant cannot chunk aborted the document's import.**
   mordant 0.11.0's `MarkdownChunker::get_all_chunks` panics with `byte range
   starts at 2 but ends at 0` on a body like `"/\n:\n-:\n- "` (a node whose end

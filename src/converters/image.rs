@@ -25,7 +25,6 @@ use crate::roots::Roots;
 use crate::settings::Settings;
 use crate::store::Store;
 use serde_json::{Map, Value as Json};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -36,10 +35,6 @@ const DEFAULT_TYPE: &str = "image";
 const DEFAULT_FOLDER: &str = "images";
 /// The formats `sniff_signature` recognises, for the refusals.
 const ACCEPTED: &str = "png, jpeg, gif or webp";
-/// Hex characters of a content hash in an asset id: 128 bits, enough that two
-/// images in one store never share a name by accident, short enough to read in
-/// a `![...](okf-asset://...)` reference.
-const ASSET_ID_HEX: usize = 32;
 
 /// One image file read from `image_path`, with the format its bytes name.
 struct Source {
@@ -323,31 +318,69 @@ fn asset_root(roots: &Roots, concept_id: &str) -> Result<PathBuf> {
         })
 }
 
-fn asset_extension(mime: &str) -> &'static str {
-    match mime {
-        "image/jpeg" => "jpg",
-        "image/gif" => "gif",
-        "image/webp" => "webp",
-        _ => "png",
-    }
-}
-
 /// `<content hash>.<ext>`: the id every reference to these bytes shares, so a
-/// second ingest or a document that references the same id is one row.
+/// second ingest or a document that references the same id is one row. The id
+/// shape lives in `image_ingest` because the delete guard recognises it (and
+/// hashes the file to confirm it): one helper, so the two cannot drift.
 fn content_asset_id(source: &Source) -> String {
-    let digest = Sha256::digest(&source.data);
-    let hex = format!("{digest:x}");
-    format!("{}.{}", &hex[..ASSET_ID_HEX], asset_extension(source.mime))
+    crate::image_ingest::content_asset_id_for(&source.data, source.mime)
 }
 
-fn write_asset(root: &Path, asset_id: &str, data: &[u8]) -> Result<PathBuf> {
+/// Copy the bytes into the root's asset store, and say whether this call put a
+/// file there that was not there before.
+///
+/// The id is content-derived, so a file already at the name holds the same
+/// bytes: a second ingest, or one the user placed for a markdown reference,
+/// reuses it. `created` is what a commit that fails afterwards may undo — a
+/// pre-existing file belongs to whoever wrote it and never goes with this call.
+fn write_asset(root: &Path, asset_id: &str, data: &[u8]) -> Result<(PathBuf, bool)> {
+    let Some(target) = crate::image_ingest::asset_file_path(root, asset_id) else {
+        return Err(OkfError::internal(
+            format!("image asset id {asset_id:?} is not a file name"),
+            "std::path::PathBuf",
+        )
+        .op("ingest"));
+    };
+    if fs::read(&target).ok().as_deref() == Some(data) {
+        return Ok((target, false));
+    }
+    let created = !target.exists();
     let store = root.join(ASSET_STORE_DIRNAME);
     fs::create_dir_all(&store).map_err(|err| io_error("create the asset store", &store, &err))?;
-    let target = store.join(asset_id);
-    if fs::read(&target).ok().as_deref() != Some(data) {
-        fs::write(&target, data).map_err(|err| io_error("write the image asset", &target, &err))?;
+    fs::write(&target, data).map_err(|err| io_error("write the image asset", &target, &err))?;
+    Ok((target, created))
+}
+
+/// Undo the copy [`write_asset`] made when the commit that would have owned it
+/// failed.
+///
+/// The row keeps its own copy of the bytes in `data`, so the file is only
+/// needed while a row with the id exists — or while a document on disk names
+/// it, which is what a `materialize` that already wrote its markdown leaves
+/// behind. Anything else is not this call's to remove. The copy it made is
+/// content-addressed, which is the only shape the delete guard removes.
+fn discard_uncommitted_asset(
+    store: &Store,
+    root: &Path,
+    asset_id: &str,
+    created: bool,
+    referenced_on_disk: bool,
+) {
+    if !created || referenced_on_disk {
+        return;
     }
-    Ok(target)
+    match store.image_asset_fingerprint(asset_id) {
+        // A commit that failed after the row landed leaves the file the row
+        // can be re-imported from.
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            crate::image_ingest::remove_asset_file(root, asset_id);
+        }
+        Err(err) => tracing::warn!(
+            "cannot tell whether the failed ingest left image row {asset_id}: {}",
+            err.message
+        ),
+    }
 }
 
 /// The alt text of the reference. A bracket or a newline would end the `![alt]`
@@ -451,20 +484,36 @@ fn ingest_one(
 ) -> Result<Json> {
     let root = asset_root(roots, concept_id)?;
     let asset_id = content_asset_id(source);
-    let asset_path = write_asset(&root, &asset_id, &source.data)?;
+    let (asset_path, created) = write_asset(&root, &asset_id, &source.data)?;
     let parsed = concept(source, concept_id, &asset_id, &root, plan);
     let markdown_path = parsed.path.clone();
-    let concept_id = if plan.materialize {
-        let report = materialize_parsed(store, settings, embedder, pools, &parsed, "ingest")?;
-        report
-            .get("concept_id")
-            .and_then(Json::as_str)
-            .unwrap_or(&parsed.id)
-            .to_string()
+    let committed = if plan.materialize {
+        materialize_parsed(store, settings, embedder, pools, &parsed, "ingest").map(|report| {
+            report
+                .get("concept_id")
+                .and_then(Json::as_str)
+                .unwrap_or(&parsed.id)
+                .to_string()
+        })
     } else {
         let id = parsed.id.clone();
-        commit(store, settings, embedder, pools, parsed)?;
-        id
+        commit(store, settings, embedder, pools, parsed).map(|()| id)
+    };
+    let concept_id = match committed {
+        Ok(concept_id) => concept_id,
+        Err(err) => {
+            // The copy is only needed by the row the commit would have written
+            // (or by a markdown this call materialized), so a failure that
+            // left neither takes it back.
+            discard_uncommitted_asset(
+                store,
+                &root,
+                &asset_id,
+                created,
+                plan.materialize && markdown_path.is_file(),
+            );
+            return Err(err);
+        }
     };
     let (chunk_count, image_count) = counts(store, &concept_id)?;
     let title = plan
@@ -1064,5 +1113,366 @@ mod tests {
         assert_eq!(sig(&fixture.store), before);
         assert_eq!(fixture.asset_rows(), 1);
         assert_eq!(fixture.links(&asset_id), 1);
+    }
+
+    // =====================================================================
+    // `_assets` cleanup: the file copy of an image row goes when the row goes,
+    // and a commit that fails after the copy takes back the copy it made.
+    // Kept as one block so an unrelated edit to the tests above merges cleanly.
+    // =====================================================================
+
+    /// An engine that refuses every encode, so an ingest can copy its bytes
+    /// and then never commit them: the failed-commit cases need nothing else.
+    #[derive(Debug)]
+    struct FailingText;
+
+    impl Embedder for FailingText {
+        fn encode(&self, _text: &str, _task: Task) -> Result<Vec<f32>> {
+            Err(OkfError::new(
+                "CONVERSION_FAILED",
+                "this engine fails every encode on purpose",
+            ))
+        }
+        fn encode_many(&self, _texts: &[String], _task: Task) -> Result<Vec<Vec<f32>>> {
+            Err(OkfError::new(
+                "CONVERSION_FAILED",
+                "this engine fails every encode on purpose",
+            ))
+        }
+        fn count_tokens(&self, _text: &str) -> Result<usize> {
+            Ok(1)
+        }
+        fn dim(&self) -> usize {
+            3
+        }
+        fn model_id(&self) -> &str {
+            "google/embeddinggemma-2"
+        }
+        fn used_cuda(&self) -> bool {
+            false
+        }
+        fn precision(&self) -> &str {
+            "fp32"
+        }
+        fn max_len(&self) -> usize {
+            512
+        }
+    }
+
+    impl Fixture {
+        /// The same fixture, with an engine no commit can get past.
+        fn with_failing_engine(mode: &str) -> Self {
+            let mut fixture = Self::new(mode);
+            fixture.embedder = EmbedderPool::new();
+            fixture
+                .embedder
+                .preload(Arc::new(FailingText) as Arc<dyn Embedder>);
+            fixture
+        }
+
+        /// The id `ingest` derives for these bytes, for a test that has to put
+        /// the file there before the ingest runs.
+        fn asset_id_of(data: &[u8], mime: &'static str) -> String {
+            content_asset_id(&Source {
+                file_name: "logo.png".into(),
+                mime,
+                data: data.to_vec(),
+            })
+        }
+
+        /// Add a named root beside the primary bundle, the way a `[[roots]]`
+        /// entry reaches the settings, and hand back where it lives: its own
+        /// `_assets` store is what an `@alias/...` concept writes into.
+        ///
+        /// The roots are read from the settings the store was opened with —
+        /// that is where a deployment's `[[roots]]` comes from — so the store
+        /// is reopened over the updated settings.
+        fn with_named_root(mut self, alias: &str) -> (Self, PathBuf) {
+            let path = self.dir.path().join(alias);
+            fs::create_dir_all(&path).expect("named root");
+            self.settings
+                .roots
+                .insert(alias.to_string(), path.to_string_lossy().into_owned());
+            drop(std::mem::replace(
+                &mut self.store,
+                Store::open_writable(&self.settings).expect("store with roots"),
+            ));
+            (self, path)
+        }
+    }
+
+    /// The concept that owned the row was its last link: the `_assets` file
+    /// goes with it, and the purge that did it leaves no error behind.
+    #[test]
+    fn deleting_the_sole_owner_of_an_asset_removes_its_file() {
+        let fixture = Fixture::new("text");
+        let path = fixture.write("logo.png", PNG);
+        let report = fixture
+            .ingest(&[("image_path", Json::String(path))])
+            .expect("ingest");
+        let asset_id = report["asset_id"].as_str().expect("asset id").to_string();
+        let file = fixture.asset_file(&asset_id);
+        assert!(file.is_file(), "{file:?}");
+        assert!(crate::purge::soft_delete(&fixture.store, "images/logo").expect("soft delete"));
+        assert_eq!(fixture.asset_rows(), 0);
+        assert!(
+            !file.exists(),
+            "the last owner took its stored copy with it: {file:?}"
+        );
+    }
+
+    /// Two concepts of the same bytes are one row: deleting the first leaves
+    /// the file the second still needs, deleting the second removes it.
+    #[test]
+    fn a_shared_asset_file_stays_until_the_last_owner_goes() {
+        let fixture = Fixture::new("text");
+        let path = fixture.write("logo.png", PNG);
+        let ingest = |concept_id: &str| {
+            fixture
+                .ingest(&[
+                    ("image_path", Json::String(path.clone())),
+                    ("concept_id", Json::String(concept_id.into())),
+                ])
+                .expect("ingest")
+        };
+        let one = ingest("brand/one");
+        let two = ingest("brand/two");
+        assert_eq!(one["asset_id"], two["asset_id"]);
+        let asset_id = one["asset_id"].as_str().expect("asset id").to_string();
+        let file = fixture.asset_file(&asset_id);
+        assert_eq!(fixture.links(&asset_id), 2);
+        crate::purge::soft_delete(&fixture.store, "brand/one").expect("delete one");
+        assert_eq!(fixture.asset_rows(), 1);
+        assert!(file.is_file(), "brand/two still links the row: {file:?}");
+        crate::purge::soft_delete(&fixture.store, "brand/two").expect("delete two");
+        assert_eq!(fixture.asset_rows(), 0);
+        assert!(!file.exists(), "the last owner took the file: {file:?}");
+    }
+
+    /// The same bytes in two roots: an `@alias/...` concept copies them into
+    /// that root's own `_assets` store, so one shared row can have one file per
+    /// root. The files belong to the row, so one owner keeps both and the last
+    /// owner removes both.
+    #[test]
+    fn a_shared_asset_in_two_roots_keeps_both_files_until_the_last_owner() {
+        let (fixture, named) = Fixture::new("text").with_named_root("named");
+        let path = fixture.write("logo.png", PNG);
+        let primary = fixture
+            .ingest(&[
+                ("image_path", Json::String(path.clone())),
+                ("concept_id", Json::String("brand/one".into())),
+            ])
+            .expect("primary concept");
+        let aliased = fixture
+            .ingest(&[
+                ("image_path", Json::String(path)),
+                ("concept_id", Json::String("@named/two".into())),
+            ])
+            .expect("alias concept");
+        assert_eq!(primary["asset_id"], aliased["asset_id"]);
+        let asset_id = primary["asset_id"].as_str().expect("asset id").to_string();
+        assert_eq!(fixture.asset_rows(), 1, "one row for the same bytes");
+        assert_eq!(fixture.links(&asset_id), 2);
+        // Each concept wrote its own root's store, and the result names it.
+        let in_primary = fixture.asset_file(&asset_id);
+        let in_named = named.join(ASSET_STORE_DIRNAME).join(&asset_id);
+        assert_eq!(
+            primary["asset_path"].as_str().expect("path"),
+            in_primary.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            aliased["asset_path"].as_str().expect("path"),
+            in_named.to_string_lossy().as_ref()
+        );
+        assert!(in_primary.is_file() && in_named.is_file());
+
+        // The alias concept goes first: the primary one still links the row, so
+        // both copies stay.
+        crate::purge::soft_delete(&fixture.store, "@named/two").expect("delete the alias concept");
+        assert_eq!(fixture.asset_rows(), 1);
+        assert!(in_primary.is_file(), "brand/one still links the row");
+        assert!(in_named.is_file(), "brand/one still links the row");
+
+        // The last owner goes: the row goes, and so does every root's copy.
+        crate::purge::soft_delete(&fixture.store, "brand/one").expect("delete the primary concept");
+        assert_eq!(fixture.asset_rows(), 0);
+        assert!(!in_primary.exists(), "the primary root's copy went");
+        assert!(!in_named.exists(), "the named root's copy went");
+    }
+
+    /// `_assets` predates `kind="image"`: a bundle may hold a hand-named file a
+    /// user put there for a markdown reference. That file is data, not a cache
+    /// of any row, so it stays when its last reference goes — and re-adding the
+    /// reference still works.
+    #[test]
+    fn a_hand_named_asset_file_survives_the_last_reference() {
+        let fixture = Fixture::new("text");
+        let store = fixture.bundle().join(ASSET_STORE_DIRNAME);
+        fs::create_dir_all(&store).expect("asset store");
+        let hand_named = store.join("logo.png");
+        fs::write(&hand_named, PNG).expect("hand-named asset");
+        let with = b"---\ntitle: Ref\n---\n\n![hand placed](okf-asset://logo.png)\n";
+        let without = b"---\ntitle: Ref\n---\n\nno image here\n";
+        let document = fixture.write("bundle/notes/ref.md", with);
+        let import = |path: &String| {
+            crate::ingest::import_files(
+                &fixture.store,
+                &fixture.settings,
+                &fixture.embedder,
+                &fixture.pools,
+                std::slice::from_ref(path),
+            )
+            .expect("import");
+        };
+
+        import(&document);
+        assert_eq!(fixture.asset_rows(), 1);
+        assert_eq!(fixture.links("logo.png"), 1);
+        assert!(hand_named.is_file());
+
+        // The document drops the reference: the import removes the row, and the
+        // file the user placed is none of its business.
+        fs::write(&document, without).expect("rewrite the document");
+        import(&document);
+        assert_eq!(fixture.asset_rows(), 0);
+        assert!(
+            hand_named.is_file(),
+            "a hand-named file is user data, not a cache: {hand_named:?}"
+        );
+
+        // Re-adding the reference still works: the bytes are still on disk.
+        fs::write(&document, with).expect("rewrite the document");
+        import(&document);
+        assert_eq!(fixture.asset_rows(), 1);
+        assert_eq!(fixture.links("logo.png"), 1);
+
+        // Deleting the document is the other path that removes the row.
+        crate::purge::soft_delete(&fixture.store, "notes/ref").expect("delete the document");
+        assert_eq!(fixture.asset_rows(), 0);
+        assert!(
+            hand_named.is_file(),
+            "deleting the document left the user's file alone: {hand_named:?}"
+        );
+    }
+
+    /// The re-import orphan path is the other way a row loses its last link: a
+    /// document that stops referencing the id deletes the row, and the file
+    /// that was its copy goes with it.
+    #[test]
+    fn the_import_orphan_path_removes_the_file_too() {
+        let fixture = Fixture::new("text");
+        let path = fixture.write("logo.png", PNG);
+        let report = fixture
+            .ingest(&[
+                ("image_path", Json::String(path)),
+                ("concept_id", Json::String("brand/one".into())),
+            ])
+            .expect("ingest");
+        let asset_id = report["asset_id"].as_str().expect("asset id").to_string();
+        let file = fixture.asset_file(&asset_id);
+        let document = fixture.write(
+            "notes/ref.md",
+            format!("---\ntitle: Ref\n---\n\n![shared](okf-asset://{asset_id})\n").as_bytes(),
+        );
+        crate::ingest::import_files(
+            &fixture.store,
+            &fixture.settings,
+            &fixture.embedder,
+            &fixture.pools,
+            std::slice::from_ref(&document),
+        )
+        .expect("import");
+        assert_eq!(fixture.links(&asset_id), 2);
+
+        // The image concept goes first: the document still owns the row.
+        crate::purge::soft_delete(&fixture.store, "brand/one").expect("delete");
+        assert_eq!(fixture.asset_rows(), 1);
+        assert!(file.is_file(), "the document still links the row: {file:?}");
+
+        // The document drops the reference on its next import: the row is
+        // orphaned, so the import removes it and its file.
+        fixture.write("notes/ref.md", b"---\ntitle: Ref\n---\n\nno image here\n");
+        crate::ingest::import_files(
+            &fixture.store,
+            &fixture.settings,
+            &fixture.embedder,
+            &fixture.pools,
+            &[document],
+        )
+        .expect("re-import");
+        assert_eq!(fixture.asset_rows(), 0);
+        assert_eq!(fixture.links(&asset_id), 0);
+        assert!(!file.exists(), "the orphan path took the file: {file:?}");
+    }
+
+    /// `doctor --fix` sweeps the image rows no concept links: the files of the
+    /// rows it removed go with them.
+    #[test]
+    fn the_doctor_sweep_removes_the_file_of_the_row_it_removes() {
+        let fixture = Fixture::new("text");
+        let path = fixture.write("logo.png", PNG);
+        let report = fixture
+            .ingest(&[("image_path", Json::String(path))])
+            .expect("ingest");
+        let asset_id = report["asset_id"].as_str().expect("asset id").to_string();
+        let file = fixture.asset_file(&asset_id);
+        // An older replacement lost the link before the row could be reference
+        // counted: the row is still there and nothing links it.
+        fixture
+            .store
+            .write(
+                "MATCH (:Concept {id: 'images/logo'})-[r:INCLUDES_ASSET]->(:ImageAsset) DELETE r",
+                vec![],
+            )
+            .expect("unlink");
+        assert_eq!(fixture.asset_rows(), 1);
+        assert_eq!(
+            fixture
+                .store
+                .sweep_orphan_image_assets()
+                .expect("doctor sweep"),
+            1
+        );
+        assert_eq!(fixture.asset_rows(), 0);
+        assert!(!file.exists(), "the sweep took the file: {file:?}");
+    }
+
+    /// A commit that fails after the copy leaves nothing behind: the bytes the
+    /// concept would have referenced have no row, so the copy this call made is
+    /// the only stray thing there is.
+    #[test]
+    fn a_failed_commit_leaves_no_stray_asset_file() {
+        let fixture = Fixture::with_failing_engine("text");
+        let path = fixture.write("logo.png", PNG);
+        let asset_id = Fixture::asset_id_of(PNG, "image/png");
+        let err = fixture
+            .ingest(&[("image_path", Json::String(path))])
+            .expect_err("no commit without an encode");
+        assert_eq!(err.code, "CONVERSION_FAILED", "{}", err.message);
+        assert_eq!(fixture.asset_rows(), 0);
+        assert_eq!(fixture.count_concepts(), 0);
+        assert!(
+            !fixture.asset_file(&asset_id).exists(),
+            "the failed commit took back the copy it made"
+        );
+    }
+
+    /// The other half: a file that was already there (a second ingest, or one
+    /// the user placed for a markdown reference) is not this call's to remove,
+    /// so a commit that fails after reusing it leaves it alone.
+    #[test]
+    fn a_failed_commit_keeps_the_asset_file_it_found() {
+        let fixture = Fixture::with_failing_engine("text");
+        let path = fixture.write("logo.png", PNG);
+        let asset_id = Fixture::asset_id_of(PNG, "image/png");
+        let file = fixture.asset_file(&asset_id);
+        fs::create_dir_all(file.parent().expect("asset store")).expect("asset store");
+        fs::write(&file, PNG).expect("placed asset");
+        let err = fixture
+            .ingest(&[("image_path", Json::String(path))])
+            .expect_err("no commit without an encode");
+        assert_eq!(err.code, "CONVERSION_FAILED", "{}", err.message);
+        assert_eq!(fixture.asset_rows(), 0);
+        assert_eq!(fs::read(&file).expect("kept asset"), PNG);
     }
 }

@@ -291,6 +291,148 @@ fn within_root(path: &Path, root: Option<&Path>) -> bool {
     path.starts_with(root)
 }
 
+/// One stored asset id as the bare file name it has to be to name a file: no
+/// separators, no `..`, no drive colon, no control character. The graph is the
+/// only writer of an id, but a hand-edited or older graph is not, and this is
+/// what keeps such an id from naming a path outside its own `_assets`
+/// directory (the same id rules [`okf_asset_id`] applies to a reference).
+pub(crate) fn asset_file_name(asset_id: &str) -> Option<&str> {
+    if asset_id.is_empty()
+        || asset_id == "."
+        || asset_id.contains("..")
+        || asset_id.contains(['/', '\\', ':', '\0'])
+        || asset_id.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(asset_id)
+}
+
+/// `<root>/_assets/<asset_id>`, the one path a stored asset id may name, or
+/// `None` when the id is not a bare file name.
+pub(crate) fn asset_file_path(root: &Path, asset_id: &str) -> Option<PathBuf> {
+    Some(
+        root.join(ASSET_STORE_DIRNAME)
+            .join(asset_file_name(asset_id)?),
+    )
+}
+
+/// The mime types `kind="image"` stores, and the extension each gets in the id
+/// it writes. One table, so the file-name shape the delete guard recognises and
+/// the names [`content_asset_id_for`] writes cannot drift apart.
+pub(crate) const ASSET_EXTENSIONS: [(&str, &str); 4] = [
+    ("image/png", "png"),
+    ("image/jpeg", "jpg"),
+    ("image/gif", "gif"),
+    ("image/webp", "webp"),
+];
+
+/// Hex characters of a content hash in an asset id: 128 bits, enough that two
+/// images in one store never share a name by accident, short enough to read in
+/// a `![...](okf-asset://...)` reference.
+pub(crate) const ASSET_ID_HEX: usize = 32;
+
+/// The extension a stored image gets in its id. A mime outside the table is a
+/// caller bug (`sniff_signature` only returns these four); png is what the old
+/// fallback used, so a hand-built `Source` in a test keeps working.
+pub(crate) fn asset_extension(mime: &str) -> &'static str {
+    ASSET_EXTENSIONS
+        .iter()
+        .find(|(accepted, _)| *accepted == mime)
+        .map(|(_, extension)| *extension)
+        .unwrap_or("png")
+}
+
+/// The id `kind="image"` writes for these bytes: `<sha256 hex prefix>.<ext>`.
+/// The name a content-addressed file has, and the only shape
+/// [`remove_asset_file`] will delete.
+pub(crate) fn content_asset_id_for(data: &[u8], mime: &str) -> String {
+    let digest = Sha256::digest(data);
+    let hex = format!("{digest:x}");
+    format!("{}.{}", &hex[..ASSET_ID_HEX], asset_extension(mime))
+}
+
+/// The hex part of a content-addressed asset name, when the name has exactly the
+/// shape [`content_asset_id_for`] writes: `<32 lowercase hex>.<png|jpg|gif|webp>`.
+/// `None` for every other name, including the hand-placed `logo.png` a markdown
+/// document may reference.
+pub(crate) fn content_asset_hex(asset_id: &str) -> Option<&str> {
+    let (hex, extension) = asset_id.split_once('.')?;
+    if hex.len() != ASSET_ID_HEX
+        || !hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    if !ASSET_EXTENSIONS
+        .iter()
+        .any(|(_, accepted)| *accepted == extension)
+    {
+        return None;
+    }
+    Some(hex)
+}
+
+/// Delete the stored copy of one image row's bytes inside one root's `_assets`
+/// store, and only that: only `<root>/_assets/<id>`, only a bare file name, and
+/// only a *content-addressed* file — the name must have the shape
+/// [`content_asset_id_for`] writes **and** the bytes on disk must hash to the
+/// hex part of that name.
+///
+/// `_assets` predates `kind="image"`: a bundle may hold `logo.png` there because
+/// a user put it there for a markdown reference, and that is user data, not a
+/// cache of any row. Reading the file is what tells the two apart; a name that
+/// is not content-shaped is left alone (no warning — most rows never had a
+/// file), and so is a content-shaped name whose bytes do not hash to it.
+///
+/// Returns whether a file was removed. A delete failure is a `warn!`, never an
+/// error: this runs after the transaction that removed the row committed, so
+/// the graph is already consistent and a stray file is a cleanup problem, not
+/// a failed op.
+pub(crate) fn remove_asset_file(root: &Path, asset_id: &str) -> bool {
+    let Some(path) = asset_file_path(root, asset_id) else {
+        tracing::warn!(
+            "not removing asset {asset_id:?}: not a bare file name inside {ASSET_STORE_DIRNAME}"
+        );
+        return false;
+    };
+    let Some(hex) = content_asset_hex(asset_id) else {
+        tracing::debug!("not removing {asset_id:?}: not a content-addressed asset name");
+        return false;
+    };
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_dir() => {
+            tracing::warn!(
+                "not removing {}: it is a directory, not the stored asset file",
+                path.display()
+            );
+            return false;
+        }
+        Ok(_) => {}
+        // Already gone (or never there): nothing to do, and not a warning
+        // worth a log line on every purge of a document-imported image.
+        Err(_) => return false,
+    }
+    let Ok(data) = fs::read(&path) else {
+        return false;
+    };
+    if !format!("{:x}", Sha256::digest(&data)).starts_with(hex) {
+        tracing::debug!(
+            "not removing {}: its bytes do not hash to its name",
+            path.display()
+        );
+        return false;
+    }
+    match fs::remove_file(&path) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!("cannot remove the asset file {}: {err}", path.display());
+            false
+        }
+    }
+}
+
 fn asset_store_bytes(asset_id: &str, search_dirs: &[PathBuf]) -> Option<Vec<u8>> {
     // Defense in depth: every caller validates, but a stored asset id must
     // never become a path outside its own store directory.
@@ -1239,11 +1381,16 @@ pub fn ingest_concept_images(
         if !planned.contains(&asset_id) {
             // The row is reference counted across documents, so the unlink and
             // the epoch bump that announces it move together: a half-applied
-            // orphan leaves a row no document links.
-            store.with_write_tx(|conn| {
-                Store::delete_image_asset_on(conn, concept_id, &asset_id)?;
-                Store::bump_write_epoch_on(conn)
+            // orphan leaves a row no document links. The file goes after that
+            // commits, and only when this was the last link to the row.
+            let removed = store.with_write_tx(|conn| {
+                let removed = Store::delete_image_asset_on(conn, concept_id, &asset_id)?;
+                Store::bump_write_epoch_on(conn)?;
+                Ok(removed)
             })?;
+            if removed {
+                store.remove_asset_files(&asset_id);
+            }
         }
     }
     Ok((total - skip) as i64)
@@ -4345,5 +4492,119 @@ mod tests {
             store.meta_int("embedding_image_precision").expect("pin"),
             Some(32)
         );
+    }
+
+    /// The asset-file guard: an id only names a file when it is a bare name,
+    /// so a stored id can never point outside the `_assets` directory it
+    /// belongs to — and nothing else in the tree is ever deleted.
+    #[test]
+    fn an_asset_id_cannot_name_a_file_outside_the_store() {
+        use super::{asset_file_name, asset_file_path, content_asset_id_for, remove_asset_file};
+        assert_eq!(asset_file_name("0f1e2d.png"), Some("0f1e2d.png"));
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../outside.png",
+            "sub/inside.png",
+            "sub\\inside.png",
+            "C:inside.png",
+            "a\0b.png",
+            "\n",
+        ] {
+            assert_eq!(asset_file_name(bad), None, "{bad:?} is not a file name");
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(ASSET_STORE_DIRNAME).join("sub")).expect("store");
+        let kept = root.join("kept.png");
+        std::fs::write(&kept, b"bytes").expect("file");
+        // `_assets/../kept.png` is a real file, and still not this id's to
+        // remove: the guard refuses the id, not the resolution.
+        assert_eq!(asset_file_path(root, "../kept.png"), None);
+        assert!(!remove_asset_file(root, "../kept.png"));
+        assert!(!remove_asset_file(root, "sub/kept.png"));
+        assert!(kept.is_file(), "nothing outside _assets was touched");
+        // The real thing goes, and a second call finds nothing to remove. Only
+        // a content-addressed name is even considered.
+        let data = b"one stored image";
+        let asset_id = content_asset_id_for(data, "image/png");
+        let stored = root.join(ASSET_STORE_DIRNAME).join(&asset_id);
+        std::fs::write(&stored, data).expect("stored asset");
+        assert!(remove_asset_file(root, &asset_id));
+        assert!(!stored.exists());
+        assert!(!remove_asset_file(root, &asset_id));
+    }
+
+    /// `_assets` predates `kind="image"`, so a file in it is only the graph's to
+    /// delete when it *is* a content-addressed copy: a hand-named file the user
+    /// put there for a markdown reference is data, and a content-shaped name
+    /// whose bytes do not hash to it is not this graph's copy either.
+    #[test]
+    fn only_a_content_addressed_file_is_removed() {
+        use super::{content_asset_hex, content_asset_id_for, remove_asset_file, ASSET_ID_HEX};
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        let store = root.join(ASSET_STORE_DIRNAME);
+        std::fs::create_dir_all(&store).expect("store");
+        // Any bytes will do: the guard hashes them, it never decodes them.
+        const STORED: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 9, 9];
+        let write = |name: &str, data: &[u8]| {
+            let path = store.join(name);
+            std::fs::write(&path, data).expect("asset file");
+            path
+        };
+
+        // The id shape: 32 lowercase hex, then one stored extension.
+        let id = content_asset_id_for(b"chart bytes", "image/jpeg");
+        assert!(id.ends_with(".jpg"), "{id}");
+        assert_eq!(
+            content_asset_hex(&id),
+            id.split_once('.').map(|(hex, _)| hex)
+        );
+        assert_eq!(
+            content_asset_hex(&("A".repeat(ASSET_ID_HEX) + ".png")),
+            None,
+            "uppercase hex is not the shape kind=image writes"
+        );
+        assert_eq!(content_asset_hex("logo.png"), None);
+        assert_eq!(
+            content_asset_hex(&("0".repeat(ASSET_ID_HEX) + ".bmp")),
+            None,
+            "only the extensions content_asset_id_for writes"
+        );
+        assert_eq!(
+            content_asset_hex(&("0".repeat(ASSET_ID_HEX - 1) + ".png")),
+            None
+        );
+
+        // A hand-named file the user placed, referenced by a markdown document:
+        // never a delete target, however its row goes.
+        let hand_named = write("logo.png", STORED);
+        assert!(!remove_asset_file(root, "logo.png"));
+        assert!(hand_named.is_file(), "user data stays");
+
+        // A content-shaped name whose bytes are other bytes: not this graph's
+        // copy (the write would have happened under the other name).
+        let other = content_asset_id_for(b"a different image", "image/png");
+        let mismatched = write(&other, STORED);
+        assert!(!remove_asset_file(root, &other));
+        assert!(mismatched.is_file(), "a name is not a hash");
+
+        // A directory that happens to carry a content id is not a file.
+        std::fs::create_dir_all(store.join(content_asset_id_for(b"dir", "image/png")))
+            .expect("directory");
+        assert!(!remove_asset_file(
+            root,
+            &content_asset_id_for(b"dir", "image/png")
+        ));
+
+        // The real copy goes.
+        let data = b"the stored image";
+        let real = content_asset_id_for(data, "image/png");
+        let real_path = write(&real, data);
+        assert!(remove_asset_file(root, &real));
+        assert!(!real_path.exists());
+        assert!(hand_named.is_file() && mismatched.is_file());
     }
 }

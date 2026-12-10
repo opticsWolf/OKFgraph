@@ -126,6 +126,25 @@ changed, and stops re-encoding an image whose bytes never moved.
 
 ### Fixed
 
+- **A deleted image row no longer leaves its `_assets` file behind.** The copy
+  `ingest kind="image"` makes is only a cache of the row's `data` BLOB, so the
+  file now goes with the row: every path that removes an `ImageAsset` row —
+  `delete` and `purge_deleted` through the purge, `import --prune-missing`, the
+  import orphan pass that drops an image a document stopped referencing,
+  `doctor --fix`'s orphan sweep, and `Store::delete_image_asset` — deletes
+  `<root>/_assets/<id>` in every configured root after the transaction that
+  removed the row committed, and only when that row really went (a row a second
+  concept or document still links keeps its file). Only a *content-addressed
+  copy* is deleted: the name must be exactly the id `kind="image"` writes —
+  `<32 lowercase hex>.<png|jpg|gif|webp>`, the same helper that mints it — **and**
+  the bytes on disk must hash to the hex part of that name. `_assets` predates
+  the kind, so a hand-placed `logo.png` a markdown reference resolves from is
+  user data, not a cache: it stays even when a row with its name goes, and so
+  does a content-shaped name whose bytes do not hash to it; an id with a
+  separator, `..` or a drive colon names no file at all. A file-delete failure is
+  a warning, never an op failure. The copy a failed commit made is taken back
+  too, while a file that was already there (a shared asset, or one placed for a
+  markdown reference) stays.
 - **A markdown body mordant cannot chunk aborted the document's import.**
   mordant 0.11.0's `MarkdownChunker::get_all_chunks` panics with `byte range
   starts at 2 but ends at 0` on a body like `"/\n:\n-:\n- "` (a node whose end

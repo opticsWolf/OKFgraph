@@ -320,14 +320,22 @@ pub fn purge_concept(store: &Store, concept_id: &str) -> Result<()> {
     // The rows the detached concept left behind, and the image pins with them.
     // One transaction: a purge that takes the graph's last vision vector away
     // must not leave the pins claiming a vision encoding nothing holds, and a
-    // partial purge must not clear pins a surviving row still needs.
-    store.with_write_tx(|conn| {
+    // partial purge must not clear pins a surviving row still needs. The
+    // `_assets` copy of each row that actually went is deleted after it
+    // commits: a row another concept still links keeps its file.
+    let removed_assets = store.with_write_tx(|conn| {
+        let mut removed = Vec::new();
         for row in &assets {
             let asset_id = row.get("id").and_then(Json::as_str).unwrap_or_default();
-            Store::delete_orphan_image_asset_on(conn, asset_id)?;
+            if Store::delete_orphan_image_asset_on(conn, asset_id)? {
+                removed.push(asset_id.to_string());
+            }
         }
-        Ok(())
+        Ok(removed)
     })?;
+    for asset_id in &removed_assets {
+        store.remove_asset_files(asset_id);
+    }
     store.write(
         "MATCH (b:BrokenLink {source_id: $id}) DELETE b",
         vec![("id", Value::String(concept_id.into()))],

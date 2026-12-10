@@ -1418,7 +1418,12 @@ impl Store {
     }
 
     pub fn delete_image_asset(&self, concept_id: &str, asset_id: &str) -> Result<()> {
-        self.with_write_tx(|conn| Self::delete_image_asset_on(conn, concept_id, asset_id))
+        let removed =
+            self.with_write_tx(|conn| Self::delete_image_asset_on(conn, concept_id, asset_id))?;
+        if removed {
+            self.remove_asset_files(asset_id);
+        }
+        Ok(())
     }
 
     /// Unlink one concept from an asset, and drop the asset only when no other
@@ -1428,11 +1433,16 @@ impl Store {
     /// A dropped row is the last chance the image pins have: the probe and the
     /// pin deletion run here, inside the caller's transaction, so an unlink that
     /// takes the last vision row away also takes the pins that described it.
+    ///
+    /// Returns whether the row itself went with the link. The file copy is a
+    /// cache of the row's `data` BLOB, so a caller that sees `true` deletes it
+    /// — after this transaction committed, never inside it.
     pub fn delete_image_asset_on(
         conn: &Connection<'_>,
         concept_id: &str,
         asset_id: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let existed = Self::image_asset_exists_on(conn, asset_id)?;
         Self::write_on(
             conn,
             "MATCH (c:Concept {id: $cid})-[r:INCLUDES_ASSET]->(i:ImageAsset {id: $iid}) \
@@ -1445,21 +1455,68 @@ impl Store {
             ],
         )?;
         Self::clear_image_pins_if_unused_on(conn)?;
-        Ok(())
+        Self::image_asset_removed_on(conn, existed, asset_id)
     }
 
     /// Drop one asset that no concept links any more, and the image pins with
     /// it when it held the last vision vector. A purge deletes the concept
     /// first, so the links are gone before the rows are: the guard here is the
     /// only reference count left.
-    pub fn delete_orphan_image_asset_on(conn: &Connection<'_>, asset_id: &str) -> Result<()> {
+    ///
+    /// Returns whether a row was actually removed: another concept may still
+    /// link it, and then both the row and its file have to stay.
+    pub fn delete_orphan_image_asset_on(conn: &Connection<'_>, asset_id: &str) -> Result<bool> {
+        let existed = Self::image_asset_exists_on(conn, asset_id)?;
         Self::write_on(
             conn,
             "MATCH (i:ImageAsset {id: $id}) WHERE NOT (i)<-[:INCLUDES_ASSET]-() DELETE i",
             vec![("id", Value::String(asset_id.into()))],
         )?;
         Self::clear_image_pins_if_unused_on(conn)?;
-        Ok(())
+        Self::image_asset_removed_on(conn, existed, asset_id)
+    }
+
+    /// Whether an image row with this id exists, read on an open transaction
+    /// (the removal paths ask before and after their own `DELETE`).
+    fn image_asset_exists_on(conn: &Connection<'_>, asset_id: &str) -> Result<bool> {
+        let stored = Self::scalar_on(
+            conn,
+            "MATCH (i:ImageAsset {id: $id}) RETURN count(i) AS n",
+            vec![("id", Value::String(asset_id.into()))],
+        )?
+        .and_then(|value| value.as_i64())
+        .unwrap_or(0);
+        Ok(stored > 0)
+    }
+
+    /// The removal paths' answer: the row was there before the `DELETE` and is
+    /// gone after it. A row that was never there is not "removed", so its file
+    /// (if an older graph left one) is not the business of this call.
+    fn image_asset_removed_on(
+        conn: &Connection<'_>,
+        existed: bool,
+        asset_id: &str,
+    ) -> Result<bool> {
+        Ok(existed && !Self::image_asset_exists_on(conn, asset_id)?)
+    }
+
+    /// Delete the `_assets` copies of an image row's bytes in every configured
+    /// root, after the transaction that removed the row committed.
+    ///
+    /// The row keeps its own copy of the bytes in `data`, and the id is the
+    /// file name, so no root's file is needed once no row carries the id. Only
+    /// a *content-addressed* file is ever removed: `<root>/_assets/<id>` with
+    /// the id shape `kind="image"` writes **and** bytes that hash to the hex
+    /// part of that name (`remove_asset_file` is the guard). A file a user
+    /// placed in `_assets` for a markdown reference is data, not a cache, and
+    /// stays even when a row with its name goes. A failed delete is a warning.
+    /// Returns how many files it removed.
+    pub fn remove_asset_files(&self, asset_id: &str) -> usize {
+        crate::roots::Roots::from_settings(&self.settings)
+            .all_roots()
+            .into_iter()
+            .filter(|(_, root)| crate::image_ingest::remove_asset_file(root, asset_id))
+            .count()
     }
 
     /// The ids of every image row no concept links any more: what a graph
@@ -1483,16 +1540,23 @@ impl Store {
     ///
     /// One transaction for the whole sweep: a partial sweep must not clear pins
     /// a row it never reached still needs, and the pin rule then runs once,
-    /// when the last vision row goes. Returns how many rows it removed.
+    /// when the last vision row goes. The `_assets` files of the rows it
+    /// removed go after that transaction committed. Returns how many rows it
+    /// removed.
     pub fn sweep_orphan_image_assets(&self) -> Result<u64> {
-        self.with_write_tx(|conn| {
-            let mut removed = 0u64;
+        let removed: Vec<String> = self.with_write_tx(|conn| {
+            let mut removed = Vec::new();
             for id in Self::orphan_image_asset_ids_on(conn)? {
-                Self::delete_orphan_image_asset_on(conn, &id)?;
-                removed += 1;
+                if Self::delete_orphan_image_asset_on(conn, &id)? {
+                    removed.push(id);
+                }
             }
             Ok(removed)
-        })
+        })?;
+        for id in &removed {
+            self.remove_asset_files(id);
+        }
+        Ok(removed.len() as u64)
     }
 
     /// The route an image row is stored on, or `None` for a row that does not
@@ -3306,5 +3370,78 @@ mod tests {
             store.meta_int("embedding_image_precision").expect("pin"),
             Some(32)
         );
+    }
+
+    /// The file copy of a removed row goes in every root that holds one: an id
+    /// is content-derived, so two roots can carry the same name, and the purge
+    /// or sweep that removed the row cannot tell which of them the concept
+    /// wrote. Only the content-addressed copy goes: nothing else in either tree
+    /// is touched.
+    #[test]
+    fn removing_a_rows_files_clears_every_root_and_nothing_else() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let primary = dir.path().join("primary");
+        let named = dir.path().join("named");
+        for root in [&primary, &named] {
+            std::fs::create_dir_all(root.join(crate::image_ingest::ASSET_STORE_DIRNAME))
+                .expect("asset store");
+        }
+        // A real stored copy: the name is the hash of these bytes, which is what
+        // the delete guard checks before removing anything.
+        let data = b"one stored image";
+        let id = crate::image_ingest::content_asset_id_for(data, "image/png");
+        let in_primary = primary
+            .join(crate::image_ingest::ASSET_STORE_DIRNAME)
+            .join(&id);
+        let in_named = named
+            .join(crate::image_ingest::ASSET_STORE_DIRNAME)
+            .join(&id);
+        std::fs::write(&in_primary, data).expect("primary copy");
+        std::fs::write(&in_named, data).expect("named copy");
+        // A neighbour in the same store that is not this id stays, and so does
+        // a hand-named file next to it: user data, not a row's cache.
+        let neighbour = primary
+            .join(crate::image_ingest::ASSET_STORE_DIRNAME)
+            .join("neighbour.png");
+        std::fs::write(&neighbour, b"other").expect("neighbour");
+        let hand_named = named
+            .join(crate::image_ingest::ASSET_STORE_DIRNAME)
+            .join("logo.png");
+        std::fs::write(&hand_named, b"other").expect("hand-named");
+
+        let path = dir.path().join("roots.db");
+        Store::init(&path, 3).expect("init");
+        let settings = Settings::from_map(&Map::from_iter([
+            (
+                "db_path".to_string(),
+                Json::String(path.to_string_lossy().into_owned()),
+            ),
+            (
+                "bundle_root".to_string(),
+                Json::String(primary.to_string_lossy().into_owned()),
+            ),
+            (
+                "roots".to_string(),
+                serde_json::json!({ "other": named.to_string_lossy().into_owned() }),
+            ),
+        ]))
+        .expect("settings");
+        let store = Store::open_writable(&settings).expect("open");
+
+        assert_eq!(store.remove_asset_files(&id), 2);
+        assert!(!in_primary.exists(), "the primary root's copy went");
+        assert!(!in_named.exists(), "the named root's copy went");
+        assert!(neighbour.is_file(), "only the removed row's files went");
+        assert!(
+            hand_named.is_file(),
+            "a hand-named file is user data, not a row's cache"
+        );
+        assert_eq!(
+            store.remove_asset_files("logo.png"),
+            0,
+            "a hand-named file is never a delete target, whatever its row did"
+        );
+        assert!(hand_named.is_file());
+        assert_eq!(store.remove_asset_files(&id), 0, "nothing left to remove");
     }
 }

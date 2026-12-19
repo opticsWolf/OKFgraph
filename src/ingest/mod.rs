@@ -95,7 +95,7 @@ pub fn import_files_with_root(
             let alias = roots.alias_for_root(base);
             parse_file_alias(Path::new(path), settings, Some(base), &alias)
         } else {
-            let alias = roots.alias_for_path(&canonicalish(Path::new(path)));
+            let alias = roots.alias_for_path(&crate::roots::canonicalish(Path::new(path)));
             let root = roots
                 .root_for_alias(&alias)
                 .map(Path::to_path_buf)
@@ -161,14 +161,14 @@ pub(crate) fn check_import_paths(
                     Json::String(crate::util::python_path_str(text)),
                 ));
             }
-            Some(canonicalish(&base))
+            Some(crate::roots::canonicalish(&base))
         }
         None => None,
     };
     if let Some(base) = &explicit_root {
         let outsiders: Vec<String> = paths
             .iter()
-            .filter(|path| !canonicalish(Path::new(path)).starts_with(base))
+            .filter(|path| !crate::roots::canonicalish(Path::new(path)).starts_with(base))
             .map(|path| crate::util::python_path_str(path))
             .collect();
         if !outsiders.is_empty() {
@@ -264,7 +264,7 @@ fn import_bundle_one(
             Json::String(root.to_string_lossy().into_owned()),
         ));
     }
-    let root = canonicalish(&root);
+    let root = crate::roots::canonicalish(&root);
     if options.rebuild == RebuildPolicy::Force {
         store.drop_search_indexes()?;
     }
@@ -281,7 +281,8 @@ fn import_bundle_one(
         settings.roots.get(alias)
     };
     let isolated = bundle_path.is_some()
-        && owned_root.is_some_and(|configured| canonicalish(Path::new(configured)) != root);
+        && owned_root
+            .is_some_and(|configured| crate::roots::canonicalish(Path::new(configured)) != root);
     if isolated {
         let mut parsed = Vec::new();
         for path in walk_source_files(&root)? {
@@ -799,10 +800,6 @@ fn resolve_identity_conflicts(
     }
     *parsed = keep;
     Ok((duplicates, moved))
-}
-
-fn canonicalish(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 pub(crate) fn walk_source_files(root: &Path) -> Result<Vec<PathBuf>> {

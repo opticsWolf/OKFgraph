@@ -1610,6 +1610,39 @@ mod tests {
             .is_some());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn materialize_under_a_symlinked_alias_writes_the_markdown_in_that_root() {
+        let mut fixture = Fixture::new("text");
+        let real_root = fixture.dir.path().join("real-work");
+        fs::create_dir_all(&real_root).expect("real alias root");
+        let alias_root = fixture.dir.path().join("work-link");
+        std::os::unix::fs::symlink(&real_root, &alias_root).expect("alias root symlink");
+        fixture.settings.roots.insert(
+            "work".to_string(),
+            alias_root.to_string_lossy().into_owned(),
+        );
+        let path = fixture.write("logo.png", PNG);
+        let report = fixture
+            .ingest(&[
+                ("image_path", Json::String(path)),
+                ("concept_id", Json::String("@work/pics/logo".into())),
+                ("caption", Json::String("the logo".into())),
+                ("materialize", Json::Bool(true)),
+            ])
+            .expect("ingest");
+        assert_eq!(report["materialized"], Json::Bool(true));
+        assert_eq!(report["concept_id"], "@work/pics/logo");
+        let written = PathBuf::from(report["path"].as_str().expect("path"));
+        assert_eq!(
+            fs::canonicalize(&written).expect("written"),
+            fs::canonicalize(real_root.join("pics").join("logo.md")).expect("expected")
+        );
+        let asset_id = report["asset_id"].as_str().expect("asset id").to_string();
+        assert!(real_root.join(ASSET_STORE_DIRNAME).join(&asset_id).exists());
+        assert!(!fixture.bundle().join("pics").exists());
+    }
+
     #[test]
     fn an_unknown_alias_is_refused_and_writes_in_neither_root() {
         let mut fixture = Fixture::new("text");

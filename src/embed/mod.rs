@@ -105,9 +105,8 @@ impl EmbedderPool {
     }
 
     /// Test hook: serve `embedder` instead of loading one from settings.
-    /// Available to every test build, not only `server` ones: the op tests
-    /// run without that feature and still need a stub engine.
-    #[cfg(test)]
+    /// Only the graph tests (`store`) need a stub engine.
+    #[cfg(all(test, feature = "store"))]
     pub(crate) fn preload(&self, embedder: Arc<dyn Embedder>) {
         *self.inner.lock().expect("embedder lock") = Some(embedder);
     }

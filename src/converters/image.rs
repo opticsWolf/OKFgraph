@@ -733,6 +733,7 @@ mod tests {
                 .count()
         }
 
+        #[cfg(any(feature = "vision", feature = "external"))]
         fn pins(&self) -> (Option<String>, Option<i64>, Option<String>) {
             (
                 self.store.meta_text("embedding_image_model").expect("pin"),

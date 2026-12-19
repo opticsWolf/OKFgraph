@@ -4499,7 +4499,10 @@ mod tests {
     /// belongs to — and nothing else in the tree is ever deleted.
     #[test]
     fn an_asset_id_cannot_name_a_file_outside_the_store() {
-        use super::{asset_file_name, asset_file_path, content_asset_id_for, remove_asset_file};
+        use super::{
+            asset_file_name, asset_file_path, content_asset_id_for, remove_asset_file,
+            ASSET_STORE_DIRNAME,
+        };
         assert_eq!(asset_file_name("0f1e2d.png"), Some("0f1e2d.png"));
         for bad in [
             "",
@@ -4542,7 +4545,10 @@ mod tests {
     /// whose bytes do not hash to it is not this graph's copy either.
     #[test]
     fn only_a_content_addressed_file_is_removed() {
-        use super::{content_asset_hex, content_asset_id_for, remove_asset_file, ASSET_ID_HEX};
+        use super::{
+            content_asset_hex, content_asset_id_for, remove_asset_file, ASSET_ID_HEX,
+            ASSET_STORE_DIRNAME,
+        };
         let dir = tempfile::tempdir().expect("temp dir");
         let root = dir.path();
         let store = root.join(ASSET_STORE_DIRNAME);

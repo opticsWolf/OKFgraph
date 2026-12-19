@@ -6420,6 +6420,7 @@ fn doctor_lane_info(lanes: &Json) -> Vec<Json> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(feature = "vision", feature = "external"))]
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -6744,6 +6745,7 @@ mod tests {
         router
     }
 
+    #[cfg(any(feature = "vision", feature = "external"))]
     fn reembed_params(dry_run: bool) -> Map<String, Json> {
         let mut params = Map::from_iter([("images".to_string(), Json::String("reembed".into()))]);
         if dry_run {
@@ -6754,6 +6756,7 @@ mod tests {
 
     /// A vision vector that depends on the bytes, so a re-encode is visible and
     /// two rows never look alike.
+    #[cfg(any(feature = "vision", feature = "external"))]
     fn stub_vision_vector(data: &[u8]) -> Vec<f32> {
         let seed = data.iter().map(|byte| u32::from(*byte)).sum::<u32>() as f32;
         (0..REEMBED_DIM).map(|i| 100.0 + seed + i as f32).collect()
@@ -6761,6 +6764,7 @@ mod tests {
 
     /// A vision encoder that needs no ONNX session, counts its encodes and can
     /// refuse one payload so a run fails mid-way.
+    #[cfg(any(feature = "vision", feature = "external"))]
     struct StubVision {
         partner: Option<String>,
         space: Option<String>,
@@ -6769,6 +6773,7 @@ mod tests {
         refuse: Option<Vec<u8>>,
     }
 
+    #[cfg(any(feature = "vision", feature = "external"))]
     impl std::fmt::Debug for StubVision {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("StubVision")
@@ -6777,6 +6782,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "vision", feature = "external"))]
     impl crate::embed::VisionEncoder for StubVision {
         fn encode_image(&self, data: &[u8]) -> Result<Vec<f32>> {
             self.calls.fetch_add(1, Ordering::AcqRel);
@@ -6806,6 +6812,7 @@ mod tests {
     }
 
     /// Install the vision stub and return its encode counter.
+    #[cfg(any(feature = "vision", feature = "external"))]
     fn install_vision(
         router: &Router,
         partner: Option<&str>,
@@ -6817,6 +6824,7 @@ mod tests {
 
     /// The same stub reporting another precision: an `image_precision` change,
     /// or `auto` resolving differently on this device.
+    #[cfg(any(feature = "vision", feature = "external"))]
     fn install_vision_at(
         router: &Router,
         partner: Option<&str>,
@@ -6857,6 +6865,7 @@ mod tests {
     /// Drive the image step of an import from a one-image bundle, exactly as the
     /// importer does, so a test can prove that an import succeeds (or refuses)
     /// after a remedy has run.
+    #[cfg(any(feature = "vision", feature = "external"))]
     fn import_one_image(router: &Router, bundle: &Path, concept: &str) -> Result<i64> {
         let engine = router.embedder.get(&router.settings).expect("engine");
         std::fs::create_dir_all(bundle).expect("bundle");
@@ -6943,6 +6952,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(any(feature = "vision", feature = "external"))]
     fn concept_vector(router: &Router, id: &str) -> Vec<f32> {
         vector_column(
             router,
@@ -7299,6 +7309,7 @@ mod tests {
 
     /// A partner on another text model: the dry run says why, the real run
     /// refuses before it drops an index or writes a vector.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn reembed_refuses_a_foreign_partner_and_writes_nothing() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -7387,6 +7398,7 @@ mod tests {
 
     /// Older graphs carry no partner pin: the registry names the text model
     /// of the stored vision model.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn reembed_falls_back_to_the_registry_for_a_missing_partner_pin() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -7760,6 +7772,7 @@ mod tests {
     /// reembed refuses and names demote, and demote — the one policy that
     /// works — holds in `omni` because ingest now routes those images to
     /// captions, then clears every stale pin.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn a_legacy_fallback_graph_demotes_in_vision_mode() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -7910,6 +7923,7 @@ mod tests {
     /// An explicit `image_model_id` the registry pairs with another text model
     /// is a dead end for `images=reembed` too: the strict remedy names a paired
     /// model instead of offering a policy that would refuse in turn.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn a_strict_refusal_names_a_paired_model_for_an_explicit_unpaired_lane() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -7972,6 +7986,7 @@ mod tests {
     /// A graph an older fallback pinned, with one vision row still behind the
     /// pins: the import refuses, `images=reembed` re-encodes that row with the
     /// configured lane and re-pins the graph, and the import then succeeds.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn the_reembed_remedy_ends_the_stale_pin_refusal() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -8048,6 +8063,7 @@ mod tests {
     /// The demote remedy, from the same refusing state: its gate needs
     /// `mode=text`, the demote then clears every stale pin, and the import
     /// writes vision rows again once the graph is back on `omni`.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn the_demote_remedy_ends_the_stale_pin_refusal() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -8138,6 +8154,7 @@ mod tests {
     /// Stale pins with no vision row behind them constrain nothing: neither
     /// `strict` nor `images=reembed` refuses, and the import that follows
     /// replaces them instead of dead-ending on them.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn stale_pins_without_a_vision_row_do_not_stop_a_reembed() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -8291,6 +8308,7 @@ mod tests {
     /// `images=reembed` re-encodes every vision row from its stored bytes with
     /// the configured lane, re-encodes the caption rows with the new text
     /// engine, leaves both on their routes, and repoints every vision pin.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn reembed_vision_reencodes_stale_vision_rows() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -8429,6 +8447,7 @@ mod tests {
     /// The fast path: the configured lane is the one that encoded the rows at
     /// the pinned precision, so there is nothing to re-encode and the encoder
     /// is never called.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn reembed_vision_keeps_rows_the_configured_lane_already_encoded() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -8507,6 +8526,7 @@ mod tests {
     /// `images=reembed` re-encodes only the rows whose hash names another
     /// precision, skips the rest, and re-pins precision and space, after which
     /// `images=reembed` takes its fast path.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn reembed_unifies_a_graph_encoded_at_two_precisions() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -8669,6 +8689,7 @@ mod tests {
     /// plans `captions_only` and re-encodes nothing, so its report names the two
     /// sides and the remedy — on a dry run and a real run alike — and the stored
     /// vector and the pins are left exactly as they were.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn strict_names_the_two_encodings_a_mixed_graph_may_hold() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -8761,6 +8782,7 @@ mod tests {
 
     /// The configured lane landing on the pinned precision and space is not a
     /// state to report: `strict` claims nothing and adds no note.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn strict_says_nothing_when_the_lane_matches_the_pins() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -8808,6 +8830,7 @@ mod tests {
     /// across with `images=reembed` — that op refuses it — so the report's note
     /// names the paired-lane and `images=demote` ways out instead of a command
     /// that would dead-end.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn strict_offers_the_paired_lane_when_the_configured_one_cannot_pair() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -8872,6 +8895,7 @@ mod tests {
     /// pinned precision and space, so the model is the only difference there is.
     /// Nothing is re-encoded, and the pins and the stored vector stay as they
     /// were.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn strict_names_a_vision_model_switch_and_the_refusal_it_earns() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -8976,6 +9000,7 @@ mod tests {
     /// The same switch with a configured lane that answers another text model:
     /// `images=reembed` would refuse it, so the note keeps the refusal and the
     /// remedies that can run, and never names a command that would dead-end.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn strict_omits_the_reembed_remedy_for_an_unpaired_model_switch() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -9042,6 +9067,7 @@ mod tests {
     /// A lane only a session could name — `image_precision = auto` on this
     /// device, or an external host — is reported as deferred: no note, no guess,
     /// and no vision session opened to find out.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn strict_defers_a_lane_only_a_session_could_name() {
         for external in [false, true] {
@@ -9102,6 +9128,7 @@ mod tests {
 
     /// A graph that ingests images on the caption route would move the
     /// re-encoded rows back to text, so `images=reembed` refuses first.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn reembed_vision_refuses_outside_vision_mode() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -9159,6 +9186,7 @@ mod tests {
     /// The configured lane has to write the new text model's space: a partner
     /// on another model, or no known partner at all, refuses before anything is
     /// re-encoded.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn reembed_vision_refuses_an_unpaired_vision_model() {
         for (partner, expected) in [
@@ -9232,6 +9260,7 @@ mod tests {
 
     /// A vision row without its bytes can never be re-encoded: the planner
     /// refuses and names the rows instead of demoting them silently.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn reembed_vision_refuses_a_row_without_bytes() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -9306,6 +9335,7 @@ mod tests {
 
     /// A cancelled vision reembed leaves the graph resumable: indexes standing,
     /// pins untouched, and the rows it finished are skipped by the rerun.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn a_cancelled_vision_reembed_resumes_and_pins_last() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -9418,6 +9448,7 @@ mod tests {
 
     /// An encode error aborts the run with the asset's id: the rows already
     /// written keep their hash, so removing the asset lets a rerun finish.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn a_failed_vision_row_aborts_the_run_and_resumes() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -9628,6 +9659,7 @@ mod tests {
     /// A graph whose vision lane is an external host, for `images=reembed`. No
     /// host is preloaded and the configured address is unreachable, so anything
     /// that opened the lane would fail instead of quietly passing.
+    #[cfg(any(feature = "vision", feature = "external"))]
     fn reembed_external_router(dir: &Path) -> Router {
         let settings = Settings {
             db_path: dir.join("graph.db").to_string_lossy().into_owned(),
@@ -9652,6 +9684,7 @@ mod tests {
     /// identity as `deferred` and loads nothing, and the real run that follows
     /// re-encodes the rows with the host and pins what the host declares —
     /// never what the settings guessed.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn reembed_vision_defers_an_external_host_then_follows_it() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -9770,6 +9803,7 @@ mod tests {
     /// An external host that declares another text model answers no query this
     /// graph asks: the plan refuses and names the partner, and a real run
     /// writes neither a row nor a pin.
+    #[cfg(any(feature = "vision", feature = "external"))]
     #[test]
     fn reembed_vision_refuses_an_external_host_declaring_another_partner() {
         let dir = tempfile::tempdir().expect("temp dir");

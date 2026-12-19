@@ -391,3 +391,175 @@ fn doctor_reports_schema_v11_and_migration_provenance() -> Result<()> {
     assert!(report["report"]["schema"]["migrated_at"].as_str().is_some());
     Ok(())
 }
+
+#[test]
+fn generic_defaults_stay_unchanged_and_consumer_pins_are_honored() -> Result<()> {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    // OKFgraph's generic defaults are the pre-0.19 baseline, not CodeRadar's
+    // explicit configuration.
+    let defaults = Settings::default();
+    assert_eq!(defaults.model_id, okfgraph::settings::DEFAULT_MODEL_ID);
+    assert_eq!(defaults.model_id, "google/embeddinggemma-2");
+    assert_eq!(defaults.embedding_dim, 512);
+    assert_eq!(defaults.precision, "auto");
+    assert_eq!(defaults.device, "auto");
+    assert_eq!(defaults.checks().0, Vec::<String>::new());
+
+    // An unrelated consumer sets its own model, width and precision for its
+    // own database through the existing settings surface.
+    let custom_settings = Settings::default()
+        .with(
+            "db_path",
+            Json::String(dir.path().join("custom.db").to_string_lossy().into_owned()),
+        )?
+        .with("model_id", Json::String("someone/custom-embed".into()))?
+        .with("embedding_dim", Json::from(64))?
+        .with("precision", Json::String("fp16".into()))?
+        .with("device", Json::String("cpu".into()))?;
+    assert_eq!(custom_settings.checks().0, Vec::<String>::new());
+    let custom_store = Store::open_or_create(&custom_settings)?;
+    let custom_key = format!("someone/custom-embed#pp2#{}", "c".repeat(64));
+    let custom_vec = {
+        let mut v = vec![0.0f64; 64];
+        v[0] = 1.0;
+        serde_json::json!(v)
+    };
+    let custom_out = code_entities_upsert_embeddings(
+        &custom_store,
+        &custom_settings,
+        &params(serde_json::json!({
+            "repo": "repo-custom",
+            "model": "someone/custom-embed",
+            "preprocess_version": 2,
+            "items": [{
+                "canonical_id": "src/custom.rs::Entry",
+                "kind": "function",
+                "embedding_key": custom_key,
+                "vector": custom_vec.clone(),
+            }],
+        })),
+    )?;
+    assert_eq!(custom_out["upserted"], 1);
+    let custom_pins = code_entities_embedding_pins(
+        &custom_store,
+        &custom_settings,
+        &params(serde_json::json!({"repo": "repo-custom"})),
+    )?;
+    assert_eq!(custom_pins["model"], "someone/custom-embed");
+    assert_eq!(custom_pins["preprocess_version"], 2);
+    assert_eq!(custom_pins["dimension"], 64);
+    assert_eq!(custom_pins["precision"], "fp16");
+    let custom_search = code_entities_search(
+        &custom_store,
+        &custom_settings,
+        &params(serde_json::json!({
+            "repo": "repo-custom",
+            "vector": custom_vec.clone(),
+            "model": "someone/custom-embed",
+            "preprocess_version": 2,
+            "dimension": 64,
+            "precision": "fp16",
+        })),
+    )?;
+    assert_eq!(
+        custom_search["hits"][0]["canonical_id"],
+        "src/custom.rs::Entry"
+    );
+    let custom_mixed = params(serde_json::json!({
+        "repo": "repo-custom",
+        "vector": custom_vec,
+        "model": "someone/custom-embed",
+        "preprocess_version": 2,
+        "dimension": 64,
+        "precision": "int8",
+    }));
+    assert_eq!(
+        code_entities_search(&custom_store, &custom_settings, &custom_mixed)
+            .expect_err("precision mismatch")
+            .code,
+        "BAD_VALUE"
+    );
+
+    // A consumer pin in the CodeRadar style (Gemma 2 / 512d / int8 on CPU)
+    // is accepted when set explicitly for that consumer's own database and
+    // is reported/checked by the code-entity vector ops.
+    let consumer_settings = Settings::default()
+        .with(
+            "db_path",
+            Json::String(
+                dir.path()
+                    .join("consumer.db")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        )?
+        .with("model_id", Json::String("google/embeddinggemma-2".into()))?
+        .with("embedding_dim", Json::from(512))?
+        .with("precision", Json::String("int8".into()))?
+        .with("device", Json::String("cpu".into()))?;
+    assert_eq!(consumer_settings.checks().0, Vec::<String>::new());
+    let consumer_store = Store::open_or_create(&consumer_settings)?;
+    let consumer_key = format!("google/embeddinggemma-2#pp2#{}", "d".repeat(64));
+    let consumer_vec = {
+        let mut v = vec![0.0f64; 512];
+        v[0] = 1.0;
+        serde_json::json!(v)
+    };
+    let consumer_out = code_entities_upsert_embeddings(
+        &consumer_store,
+        &consumer_settings,
+        &params(serde_json::json!({
+            "repo": "repo-consumer",
+            "model": "google/embeddinggemma-2",
+            "preprocess_version": 2,
+            "items": [{
+                "canonical_id": "src/lib.rs::pinned",
+                "kind": "function",
+                "embedding_key": consumer_key,
+                "vector": consumer_vec.clone(),
+            }],
+        })),
+    )?;
+    assert_eq!(consumer_out["upserted"], 1);
+    let consumer_pins = code_entities_embedding_pins(
+        &consumer_store,
+        &consumer_settings,
+        &params(serde_json::json!({"repo": "repo-consumer"})),
+    )?;
+    assert_eq!(consumer_pins["model"], "google/embeddinggemma-2");
+    assert_eq!(consumer_pins["preprocess_version"], 2);
+    assert_eq!(consumer_pins["dimension"], 512);
+    assert_eq!(consumer_pins["precision"], "int8");
+    let consumer_search = code_entities_search(
+        &consumer_store,
+        &consumer_settings,
+        &params(serde_json::json!({
+            "repo": "repo-consumer",
+            "vector": consumer_vec.clone(),
+            "model": "google/embeddinggemma-2",
+            "preprocess_version": 2,
+            "dimension": 512,
+            "precision": "int8",
+        })),
+    )?;
+    assert_eq!(
+        consumer_search["hits"][0]["canonical_id"],
+        "src/lib.rs::pinned"
+    );
+    let consumer_mixed = params(serde_json::json!({
+        "repo": "repo-consumer",
+        "vector": consumer_vec,
+        "model": "google/embeddinggemma-2",
+        "preprocess_version": 2,
+        "dimension": 512,
+        "precision": "fp16",
+    }));
+    assert_eq!(
+        code_entities_search(&consumer_store, &consumer_settings, &consumer_mixed)
+            .expect_err("precision mismatch")
+            .code,
+        "BAD_VALUE"
+    );
+    Ok(())
+}

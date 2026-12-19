@@ -1175,6 +1175,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn consumer_pins_are_explicit_and_generic_defaults_unchanged() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.model_id, crate::settings::DEFAULT_MODEL_ID);
+        assert_eq!(defaults.model_id, "google/embeddinggemma-2");
+        assert_eq!(defaults.embedding_dim, 512);
+        assert_eq!(defaults.precision, "auto");
+        assert_eq!(defaults.device, "auto");
+        assert_eq!(defaults.checks().0, Vec::<String>::new());
+
+        let custom = Settings::default()
+            .with("model_id", Json::String("someone/custom-embed".into()))
+            .unwrap()
+            .with("embedding_dim", Json::from(768))
+            .unwrap()
+            .with("precision", Json::String("fp16".into()))
+            .unwrap()
+            .with("device", Json::String("cpu".into()))
+            .unwrap();
+        assert_eq!(custom.model_id, "someone/custom-embed");
+        assert_eq!(custom.embedding_dim, 768);
+        assert_eq!(custom.precision, "fp16");
+        assert_eq!(custom.checks().0, Vec::<String>::new());
+
+        #[cfg(any(feature = "embed", feature = "vision"))]
+        {
+            // Explicit consumer pin in the CodeRadar style: Gemma 2 / 512d /
+            // int8 on CPU. It is configuration for that consumer's database,
+            // not an OKFgraph global default.
+            let pinned = Settings::default()
+                .with("model_id", Json::String("google/embeddinggemma-2".into()))
+                .unwrap()
+                .with("embedding_dim", Json::from(512))
+                .unwrap()
+                .with("precision", Json::String("int8".into()))
+                .unwrap()
+                .with("device", Json::String("cpu".into()))
+                .unwrap();
+            assert_eq!(pinned.checks().0, Vec::<String>::new());
+            check_explicit_model_precision(&pinned.model_id, &pinned.precision, "precision")
+                .expect("explicit Gemma 2 int8 pin must resolve");
+            use embroider::acquire::model_artifact_precision;
+            use embroider::Precision;
+            assert_eq!(
+                model_artifact_precision("google/embeddinggemma-2", Precision::Int8),
+                Precision::Int8,
+                "Gemma 2 must ship a measured int8 artifact, not fall back to fp32"
+            );
+        }
+    }
+
     struct FakeEngine {
         precision: &'static str,
         space: Option<String>,

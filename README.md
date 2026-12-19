@@ -569,7 +569,10 @@ Write/ingest (17, plus 7 provenance/annotation/code-entity writes in 0.19):
   space; mixed-space searches are refused. Explicit `int8` on CPU is honored
   when the model registry ships a measured artifact, and an unavailable
   explicit precision refuses instead of falling back to FP32; generic
-  `precision = "auto"` is unchanged.
+  `precision = "auto"` is unchanged. Each database owner sets `model_id`,
+  `embedding_dim`, `precision` and `device` for its own graph through the
+  existing settings; no consumer-specific model or precision is a global
+  default.
 - A 0.17 client that calls a 0.18 `okf serve` directly gets 401
   `AUTH_REQUIRED` on every route but `GET /health`; it cannot read the token
   file. Use a 0.18 client's `connect`, pass the token, or run the owner with

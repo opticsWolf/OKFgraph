@@ -25,8 +25,11 @@ See [`docs/README.md`](README.md) for the documentation map and
 - **Code-entity vector spaces are pinned per repo.** Read
   `code_entities_embedding_pins` before searching; mixed model/preprocess/
   dimension/precision queries refuse with `BAD_VALUE` instead of mixing
-  spaces. OKFgraph's generic defaults are unchanged — consumers set their own
-  model/dimension/precision.
+  spaces. OKFgraph's generic defaults are unchanged (`precision`/`device`
+  stay `auto`, with the existing model and width); each database owner sets
+  `model_id`, `embedding_dim`, `precision` and `device` explicitly for its own
+  graph. A consumer pin such as Gemma 2 / 512d / `int8` on CPU is consumer
+  configuration, not an OKFgraph global default.
 
 ## From 0.17 to 0.18
 

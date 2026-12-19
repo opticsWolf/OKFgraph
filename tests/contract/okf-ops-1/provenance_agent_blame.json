@@ -1,0 +1,25 @@
+{
+  "op": "provenance_agent_blame",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.19",
+      "params": {
+        "repo": "repo-1",
+        "canonical_id": "src/lib.rs"
+      },
+      "data": {
+        "repo": "repo-1",
+        "canonical_id": "src/lib.rs",
+        "latest": null,
+        "latest_by_file": {},
+        "chain": {
+          "length": 0,
+          "ok": true,
+          "errors": []
+        },
+        "events": []
+      }
+    }
+  ]
+}

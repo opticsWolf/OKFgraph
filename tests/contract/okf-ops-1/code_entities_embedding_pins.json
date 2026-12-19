@@ -1,0 +1,18 @@
+{
+  "op": "code_entities_embedding_pins",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.19",
+      "params": {
+        "repo": "repo-1"
+      },
+      "data": {
+        "model": "google/embeddinggemma-2",
+        "preprocess_version": 2,
+        "dimension": 2,
+        "precision": "int8"
+      }
+    }
+  ]
+}

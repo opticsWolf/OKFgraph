@@ -1,0 +1,21 @@
+{
+  "op": "annotations_revise",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.19",
+      "params": {
+        "repo": "repo-1",
+        "id": "annotation:src/lib.rs::f:1",
+        "body": "- [x] done\n"
+      },
+      "data": {
+        "id": "annotation:src/lib.rs::f:1",
+        "version": 2,
+        "body": "- [x] done\n",
+        "open": 0,
+        "repaired": false
+      }
+    }
+  ]
+}

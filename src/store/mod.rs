@@ -1,4 +1,4 @@
-//! Ladybug wrapper, schema v10, migrations, indexes, and locking.
+//! Ladybug wrapper, schema v11, migrations, indexes, and locking.
 //!
 //! Read queries reuse one owned `Database`/`Connection` pair through
 //! `self_cell`; writes still get a dedicated transactional connection and
@@ -32,9 +32,23 @@ pub const NODE_TABLES: &[&str] = &[
     "DeletedPath",
     "SourceRoot",
     "ProducerCursor",
+    "CodeEntity",
+    "Commit",
+    "EditEvent",
+    "Annotation",
 ];
 
-pub const REL_TABLES: &[&str] = &["CONTAINS", "LINKS_TO", "INCLUDES_ASSET", "PART_OF"];
+pub const REL_TABLES: &[&str] = &[
+    "CONTAINS",
+    "LINKS_TO",
+    "INCLUDES_ASSET",
+    "PART_OF",
+    "TRIGGERED",
+    "TARGETS",
+    "SUPERSEDES",
+    "ANCHORED_IN",
+    "ABOUT",
+];
 
 /// Concept ids and directed LINKS_TO edges for ranking algorithms.
 pub type LinkGraph = (Vec<String>, Vec<(String, String)>);
@@ -119,18 +133,29 @@ impl Store {
         if version == 0 {
             return Err(OkfError::new(
                 "CONFIG_INVALID",
-                "database has no v10 schema; call okf init first",
+                format!("database has no v{SCHEMA_VERSION} schema; call okf init first"),
             )
             .field("schema_version", Json::from(0))
             .remedy("run okf init"));
         }
         if version < SCHEMA_VERSION {
+            let remedy = if version == 10 {
+                format!(
+                    "run `okf serve` once (the writable owner migrates v10 to v{SCHEMA_VERSION}), \
+                     or open the database once with a writable okf command"
+                )
+            } else {
+                format!(
+                    "this build can only migrate v10 to v{SCHEMA_VERSION}; recreate the database \
+                     or migrate it with a release that supports schema v{version}"
+                )
+            };
             return Err(OkfError::new(
                 "CONFIG_INVALID",
                 format!("database schema v{version} needs migration to v{SCHEMA_VERSION}"),
             )
             .field("schema_version", Json::from(version))
-            .remedy("open/migrate it once with the Python 0.15 release, then reopen with Rust"));
+            .remedy(remedy));
         }
         Ok(())
     }
@@ -155,10 +180,11 @@ impl Store {
         })
     }
 
-    /// Open a writable graph, creating the v10 schema and parent folders when
-    /// the file (or `:memory:`) does not exist yet. The schema is created on
-    /// the same connection that stays open in the returned store, which is
-    /// essential for in-memory databases.
+    /// Open a writable graph, creating the v11 schema and parent folders when
+    /// the file (or `:memory:`) does not exist yet. An existing v10 graph is
+    /// migrated to v11 before validation. The schema is created on the same
+    /// connection that stays open in the returned store, which is essential
+    /// for in-memory databases.
     pub fn open_or_create(settings: &Settings) -> Result<Self> {
         let memory = settings.db_path == ":memory:";
         let path = PathBuf::from(&settings.db_path);
@@ -173,6 +199,7 @@ impl Store {
             store.create_schema(settings.embedding_dim, &mut warnings)?;
             return Ok(store);
         }
+        store.migrate_if_needed()?;
         store.validate_schema()?;
         let adopted = store.adopt_settings(settings)?;
         Ok(Self {
@@ -211,19 +238,32 @@ impl Store {
     }
 
     /// Open the same database with write permission. Stage B imports use
-    /// this only in a process that owns the graph; never mix runtimes.
+    /// this only in a process that owns the graph; never mix runtimes. An
+    /// existing v10 database is migrated to v11 before validation.
     pub fn open_writable(settings: &Settings) -> Result<Self> {
-        let mut store = Self::open(settings)?;
-        store.read_only = false;
-        // `open` validated the schema through a read-only shared handle.
-        // Drop it before this Store starts writing.
-        let mut shared = store
-            .shared
-            .lock()
-            .map_err(|_| OkfError::internal("connection lock poisoned", "mutex"))?;
-        shared.cell = None;
-        shared.extensions_loaded = false;
-        drop(shared);
+        let path = PathBuf::from(&settings.db_path);
+        if settings.db_path != ":memory:" && !path.exists() {
+            return Err(OkfError::new(
+                "FILE_NOT_FOUND",
+                format!("database not found: {}", path.display()),
+            )
+            .field("path", Json::String(path.to_string_lossy().into_owned())));
+        }
+        let store = Self::new(settings, false);
+        store.migrate_if_needed()?;
+        store.validate_schema()?;
+        let adopted = store.adopt_settings(settings)?;
+        let store = Self {
+            settings: adopted,
+            ..store
+        };
+        // Match the historical open_writable contract: validation leaves no
+        // read-only connection open, so callers may reopen or replace the
+        // Store without a second in-process handle to the same file.
+        if let Ok(mut shared) = store.shared.lock() {
+            shared.cell = None;
+            shared.extensions_loaded = false;
+        }
         Ok(store)
     }
 
@@ -315,7 +355,7 @@ impl Store {
     /// Read one scalar on an open connection. `with_write_tx` closures must
     /// use this instead of `query`: re-entering the shared mutex would
     /// deadlock, and a read on another handle would not see the transaction.
-    fn scalar_on(
+    pub(crate) fn scalar_on(
         conn: &Connection<'_>,
         sql: &str,
         params: Vec<(&str, Value)>,
@@ -337,7 +377,7 @@ impl Store {
     /// Read every row on an open connection, the multi-row form of
     /// [`Store::scalar_on`]: a `with_write_tx` closure reads through this, never
     /// through `query`, which would re-enter the shared mutex and deadlock.
-    fn rows_on(
+    pub(crate) fn rows_on(
         conn: &Connection<'_>,
         sql: &str,
         params: Vec<(&str, Value)>,
@@ -551,6 +591,7 @@ impl Store {
                 "CALL DROP_VECTOR_INDEX('ImageAsset', 'image_omni_idx')",
                 "CALL DROP_VECTOR_INDEX('Chunk', 'chunk_embedding')",
                 "CALL DROP_FTS_INDEX('Chunk', 'chunk_fts')",
+                "CALL DROP_VECTOR_INDEX('CodeEntity', 'code_entity_embedding')",
             ] {
                 match conn.query(sql) {
                     Ok(_) => {}
@@ -570,6 +611,7 @@ impl Store {
                 "CALL CREATE_VECTOR_INDEX('ImageAsset', 'image_omni_idx', 'embedding', mu := 30, ml := 60, metric := 'cosine', efc := 200)",
                 "CALL CREATE_VECTOR_INDEX('Chunk', 'chunk_embedding', 'embedding', mu := 30, ml := 60, metric := 'cosine', efc := 200)",
                 "CALL CREATE_FTS_INDEX('Chunk', 'chunk_fts', ['chunk_text'])",
+                "CALL CREATE_VECTOR_INDEX('CodeEntity', 'code_entity_embedding', 'embedding', mu := 30, ml := 60, metric := 'cosine', efc := 200)",
             ] {
                 match conn.query(sql) {
                     Ok(_) => {}
@@ -585,6 +627,19 @@ impl Store {
     fn extension_missing(err: &lbug::Error) -> bool {
         let text = err.to_string().to_ascii_lowercase();
         text.contains("has not been installed") || text.contains("not installed")
+    }
+
+    /// Ensure `CodeEntity` carries its HNSW index. Idempotent; called by
+    /// explicit index rebuilds and lazily by the code-entity ops.
+    pub fn ensure_code_entity_index(&self) -> Result<()> {
+        self.with_write_conn(|conn| {
+            let sql = "CALL CREATE_VECTOR_INDEX('CodeEntity', 'code_entity_embedding', 'embedding', mu := 30, ml := 60, metric := 'cosine', efc := 200)";
+            match conn.query(sql) {
+                Ok(_) => Ok(()),
+                Err(err) if benign_index_error(&err) => Ok(()),
+                Err(err) => Err(map_search_lbug(err)),
+            }
+        })
     }
 
     fn load_extensions(&self, conn: &Connection<'_>) -> Result<()> {
@@ -923,6 +978,132 @@ impl Store {
             ))
             .map_err(map_lbug)?;
             Ok(())
+        })
+    }
+
+    fn migrate_if_needed(&self) -> Result<()> {
+        match self.schema_version()? {
+            10 => self.migrate_v10_to_v11(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Migrate a v10 database to schema v11. Idempotent: an already-v11
+    /// database is a no-op. Runs under the process write lock (the same
+    /// `<db>.lock` file every writer takes) with every DDL statement using
+    /// `IF NOT EXISTS`; the version bump happens only after every table and
+    /// the new vector index succeeded, so an interrupted run can be re-run
+    /// cleanly.
+    pub fn migrate_v10_to_v11(&self) -> Result<()> {
+        self.migrate_v10_to_v11_with(|| Ok(()))
+    }
+
+    fn migrate_v10_to_v11_with<F>(&self, checkpoint: F) -> Result<()>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        if self.schema_version()? != 10 {
+            return Ok(());
+        }
+        if self.read_only {
+            return Err(OkfError::new(
+                "DB_LOCKED",
+                "this store was opened read-only; migration is refused",
+            )
+            .remedy("open the database writable (run okf serve once) to migrate"));
+        }
+        let lock_path = if self.path == Path::new(":memory:") {
+            None
+        } else {
+            Some(
+                std::path::absolute(format!("{}.lock", self.path.to_string_lossy()))
+                    .unwrap_or_else(|_| PathBuf::from(format!("{}.lock", self.path.display()))),
+            )
+        };
+        let mut lock: Option<fd_lock::RwLock<std::fs::File>> = if let Some(lock_path) = lock_path {
+            let lock_text = lock_path.to_string_lossy().into_owned();
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .map_err(|err| {
+                    OkfError::internal(
+                        format!("cannot open write lock {lock_text}: {err}"),
+                        "std::io::Error",
+                    )
+                })?;
+            Some(fd_lock::RwLock::new(file))
+        } else {
+            None
+        };
+        let _file_guard = if let Some(lock) = lock.as_mut() {
+            match lock.try_write() {
+                Ok(guard) => Some(guard),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Err(OkfError::new(
+                        "WRITE_LOCK_TIMEOUT",
+                        "another process owns the database write lock; v10 to v11 migration refused",
+                    )
+                    .remedy(
+                        "stop the other writer and start okf serve once to migrate the database",
+                    ));
+                }
+                Err(err) => {
+                    return Err(OkfError::internal(
+                        format!("cannot acquire database write lock: {err}"),
+                        "std::io::Error",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        let dim = self
+            .schema_embedding_dim()?
+            .unwrap_or(self.settings.embedding_dim)
+            .max(1) as usize;
+        let migration_ddl = v11_extension_ddl(dim);
+        self.with_write_conn(|conn| {
+            // Ladybug permits CREATE_VECTOR_INDEX only in auto-commit mode,
+            // so every additive DDL/index statement runs auto-committed and
+            // is individually idempotent; the version bump below is the
+            // commit point of the migration.
+            for ddl in &migration_ddl {
+                conn.query(ddl).map_err(map_lbug)?;
+            }
+            checkpoint()?;
+            let index_sql = "CALL CREATE_VECTOR_INDEX('CodeEntity', 'code_entity_embedding', 'embedding', mu := 30, ml := 60, metric := 'cosine', efc := 200)";
+            match conn.query(index_sql) {
+                Ok(_) => {}
+                Err(err) if benign_index_error(&err) => {}
+                Err(err) => return Err(map_search_lbug(err)),
+            }
+            conn.query("BEGIN TRANSACTION").map_err(map_lbug)?;
+            let committed = (|| -> Result<()> {
+                Store::write_on(
+                    conn,
+                    &format!(
+                        "MERGE (m:Meta {{key: 'schema_version'}}) SET m.value = {SCHEMA_VERSION}"
+                    ),
+                    vec![],
+                )?;
+                let now = format!("{}Z", crate::model::utc_now_datetime().isoformat());
+                Store::set_meta_text_on(conn, "provenance.migrated_from", "10")?;
+                Store::set_meta_text_on(conn, "provenance.migrated_at", &now)?;
+                Ok(())
+            })();
+            match committed {
+                Ok(()) => {
+                    conn.query("COMMIT").map_err(map_lbug)?;
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = conn.query("ROLLBACK");
+                    Err(err)
+                }
+            }
         })
     }
 
@@ -2736,7 +2917,7 @@ fn python_bytes_repr(bytes: &[u8]) -> String {
     out
 }
 
-fn parse_python_bytes(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn parse_python_bytes(text: &str) -> Option<Vec<u8>> {
     let inner = text.strip_prefix("b'")?.strip_suffix('\'')?;
     let mut out = Vec::new();
     let mut chars = inner.chars();
@@ -2924,8 +3105,51 @@ pub fn value_to_json(value: Value) -> Json {
     }
 }
 
-fn schema_ddl(dim: usize) -> Vec<String> {
+fn v11_extension_ddl(dim: usize) -> Vec<String> {
     vec![
+        format!(
+            "CREATE NODE TABLE IF NOT EXISTS CodeEntity (
+            key STRING PRIMARY KEY, repo STRING, canonical_id STRING, kind STRING,
+            embedding FLOAT[{dim}], embedding_key STRING)"
+        ),
+        "CREATE NODE TABLE IF NOT EXISTS Commit (
+            key STRING PRIMARY KEY, repo STRING, sha STRING,
+            committed_at INT64, message STRING)"
+            .into(),
+        "CREATE NODE TABLE IF NOT EXISTS EditEvent (
+            event_id STRING PRIMARY KEY, repo STRING, seq INT64,
+            session_id STRING, based_on STRING, op_kind STRING, status STRING,
+            rationale STRING, file_path STRING, pre_hash BLOB, post_hash BLOB,
+            diff_patch STRING, recorded_at INT64, valid_from INT64,
+            valid_to INT64, prev_event_id STRING, prev_hash BLOB,
+            entry_hash BLOB)"
+            .into(),
+        "CREATE NODE TABLE IF NOT EXISTS Annotation (
+            key STRING PRIMARY KEY, repo STRING, annotation_id STRING,
+            kind STRING, about STRING, n INT64, branch STRING, version INT64,
+            body STRING, valid_from STRING, valid_to STRING,
+            retired BOOLEAN, recorded_at INT64)"
+            .into(),
+        "CREATE REL TABLE IF NOT EXISTS TRIGGERED (
+            FROM Concept TO EditEvent)"
+            .into(),
+        "CREATE REL TABLE IF NOT EXISTS TARGETS (
+            FROM EditEvent TO CodeEntity)"
+            .into(),
+        "CREATE REL TABLE IF NOT EXISTS SUPERSEDES (
+            FROM EditEvent TO EditEvent, FROM Annotation TO Annotation)"
+            .into(),
+        "CREATE REL TABLE IF NOT EXISTS ANCHORED_IN (
+            FROM EditEvent TO Commit)"
+            .into(),
+        "CREATE REL TABLE IF NOT EXISTS ABOUT (
+            FROM Annotation TO CodeEntity)"
+            .into(),
+    ]
+}
+
+fn schema_ddl(dim: usize) -> Vec<String> {
+    let mut out: Vec<String> = vec![
         format!(
             "CREATE NODE TABLE IF NOT EXISTS Concept (
                 id STRING PRIMARY KEY, type STRING, title STRING,
@@ -2983,7 +3207,9 @@ fn schema_ddl(dim: usize) -> Vec<String> {
             FROM Concept TO ImageAsset)"
             .into(),
         "CREATE REL TABLE IF NOT EXISTS PART_OF (FROM Concept TO Chunk)".into(),
-    ]
+    ];
+    out.extend(v11_extension_ddl(dim));
+    out
 }
 
 #[cfg(test)]
@@ -2992,8 +3218,8 @@ mod tests {
 
     #[test]
     fn schema_table_names() {
-        assert_eq!(NODE_TABLES.len(), 13);
-        assert_eq!(REL_TABLES.len(), 4);
+        assert_eq!(NODE_TABLES.len(), 17);
+        assert_eq!(REL_TABLES.len(), 9);
     }
 
     #[test]
@@ -3148,6 +3374,7 @@ mod tests {
         let settings = Settings::default()
             .with("db_path", Json::String(path.to_string_lossy().into_owned()))
             .expect("settings");
+        Store::open_writable(&settings).expect("migrate v10");
         let store = Store::open(&settings).expect("open");
         let err = store
             .write("MERGE (:Meta {key: 'x'})", vec![])
@@ -3164,9 +3391,100 @@ mod tests {
         let settings = Settings::default()
             .with("db_path", Json::String(path.to_string_lossy().into_owned()))
             .expect("settings");
+        Store::open_writable(&settings).expect("migrate");
         let store = Store::open(&settings).expect("open");
-        assert_eq!(store.schema_version().expect("version"), 10);
+        assert_eq!(store.schema_version().expect("version"), 11);
         assert!(store.get_by_id("alpha").expect("get").is_some());
+    }
+
+    fn v10_fixture(dir: &tempfile::TempDir) -> (PathBuf, Settings) {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("parity/fixtures/oracle-v10.db");
+        let path = dir.path().join("oracle-v10-copy.db");
+        std::fs::copy(&source, &path).expect("copy fixture");
+        let settings = Settings::default()
+            .with("db_path", Json::String(path.to_string_lossy().into_owned()))
+            .expect("settings");
+        (path, settings)
+    }
+
+    #[test]
+    fn read_only_open_on_v10_refuses_with_serve_remedy() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (_path, settings) = v10_fixture(&dir);
+        let err = Store::open(&settings).expect_err("v10 read-only must refuse");
+        assert_eq!(err.code, "CONFIG_INVALID");
+        assert_eq!(err.fields.get("schema_version"), Some(&Json::from(10)));
+        let remedy = err.remedy.as_deref().unwrap_or("");
+        assert!(remedy.contains("okf serve"), "remedy was {remedy:?}");
+    }
+
+    #[test]
+    fn owner_migrates_v10_then_read_only_reopens_and_reopen_is_noop() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (_path, settings) = v10_fixture(&dir);
+        let store = Store::open_writable(&settings).expect("owner migration");
+        assert_eq!(store.schema_version().expect("version"), 11);
+        assert_eq!(
+            store
+                .meta_text("provenance.migrated_from")
+                .expect("migrated_from"),
+            Some("10".to_string())
+        );
+        let migrated_at = store
+            .meta_text("provenance.migrated_at")
+            .expect("migrated_at")
+            .expect("timestamp recorded");
+        assert!(!migrated_at.is_empty());
+        for table in ["CodeEntity", "Commit", "EditEvent", "Annotation"] {
+            store
+                .query(&format!("MATCH (n:{table}) RETURN count(n) AS n"), vec![])
+                .unwrap_or_else(|err| panic!("table {table}: {err:?}"));
+        }
+        drop(store);
+
+        let read_only = Store::open(&settings).expect("read-only reopen succeeds");
+        assert_eq!(read_only.schema_version().expect("version"), 11);
+        assert!(read_only.get_by_id("alpha").expect("get").is_some());
+        drop(read_only);
+
+        let reopened = Store::open_writable(&settings).expect("repeated open");
+        assert_eq!(reopened.schema_version().expect("version"), 11);
+        assert_eq!(
+            reopened
+                .meta_text("provenance.migrated_at")
+                .expect("migrated_at"),
+            Some(migrated_at),
+            "repeated owner open must not re-run migration"
+        );
+    }
+
+    #[test]
+    fn interrupted_migration_reruns_cleanly() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (_path, settings) = v10_fixture(&dir);
+        let store = Store::new(&settings, false);
+        assert_eq!(store.schema_version().expect("version"), 10);
+        let injected = store.migrate_v10_to_v11_with(|| {
+            Err(OkfError::new(
+                "INTERNAL",
+                "simulated crash before version bump",
+            ))
+        });
+        assert!(injected.is_err());
+        drop(store);
+
+        let migrated = Store::open_writable(&settings).expect("rerun migration");
+        assert_eq!(migrated.schema_version().expect("version"), 11);
+        assert_eq!(
+            migrated
+                .meta_text("provenance.migrated_from")
+                .expect("migrated_from"),
+            Some("10".to_string())
+        );
+        assert!(migrated
+            .meta_text("provenance.migrated_at")
+            .expect("at")
+            .is_some());
     }
 
     /// A graph whose image pins name a lane the settings no longer do, with no

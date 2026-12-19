@@ -2750,6 +2750,38 @@ impl Router {
             "list_deleted" => self.list_deleted(),
             "list_broken_links" => self.list_broken_links(),
             "repair_links" => self.repair_links(),
+            "provenance_record_commit" => crate::provenance::record_commit(&self.store, params),
+            "provenance_record_edit" => crate::provenance::record_edit(&self.store, params),
+            "provenance_verify_chain" => crate::provenance::verify_chain(&self.store, params),
+            "provenance_edit_history" => crate::provenance::edit_history(&self.store, params),
+            "provenance_agent_blame" => crate::provenance::agent_blame(&self.store, params),
+            "annotations_create" => crate::annotations::annotations_create(&self.store, params),
+            "annotations_revise" => crate::annotations::annotations_revise(&self.store, params),
+            "annotations_retire" => crate::annotations::annotations_retire(&self.store, params),
+            "annotations_on" => crate::annotations::annotations_on(&self.store, params),
+            "annotations_comments_on" => {
+                crate::annotations::annotations_comments_on(&self.store, params)
+            }
+            "annotations_open_items" => {
+                crate::annotations::annotations_open_items(&self.store, params)
+            }
+            "annotations_versions" => crate::annotations::annotations_versions(&self.store, params),
+            "annotations_export" => crate::annotations::annotations_export(&self.store, params),
+            "annotations_import" => crate::annotations::annotations_import(&self.store, params),
+            "annotations_enrich" => crate::annotations::annotations_enrich(&self.store, params),
+            "code_entities_upsert_embeddings" => {
+                crate::provenance::code_entities_upsert_embeddings(
+                    &self.store,
+                    &self.settings,
+                    params,
+                )
+            }
+            "code_entities_search" => {
+                crate::provenance::code_entities_search(&self.store, &self.settings, params)
+            }
+            "code_entities_embedding_pins" => {
+                crate::provenance::code_entities_embedding_pins(&self.store, &self.settings, params)
+            }
             "export_bundle" => self.export_bundle(params),
             "export_concept" => self.export_concept(params),
             "delete" => self.delete(params),
@@ -3155,6 +3187,7 @@ impl Router {
 
     pub fn doctor(&self, params: &Map<String, Json>) -> Result<Json> {
         use crate::model::{utc_now_datetime, PyDateTime};
+        let schema_version_now = self.store.schema_version()?;
 
         let stale_days = opt_i64(params, "stale_days")?.unwrap_or(365);
         let strict = opt_bool(params, "strict")?.unwrap_or(false);
@@ -3619,6 +3652,22 @@ impl Router {
         // any engine.
         info.extend(doctor_lane_info(&self.lanes()?));
 
+        let migrated_from = self.store.meta_text("provenance.migrated_from")?;
+        let migrated_at = self.store.meta_text("provenance.migrated_at")?;
+        let migration_message = match (&migrated_from, &migrated_at) {
+            (Some(from), Some(at)) => {
+                format!("schema v{schema_version_now} (migrated from v{from} at {at})")
+            }
+            (Some(from), None) => {
+                format!("schema v{schema_version_now} (migrated from v{from})")
+            }
+            _ => format!("schema v{schema_version_now} (no migration recorded)"),
+        };
+        info.push(serde_json::json!({
+            "rule": "schema",
+            "message": migration_message,
+        }));
+
         let detached = if self.store.meta_int("detached")?.unwrap_or(0) == 1 {
             let roots = self
                 .store
@@ -3683,6 +3732,11 @@ impl Router {
             "roots": roots,
             "score": score,
             "summary": summary,
+            "schema": {
+                "version": schema_version_now,
+                "migrated_from": migrated_from,
+                "migrated_at": migrated_at,
+            },
         });
         let result = serde_json::json!({"report": report, "fixed": fixed});
         if strict && !findings.is_empty() {
@@ -6363,6 +6417,7 @@ const INDEX_SPECS: &[(&str, &str)] = &[
     ("ImageAsset", "image_omni_idx"),
     ("Chunk", "chunk_embedding"),
     ("Chunk", "chunk_fts"),
+    ("CodeEntity", "code_entity_embedding"),
 ];
 
 fn hnsw_metric(definition: &str) -> &str {
@@ -6425,7 +6480,7 @@ mod tests {
 
     #[test]
     fn op_vocabulary() {
-        assert_eq!(OP_NAMES.len(), 30);
+        assert_eq!(OP_NAMES.len(), 48);
         assert!(is_op("get_by_id"));
         assert!(!is_op("init"));
     }
@@ -6615,6 +6670,10 @@ mod tests {
             Json::String(path.to_string_lossy().into_owned()),
         )]))
         .expect("settings");
+        // The read-only path refuses a v10 graph before any write op can be
+        // attempted; migrate the fixture first so this test exercises the
+        // read-only delete refusal itself.
+        drop(Store::open_writable(&settings).expect("migrate fixture"));
         let router = Router::open_read_only(&settings).expect("router");
         let err = router
             .call(

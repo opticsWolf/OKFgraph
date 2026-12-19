@@ -1,0 +1,22 @@
+{
+  "op": "annotations_open_items",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.19",
+      "params": {
+        "repo": "repo-1",
+        "scope": "src/lib.rs"
+      },
+      "data": [
+        {
+          "id": "annotation:src/lib.rs::f:1",
+          "about": "src/lib.rs::f",
+          "n": 1,
+          "line": 1,
+          "text": "do it"
+        }
+      ]
+    }
+  ]
+}

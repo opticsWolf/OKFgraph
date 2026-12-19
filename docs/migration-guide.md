@@ -1,7 +1,32 @@
-# Migration guide — Python 0.15 and 0.16 to 0.17.0, and 0.17 to 0.18.0
+# Migration guide — Python 0.15 and 0.16 to 0.17.0, 0.17 to 0.18.0, and 0.18 to 0.19.0
 
 See [`docs/README.md`](README.md) for the documentation map and
 [`quickref.md`](quickref.md) for the new command/op surface.
+
+## From 0.18 to 0.19
+
+- **Schema v11.** A writable open of an existing 0.18 graph migrates v10 to
+  v11 in place (adds `CodeEntity`, `Commit`, `EditEvent`, `Annotation`, their
+  edges and `code_entity_embedding`). Back up `graph.db` first. The migration
+  is idempotent and records `provenance.migrated_from`/`migrated_at`;
+  `okf doctor` reports schema version and migration state.
+- **Read-only opens of v10 are refused** with `CONFIG_INVALID` and an `okf
+  serve` remedy: start the writable owner once (`okf serve --db-path graph.db`)
+  to migrate, then reopen read-only.
+- **Ops grew from 30 to 48.** The additive `okf-ops/1` ops are
+  `provenance_*`, `annotations_*` and `code_entities_*`; Python `OPS`, the
+  typed contract fixtures and `/health` advertise them. `CONTRACT` stays
+  `okf-ops/1`.
+- **Explicit precision is fail-closed.** `precision = "int8"` (and explicit
+  `fp16`/`int8` vision tiers) now refuse with `CONFIG_INVALID` when the model
+  registry has no measured artifact, instead of silently falling back to
+  FP32. `google/embeddinggemma-2` ships INT8 for CPU; `precision = "auto"`
+  is unchanged.
+- **Code-entity vector spaces are pinned per repo.** Read
+  `code_entities_embedding_pins` before searching; mixed model/preprocess/
+  dimension/precision queries refuse with `BAD_VALUE` instead of mixing
+  spaces. OKFgraph's generic defaults are unchanged — consumers set their own
+  model/dimension/precision.
 
 ## From 0.17 to 0.18
 

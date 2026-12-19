@@ -1,0 +1,25 @@
+{
+  "op": "annotations_import",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.19",
+      "params": {
+        "repo": "repo-1",
+        "document": {
+          "format": "coderadar.annotations.v1",
+          "exported_at": "2026-01-01T00:00:00Z",
+          "rows": []
+        },
+        "on_conflict": "skip"
+      },
+      "data": {
+        "rows": 0,
+        "versions": 0,
+        "imported": 0,
+        "skipped": [],
+        "verified": 0
+      }
+    }
+  ]
+}

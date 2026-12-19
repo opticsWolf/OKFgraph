@@ -1,6 +1,6 @@
 [package]
 name = "okfgraph-py"
-version = "0.18.3"
+version = "0.19.0"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0 OR MIT"

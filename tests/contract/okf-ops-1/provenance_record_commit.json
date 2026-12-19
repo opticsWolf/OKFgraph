@@ -1,0 +1,24 @@
+{
+  "op": "provenance_record_commit",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.19",
+      "params": {
+        "repo": "repo-1",
+        "sha": "abc123",
+        "committed_at": 1700000100,
+        "message": "commit",
+        "paths": [
+          "src/lib.rs"
+        ]
+      },
+      "data": {
+        "commit_key": "repo-1@abc123",
+        "closed_event_ids": [
+          "evt-1"
+        ]
+      }
+    }
+  ]
+}

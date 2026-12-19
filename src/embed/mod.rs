@@ -184,6 +184,44 @@ impl EmbedderPool {
     }
 }
 
+/// Refuse an explicit weight-precision request when the model registry has
+/// no measured artifact for that tier. Embroider's acquisition layer
+/// deliberately falls back to FP32 for unlisted `(model, precision)` pairs;
+/// that is fine for `auto`, but an explicit pin must never silently run
+/// another precision. Unknown (custom/mirror) ids keep the legacy layout.
+#[cfg(any(feature = "embed", feature = "vision"))]
+fn check_explicit_model_precision(model_id: &str, requested: &str, setting: &str) -> Result<()> {
+    let precision = Precision::parse(requested)
+        .map_err(|err| OkfError::new("CONFIG_INVALID", err.to_string()))?;
+    if matches!(precision, Precision::Auto | Precision::Fp32) {
+        return Ok(());
+    }
+    let Some(spec) = embroider::resolve_model(model_id) else {
+        return Ok(());
+    };
+    let shipped = match precision {
+        Precision::Fp16 => spec.fp16.is_some(),
+        Precision::Int8 => spec.int8.is_some(),
+        Precision::Q8 => false,
+        Precision::Auto | Precision::Fp32 => true,
+    };
+    if shipped {
+        return Ok(());
+    }
+    Err(OkfError::new(
+        "CONFIG_INVALID",
+        format!(
+            "explicit precision '{requested}' is unavailable for model '{model_id}':              the registry ships no measured {requested} artifact and opening it would              silently fall back to fp32"
+        ),
+    )
+    .field("model_id", Json::String(model_id.to_string()))
+    .field("precision", Json::String(requested.to_string()))
+    .field("setting", Json::String(setting.to_string()))
+    .remedy(format!(
+        "set {setting} = \"auto\" or \"fp32\" for '{model_id}', or choose a model that          ships a measured '{requested}' artifact"
+    )))
+}
+
 /// The real native backend. One session per router process.
 #[cfg(feature = "embed")]
 pub struct NativeEmbedder {
@@ -232,6 +270,7 @@ impl NativeEmbedder {
             .map_err(|err| OkfError::new("CONFIG_INVALID", err.to_string()))?;
         let precision = Precision::parse(&settings.precision)
             .map_err(|err| OkfError::new("CONFIG_INVALID", err.to_string()))?;
+        check_explicit_model_precision(&settings.model_id, &settings.precision, "precision")?;
         let cache_dir = settings.cache_dir.as_ref().map(PathBuf::from);
         let max_length = usize::try_from(settings.max_length.unwrap_or(0))
             .ok()
@@ -637,6 +676,7 @@ impl NativeVision {
             .map_err(|err| OkfError::new("CONFIG_INVALID", err.to_string()))?;
         let precision = Precision::parse(&settings.image_precision)
             .map_err(|err| OkfError::new("CONFIG_INVALID", err.to_string()))?;
+        check_explicit_model_precision(&model_id, &settings.image_precision, "image_precision")?;
         let cache_dir = settings.cache_dir.as_ref().map(PathBuf::from);
         let dim = settings.embedding_dim as usize;
         let text_partner = Self::text_partner_for(&model_id);
@@ -1088,6 +1128,52 @@ pub fn model_info(embedder: &dyn Embedder) -> Json {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_precision_requires_a_shipped_artifact() {
+        // google/embeddinggemma-2 ships fp32, fp16 and int8 on CPU.
+        #[cfg(any(feature = "embed", feature = "vision"))]
+        {
+            for precision in ["auto", "fp32", "fp16", "int8"] {
+                check_explicit_model_precision("google/embeddinggemma-2", precision, "precision")
+                    .unwrap_or_else(|err| panic!("{precision} should resolve: {err:?}"));
+            }
+            // text-small ships no int8; q8 is never shipped for embed models.
+            let err = check_explicit_model_precision(
+                "jinaai/jina-embeddings-v5-text-small-retrieval",
+                "int8",
+                "precision",
+            )
+            .expect_err("unlisted int8 must refuse");
+            assert_eq!(err.code, "CONFIG_INVALID");
+            assert!(err.message.contains("int8"));
+            assert!(err.remedy.as_deref().unwrap_or("").contains("auto"));
+            let err = check_explicit_model_precision(
+                "jinaai/jina-embeddings-v5-text-small-retrieval",
+                "q8",
+                "precision",
+            )
+            .expect_err("q8 must refuse");
+            assert_eq!(err.code, "CONFIG_INVALID");
+            // The same guard applies to the vision slot.
+            check_explicit_model_precision(
+                "google/embeddinggemma-2-vision",
+                "int8",
+                "image_precision",
+            )
+            .expect("gemma vision ships int8");
+            let err = check_explicit_model_precision(
+                "jina-v5-omni-nano-retrieval-vision",
+                "int8",
+                "image_precision",
+            )
+            .expect_err("jina vision ships no int8");
+            assert_eq!(err.code, "CONFIG_INVALID");
+            // Unknown/custom ids keep the legacy layout (no registry claim).
+            check_explicit_model_precision("someone/custom-embed", "int8", "precision")
+                .expect("custom id is unconstrained");
+        }
+    }
 
     struct FakeEngine {
         precision: &'static str,

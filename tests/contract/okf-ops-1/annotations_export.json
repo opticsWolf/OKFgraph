@@ -1,0 +1,17 @@
+{
+  "op": "annotations_export",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.19",
+      "params": {
+        "repo": "repo-1"
+      },
+      "data": {
+        "format": "coderadar.annotations.v1",
+        "exported_at": "2026-01-01T00:00:00Z",
+        "rows": []
+      }
+    }
+  ]
+}

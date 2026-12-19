@@ -13,7 +13,7 @@ esaxx-rs = { path = "vendor/esaxx-rs" }
 
 [package]
 name = "okfgraph"
-version = "0.18.3"
+version = "0.19.0"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0 OR MIT"
@@ -27,7 +27,9 @@ toml = "0.9"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing", "macros", "serde", "local-offset"] }
 sha2 = "0.10"
-uuid = { version = "1", features = ["v4", "v5"] }
+blake3 = "1"
+uuid = { version = "1", features = ["v4", "v5", "v7"] }
+pulldown-cmark = { version = "0.13", optional = true }
 base64 = "0.22"
 # The graph database (`store`) and the SQLite source producer
 # (`producer-sqlite`): C++ and a bundled SQLite, so neither is in a
@@ -74,7 +76,7 @@ client = ["meta", "dep:reqwest"]
 # Today's blocking `OpHttpClient`, for the CLI and the Python bindings.
 client-blocking = ["client", "reqwest/blocking"]
 # The graph database and everything that opens it.
-store = ["meta", "dep:lbug", "dep:fd-lock", "dep:self_cell"]
+store = ["meta", "dep:lbug", "dep:fd-lock", "dep:self_cell", "dep:pulldown-cmark"]
 # `okf produce --from sqlite` and `sync`: the only rusqlite user.
 producer-sqlite = ["store", "dep:rusqlite"]
 embed = ["meta", "embroider/runtime", "dep:ort"]

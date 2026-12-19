@@ -8,7 +8,7 @@
 #![allow(clippy::result_large_err)]
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const SCHEMA_VERSION: u16 = 10;
+pub const SCHEMA_VERSION: u16 = 11;
 
 pub fn version() -> &'static str {
     VERSION
@@ -20,6 +20,7 @@ pub fn schema_version() -> u16 {
 
 // `meta`: always compiled. Settings, model and space-pin metadata, the
 // op vocabulary, errors, markdown and ranking helpers.
+pub mod canonical;
 pub mod embed;
 pub mod error;
 pub mod markdown;
@@ -32,11 +33,15 @@ pub mod search;
 pub mod settings;
 pub mod util;
 
+pub use canonical::{normalize_canonical_id, normalize_file_path};
+
 // `client`: the HTTP client and discovery, without a graph database.
 #[cfg(feature = "client")]
 pub mod client;
 
 // `store`: the graph database (LadybugDB) and everything that opens it.
+#[cfg(feature = "store")]
+pub mod annotations;
 #[cfg(feature = "store")]
 pub mod converters;
 #[cfg(feature = "store")]
@@ -51,6 +56,8 @@ pub mod image_ingest;
 pub mod ingest;
 #[cfg(feature = "store")]
 pub mod ops;
+#[cfg(feature = "store")]
+pub mod provenance;
 #[cfg(feature = "store")]
 pub mod purge;
 #[cfg(feature = "store")]

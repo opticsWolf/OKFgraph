@@ -33,6 +33,14 @@ OPS = (
     "list_deleted", "recover_deleted", "purge_deleted", "detach",
     "list_images", "get_image",
     "get_by_id", "list_directory",
+    "provenance_record_commit", "provenance_record_edit",
+    "provenance_verify_chain", "provenance_edit_history", "provenance_agent_blame",
+    "annotations_create", "annotations_revise", "annotations_retire",
+    "annotations_on", "annotations_comments_on", "annotations_open_items",
+    "annotations_versions", "annotations_export", "annotations_import",
+    "annotations_enrich",
+    "code_entities_upsert_embeddings", "code_entities_search",
+    "code_entities_embedding_pins",
 )
 
 

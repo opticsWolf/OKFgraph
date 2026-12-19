@@ -1,4 +1,4 @@
-# Quick reference — OKFgraph 0.18.3
+# Quick reference — OKFgraph 0.19.0
 
 One-page reference for the Rust-backed release. For explanation, see
 [`docs/rust-architecture.md`](rust-architecture.md) and
@@ -29,8 +29,8 @@ storage (49 → 53, one way). Back up `graph.db` (and `graph.db.wal`) first.
 Rust crate:
 
 ```toml
-okfgraph = "0.18"                      # store, producer-sqlite, embed, external, vision
-okfgraph = { version = "0.18", default-features = false, features = ["client"] }
+okfgraph = "0.19"                      # store, producer-sqlite, embed, external, vision
+okfgraph = { version = "0.19", default-features = false, features = ["client"] }
 ```
 
 Features: `meta` (settings, model metadata, ops, contract), `client` (async
@@ -78,7 +78,7 @@ usage, `1` state/outcome error.
 `producer-sqlite` among them), `ort` is the ONNX Runtime release the build
 expects (`1.31.1`; the runtime is loaded dynamically) and `lbug` the ladybug
 crate version. `null` means the engine is not compiled in. Plain
-`okf --version` still prints `okf 0.18.3` on one line, and
+`okf --version` still prints `okf 0.19.0` on one line, and
 `okf --version --json` is the form a program parses.
 
 `okf ingest --kind pdf --pdf-path` takes one or more files, folders, or
@@ -100,16 +100,29 @@ index: `reembed` re-encodes vision rows with a paired vision lane (ingest
 its caption (ingest `mode=text`), and `strict` refuses a model change that
 would orphan vision rows, naming remedies in `images.options`.
 
-## Router ops (30)
+## Router ops (48)
 
 Read-oriented: `search`, `read`, `traverse`, `embed`, `doctor`, `pin_info`,
 `lanes`, `list_broken_links`, `list_deleted`, `list_images`, `get_image`,
-`get_by_id`, `list_directory`.
+`get_by_id`, `list_directory`, `provenance_verify_chain`,
+`provenance_edit_history`, `provenance_agent_blame`, `annotations_on`,
+`annotations_comments_on`, `annotations_open_items`, `annotations_versions`,
+`annotations_export`, `annotations_enrich`, `code_entities_search`,
+`code_entities_embedding_pins`.
 
 Write/ingest: `ingest`, `export_bundle`, `export_concept`, `import_bundle`,
 `import_file`, `import_files`, `sync`, `update`, `supersede`, `delete`,
 `repair_links`, `recover_deleted`, `purge_deleted`, `detach`, `diff`,
-`reindex`, `reembed`.
+`reindex`, `reembed`, `provenance_record_commit`, `provenance_record_edit`,
+`annotations_create`, `annotations_revise`, `annotations_retire`,
+`annotations_import`, `code_entities_upsert_embeddings`.
+
+**Schema v11 (0.19).** Writable owners migrate v10 graphs in place on first
+open (recorded in `provenance.migrated_from`/`migrated_at`); a read-only open
+of v10 refuses naming `okf serve`. New ops cover BLAKE3-chained `EditEvent`
+provenance, CodeRadar-parity annotations with `coderadar.annotations.v1`
+export/import and enrichment, and `CodeEntity` vectors; explicit `int8` is
+honored on CPU with no silent FP32 fallback.
 
 `ingest` accepts `kind=md|pdf|thoughts|bib|image`; `reembed` accepts
 `dry_run` and `images=strict|reembed|demote` (default `strict`).

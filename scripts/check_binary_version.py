@@ -5,7 +5,7 @@ The release job runs this on the binary it just built; anyone who downloads an
 asset can run it too::
 
     python scripts/check_binary_version.py okf
-    python scripts/check_binary_version.py okf --expect-version 0.18.3
+    python scripts/check_binary_version.py okf --expect-version 0.19.0
 
 It checks the five keys Silk reads before it uses a binary it found on `PATH`:
 `version`, `contract`, `features`, `ort`, `lbug`. `--expect-version` adds the

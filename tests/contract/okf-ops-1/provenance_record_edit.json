@@ -1,0 +1,43 @@
+{
+  "op": "provenance_record_edit",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.19",
+      "params": {
+        "repo": "repo-1",
+        "head": {
+          "sha": "abc123",
+          "committed_at": 1700000100,
+          "message": "c"
+        },
+        "events": [
+          {
+            "event_id": "evt-1",
+            "session_id": "s1",
+            "based_on": "git:abc123",
+            "op_kind": "replace_body",
+            "status": "Applied",
+            "rationale": "r",
+            "file_path": "src/lib.rs",
+            "canonical_id": "src/lib.rs",
+            "pre_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "post_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+            "diff_patch": ""
+          }
+        ]
+      },
+      "data": {
+        "event_ids": [
+          "evt-1"
+        ],
+        "entry_hashes": [
+          "0000000000000000000000000000000000000000000000000000000000000000"
+        ],
+        "closed_event_ids": [],
+        "commit_closed": false,
+        "head_seq": 1
+      }
+    }
+  ]
+}

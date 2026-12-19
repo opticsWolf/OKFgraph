@@ -1,4 +1,4 @@
-# OKFgraph 0.18.3
+# OKFgraph 0.19.0
 
 [![PyPI](https://img.shields.io/badge/pypi-okfgraph-blue)](https://pypi.org/project/okfgraph/)
 [![crates.io](https://img.shields.io/crates/v/okfgraph.svg)](https://crates.io/crates/okfgraph)
@@ -35,6 +35,16 @@ a llama.cpp host by the GGUF file it serves. `okf serve` also binds loopback
 only and refuses a non-loopback `Host` unless you pass `--allow-remote`. See
 [`docs/release-notes-0.18.0.md`](docs/release-notes-0.18.0.md).
 
+0.19.0 adds the schema v11 provenance, annotation and code-entity vector
+surface: the `provenance_*`, `annotations_*` and `code_entities_*` ops (48
+router ops total), a BLAKE3-chained `EditEvent` ledger with canonical
+`CodeEntity` anchors, CodeRadar-parity annotations with `coderadar.annotations.v1`
+export/import and batched enrichment, and explicit model/precision pins that
+never silently fall back to FP32. Existing v10 graphs migrate automatically
+on the first writable open (a read-only open refuses with an `okf serve`
+remedy). Explicit `precision = "int8"` now requires a measured artifact and is
+honored on CPU.
+
 0.18.3 adds standalone image ingest (`okf ingest --kind image`), makes
 `okf reembed` image-aware (`--images strict|reembed|demote`), and routes an
 implicit vision lane that cannot pair with the graph's text model to captions.
@@ -57,11 +67,11 @@ inside the wheel. What isn't needed isn't installed.
 
 | Category | Features |
 |---|---|
-| **Core** | Rust core in `src/`; 30 router ops shared by the Python facade, CLI, HTTP and MCP; transactional imports; one writer per database |
+| **Core** | Rust core in `src/`; 48 router ops shared by the Python facade, CLI, HTTP and MCP; transactional imports; one writer per database |
 | **Embeddings** | `google/embeddinggemma-2` (default), Jina v5 text-nano, and the gemma vision pairing through `embroider`; device `cpu`/`cuda`, precision `auto`/`fp32`/`fp16`/`int8`; model, precision and vector space pinned per graph, never mixed |
 | **Search** | Hybrid RRF fusion (vector + FTS) at concept and chunk granularity; `rank=none\|hub\|ppr\|cross`; PPR is lexical-seeded and model-free; chunk collapse, expansion, token budgets, filters |
 | **Read** | Body / chunks / rebuilt document / graph context, with optional token budgets (`max_tokens`) |
-| **Storage** | LadybugDB 0.23 (`lbug =0.23.1`, core 0.23.1, pinned): graph + vector + FTS in one file; schema v10 |
+| **Storage** | LadybugDB 0.23 (`lbug =0.23.1`, core 0.23.1, pinned): graph + vector + FTS in one file; schema v11 (`CodeEntity`, `Commit`, `EditEvent`, `Annotation`) |
 | **Links** | Path links (`](doc.md)`) and `[[wikilinks]]` resolved by `uid` → `aliases` → `title` → filename stem; ambiguity never resolves; broken links tracked and repairable |
 | **Import** | Single files, bundles (delta-aware: only changed files re-embed, `--prune-missing` drops deleted concepts), PDF/Office, raw thoughts, BibTeX; mordant lint on the way in; `okf produce` builds bundles from SQLite |
 | **PDF** | Bundled native converter (`bobine`): PDF, DOCX/XLSX/PPTX and legacy Office; routing `auto\|surgical\|always\|never`; one warm converter per batch |
@@ -69,7 +79,7 @@ inside the wheel. What isn't needed isn't installed.
 | **Doctor** | `okf doctor`: 0–100 health score, safe `--fix` that never touches `reviewed: true`, `--strict` CI gate, cache/stale/lock probes |
 | **Export** | OKF round-trip with See Also / Cited By enrichment and index files, or `--flavor obsidian` (`[[Title]]` wikilinks, no index files, edge-lossless re-import) |
 | **Images** | Caption-based (`mode=text`) or image-content (`mode=optional`/`omni`) with content-hash dedup and the `okf-asset://` protocol; standalone `ingest kind="image"` (single file or directory) and image-aware `reembed --images strict\|reembed\|demote`; unsafe asset ids are refused |
-| **Surfaces** | Python (`OKFRouter`, `OKFClient`), 30-command `okf` CLI (29 from 0.15 plus `settings`), 11 MCP tools over stdio or `/mcp`, and one `okf serve` owner over TCP or POSIX UDS |
+| **Surfaces** | Python (`OKFRouter`, `OKFClient`), 30-command `okf` CLI (29 from 0.15 plus `settings`), 11 MCP tools over stdio or `/mcp`, and one `okf serve` owner over TCP or POSIX UDS serving all 48 router ops |
 | **Jobs** | In-memory HTTP job lane; `reembed`, `import_files`, `import_bundle`, `sync`, `produce`, `reindex` and `export_bundle` run as jobs, one at a time, with progress over `GET /jobs/<id>/events` (SSE) and cooperative cancel |
 
 ---
@@ -178,8 +188,8 @@ with embroider's, in either direction. The known families are `embeddinggemma-2`
 ### Rust crate
 
 ```toml
-okfgraph = "0.18"                                   # everything, as the wheel
-okfgraph = { version = "0.18", default-features = false, features = ["client"] }
+okfgraph = "0.19"                                   # everything, as the wheel
+okfgraph = { version = "0.19", default-features = false, features = ["client"] }
 ```
 
 The defaults (`store`, `producer-sqlite`, `embed`, `external`, `vision`) build
@@ -205,7 +215,7 @@ one build serves CPU, CUDA and DirectML. These builds expect **ONNX Runtime
 
 ```bash
 okf --version --json    # {version, contract, features, ort, lbug}
-okf --version           # okf 0.18.3, unchanged
+okf --version           # okf 0.19.0, unchanged
 ```
 
 `contract` is the op contract (`okf-ops/1`), `features` is the same list
@@ -464,11 +474,11 @@ targets another harness and `--skill NAME` (repeatable) picks some.
 
 ```
 src/                     Rust core (all business logic)
-  store/                 v10 Ladybug schema, one owned connection, write lock
+  store/                 v11 Ladybug schema, migration, one owned connection, write lock
   embed/                 native and external embed/rerank/vision lanes
   search/                hybrid RRF/PPR, filters, expansion, budget
   ingest/                import, delta, links, export, doctor, images
-  ops/                   the public 30-op router
+  ops/                   the public 48-op router
   cli/, server/, mcp/    feature-gated adapters (also native binaries)
   util/                  paths, hashing, SSRF, extension checks, crash reports
 bindings/python/         PyO3 adapter, no business logic
@@ -510,7 +520,7 @@ The facade delegates every op to the native core. Failures raise
 carry the report on `err.data`. A passed param the chosen path ignores is
 refused with `BAD_VALUE` naming it.
 
-Read-oriented (13):
+Read-oriented (13, plus 11 provenance/annotation/code-entity reads in 0.19):
 
 | Op | Description |
 |---|---|
@@ -522,8 +532,11 @@ Read-oriented (13):
 | `pin_info()` / `lanes()` | Pins and active embed/rerank/vision lanes |
 | `list_broken_links()` / `list_deleted()` / `list_images()` / `list_directory()` | Maintenance listings |
 | `get_image(asset_id)` / `get_by_id(concept_id)` | One asset (bytes + base64) or one concept |
+| `provenance_verify_chain(repo)` / `provenance_edit_history(repo, ...)` / `provenance_agent_blame(repo, canonical_id)` | Verify the BLAKE3 `EditEvent` chain, list history, or read latest per-file blame |
+| `annotations_on(repo, about)` / `annotations_comments_on(repo, about)` / `annotations_open_items(repo, scope?)` / `annotations_versions(repo, id)` / `annotations_export(repo)` / `annotations_enrich(repo, canonical_ids)` | Live annotations/comments, open task items, revision history, v1 export and batched enrichment (`annotations`, `comments`, `open_items`, `recent_edits`) |
+| `code_entities_search(repo, vector, k?)` / `code_entities_embedding_pins(repo)` | HNSW search over repo-scoped `CodeEntity` vectors and its consumer-set pins |
 
-Write/ingest (17):
+Write/ingest (17, plus 7 provenance/annotation/code-entity writes in 0.19):
 
 | Op | Description |
 |---|---|
@@ -535,15 +548,28 @@ Write/ingest (17):
 | `repair_links()` | Re-point broken links |
 | `export_bundle(output_dir, …, flavor?)` / `export_concept(concept_id, output_dir, flavor?)` | OKF or Obsidian |
 | `diff(old?, new?)` / `reindex(if_dirty?)` / `reembed(dry_run?, images?)` | Drift, index rebuild, re-encode under the configured engine; `images` = `strict` (default) / `reembed` / `demote` |
+| `provenance_record_edit(repo, events, head?)` / `provenance_record_commit(repo, sha, ...)` | Append atomic `EditEvent` batches (lazy HEAD closure included) or close live events at a commit |
+| `annotations_create(repo, kind, about, body)` / `annotations_revise(repo, id, body)` / `annotations_retire(repo, id)` / `annotations_import(repo, document, on_conflict?)` | Linted annotation/comment writes, revisions, retirement and validate-before-write v1 import (`skip` or `replace`) |
+| `code_entities_upsert_embeddings(repo, model, preprocess_version, items, precision?)` | Deduplicated, dimension/key/pin-checked `CodeEntity` vector upsert |
 
 ---
 
 ## Compatibility and migration
 
-- v10 databases and bundles remain compatible. Rust opens and writes them
-  without conversion.
-- Older or schema-less databases are refused with `CONFIG_INVALID`. Migrate
-  once with Python 0.15, then reopen with 0.18.
+- v10 databases migrate to schema v11 automatically on the first writable
+  open (`okf serve`, CLI/MCP owner or `Store::open_writable`). The migration
+  is idempotent, records `provenance.migrated_from`/`migrated_at` for
+  `okf doctor`, and leaves earlier data intact.
+- A read-only open of an unmigrated v10 database refuses with
+  `CONFIG_INVALID` and a remedy naming `okf serve`; run the writable owner once
+  to migrate. Older or schema-less databases and newer-than-v11 databases are
+  refused.
+- `code_entities_embedding_pins` reports the consumer-set model, preprocess
+  version, dimension and precision of each repo's shared `CodeEntity` vector
+  space; mixed-space searches are refused. Explicit `int8` on CPU is honored
+  when the model registry ships a measured artifact, and an unavailable
+  explicit precision refuses instead of falling back to FP32; generic
+  `precision = "auto"` is unchanged.
 - A 0.17 client that calls a 0.18 `okf serve` directly gets 401
   `AUTH_REQUIRED` on every route but `GET /health`; it cannot read the token
   file. Use a 0.18 client's `connect`, pass the token, or run the owner with

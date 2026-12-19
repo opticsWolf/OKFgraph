@@ -1,0 +1,30 @@
+{
+  "op": "code_entities_upsert_embeddings",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.19",
+      "params": {
+        "repo": "repo-1",
+        "model": "google/embeddinggemma-2",
+        "preprocess_version": 2,
+        "precision": "int8",
+        "items": [
+          {
+            "canonical_id": "src/lib.rs::f",
+            "kind": "function",
+            "embedding_key": "google/embeddinggemma-2#pp2#0000000000000000000000000000000000000000000000000000000000000000",
+            "vector": [
+              0.1,
+              0.2
+            ]
+          }
+        ]
+      },
+      "data": {
+        "upserted": 1,
+        "skipped": 0
+      }
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "op": "annotations_on",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.19",
+      "params": {
+        "repo": "repo-1",
+        "about": "src/lib.rs::f",
+        "include_retired": false
+      },
+      "data": [
+        {
+          "id": "annotation:src/lib.rs::f:1",
+          "kind": "annotation",
+          "about": "src/lib.rs::f",
+          "n": 1,
+          "version": 1,
+          "body": "- [ ] do it\n",
+          "open": 1,
+          "valid_from": "2026-01-01T00:00:00Z",
+          "valid_to": "9999-12-31T23:59:59.999999Z",
+          "retired": false,
+          "current": true
+        }
+      ]
+    }
+  ]
+}

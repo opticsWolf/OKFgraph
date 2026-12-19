@@ -357,6 +357,56 @@ ops! {
     "produce" => ProduceParams -> Value { source_type: String } [
         source_path: String, output_dir: String, prefix: String, overwrite: bool,
     ]
+    /// `provenance_record_commit`: close live events at a Git commit.
+    "provenance_record_commit" => ProvenanceRecordCommitParams -> Value { repo: String, sha: String } [
+        committed_at: i64, message: String, paths: Vec<String>,
+    ]
+    /// `provenance_record_edit`: append one batch of EditEvents atomically.
+    "provenance_record_edit" => ProvenanceRecordEditParams -> Value { repo: String, events: Vec<Value> } [
+        head: Map<String, Value>,
+    ]
+    /// `provenance_verify_chain`: verify every chain link and digest.
+    "provenance_verify_chain" => ProvenanceVerifyChainParams -> Value { repo: String } []
+    /// `provenance_edit_history`: newest-first events with targets and rationale.
+    "provenance_edit_history" => ProvenanceEditHistoryParams -> Value { repo: String } [
+        canonical_ids: Vec<String>, limit: i64, since: i64,
+    ]
+    /// `provenance_agent_blame`: latest event per target/file plus chain summary.
+    "provenance_agent_blame" => ProvenanceAgentBlameParams -> Value { repo: String, canonical_id: String } []
+    /// `annotations_create`: mint and lint one annotation/comment.
+    "annotations_create" => AnnotationsCreateParams -> Value { repo: String, kind: String, about: String, body: String } []
+    /// `annotations_revise`: append a revised annotation/comment revision.
+    "annotations_revise" => AnnotationsReviseParams -> Value { repo: String, id: String, body: String } []
+    /// `annotations_retire`: close a live annotation/comment.
+    "annotations_retire" => AnnotationsRetireParams -> Value { repo: String, id: String } []
+    /// `annotations_on`: live annotation rows anchored to one target.
+    "annotations_on" => AnnotationsOnParams -> Value { repo: String, about: String } [
+        include_retired: bool,
+    ]
+    /// `annotations_comments_on`: live comment rows anchored to one target.
+    "annotations_comments_on" => AnnotationsCommentsOnParams -> Value { repo: String, about: String } []
+    /// `annotations_open_items`: unchecked task-list items under a scope.
+    "annotations_open_items" => AnnotationsOpenItemsParams -> Value { repo: String } [
+        scope: String,
+    ]
+    /// `annotations_versions`: one annotation/comment revision chain.
+    "annotations_versions" => AnnotationsVersionsParams -> Value { repo: String, id: String } []
+    /// `annotations_export`: the `coderadar.annotations.v1` document.
+    "annotations_export" => AnnotationsExportParams -> Value { repo: String } []
+    /// `annotations_import`: validate and import a v1 annotations document.
+    "annotations_import" => AnnotationsImportParams -> Value { repo: String, document: Value, on_conflict: String } []
+    /// `annotations_enrich`: batched annotations/comments/items/recent edits by id.
+    "annotations_enrich" => AnnotationsEnrichParams -> Value { repo: String, canonical_ids: Vec<String> } []
+    /// `code_entities_upsert_embeddings`: write deduplicated CodeEntity vectors.
+    "code_entities_upsert_embeddings" => CodeEntitiesUpsertEmbeddingsParams -> Value {
+        repo: String, model: String, preprocess_version: i64, items: Vec<Value>
+    } [precision: String]
+    /// `code_entities_search`: HNSW search over CodeEntity vectors.
+    "code_entities_search" => CodeEntitiesSearchParams -> Value { repo: String, vector: Vec<f64> } [
+        k: i64, filter: Value, model: String, preprocess_version: i64, dimension: i64, precision: String,
+    ]
+    /// `code_entities_embedding_pins`: the CodeEntity vector-space pins for a repo.
+    "code_entities_embedding_pins" => CodeEntitiesEmbeddingPinsParams -> Value { repo: String } []
 }
 
 /// An op that may run as a background job (`JOB_OPS`).

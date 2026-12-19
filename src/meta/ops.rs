@@ -38,6 +38,24 @@ pub const OP_NAMES: &[&str] = &[
     "get_image",
     "get_by_id",
     "list_directory",
+    "provenance_record_commit",
+    "provenance_record_edit",
+    "provenance_verify_chain",
+    "provenance_edit_history",
+    "provenance_agent_blame",
+    "annotations_create",
+    "annotations_revise",
+    "annotations_retire",
+    "annotations_on",
+    "annotations_comments_on",
+    "annotations_open_items",
+    "annotations_versions",
+    "annotations_export",
+    "annotations_import",
+    "annotations_enrich",
+    "code_entities_upsert_embeddings",
+    "code_entities_search",
+    "code_entities_embedding_pins",
 ];
 
 pub const READ_OPS: &[&str] = &[
@@ -56,6 +74,17 @@ pub const READ_OPS: &[&str] = &[
     "list_directory",
     "diff",
     "lint",
+    "provenance_verify_chain",
+    "provenance_edit_history",
+    "provenance_agent_blame",
+    "annotations_on",
+    "annotations_comments_on",
+    "annotations_open_items",
+    "annotations_versions",
+    "annotations_export",
+    "annotations_enrich",
+    "code_entities_search",
+    "code_entities_embedding_pins",
 ];
 
 /// Stage B content-write ops implemented by the ingest pipeline.
@@ -77,6 +106,13 @@ pub const WRITE_OPS: &[&str] = &[
     "produce",
     "sync",
     "ingest",
+    "provenance_record_commit",
+    "provenance_record_edit",
+    "annotations_create",
+    "annotations_revise",
+    "annotations_retire",
+    "annotations_import",
+    "code_entities_upsert_embeddings",
 ];
 
 /// The ops `POST /jobs` runs in the background (0.18, OKF-5; Python 0.15
@@ -244,11 +280,11 @@ mod tests {
     #[test]
     fn the_catalog_lists_each_op_once() {
         let catalog = op_catalog();
-        assert_eq!(catalog.len(), 32);
+        assert_eq!(catalog.len(), 50);
         let mut names: Vec<_> = catalog.iter().map(|o| o.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 32);
+        assert_eq!(names.len(), 50);
         assert_eq!(catalog[0].name, "search");
         let reembed = catalog.iter().find(|o| o.name == "reembed").unwrap();
         assert_eq!((reembed.kind, reembed.job), (OpKind::Write, true));

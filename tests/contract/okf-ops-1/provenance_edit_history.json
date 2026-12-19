@@ -1,0 +1,26 @@
+{
+  "op": "provenance_edit_history",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.19",
+      "params": {
+        "repo": "repo-1",
+        "canonical_ids": [
+          "src/lib.rs"
+        ],
+        "limit": 10,
+        "since": 0
+      },
+      "data": [
+        {
+          "event_id": "evt-1",
+          "seq": 1,
+          "targets": [
+            "src/lib.rs"
+          ]
+        }
+      ]
+    }
+  ]
+}

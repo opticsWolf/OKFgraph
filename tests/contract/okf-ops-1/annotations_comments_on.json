@@ -1,0 +1,26 @@
+{
+  "op": "annotations_comments_on",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.19",
+      "params": {
+        "repo": "repo-1",
+        "about": "src/lib.rs"
+      },
+      "data": [
+        {
+          "id": "comment:src/lib.rs:1",
+          "kind": "comment",
+          "about": "src/lib.rs",
+          "n": 1,
+          "version": 1,
+          "body": "why\n",
+          "open": 0,
+          "retired": false,
+          "current": true
+        }
+      ]
+    }
+  ]
+}

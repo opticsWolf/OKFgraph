@@ -1719,6 +1719,104 @@ mod tests {
         server.abort();
     }
 
+    /// 0.19: every new provenance/annotation/embedding op is reachable over
+    /// the generic HTTP `/ops/<op>` route with its §5.3 parameter shape.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn new_provenance_and_annotation_ops_round_trip_over_http() {
+        use crate::client::OkfClient;
+        use crate::meta::contract::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("graph.db");
+        std::fs::copy("parity/fixtures/oracle-v10.db", &db).unwrap();
+        let settings = Settings {
+            db_path: db.to_string_lossy().into_owned(),
+            embedding_dim: 32,
+            ..Settings::default()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = http_router(Arc::new(Router::open(&settings).unwrap()), settings);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = OkfClient::at(&url).unwrap();
+
+        let event = serde_json::json!({
+            "event_id": "http-evt-1",
+            "session_id": "s1",
+            "based_on": "git:abc123",
+            "op_kind": "replace_body",
+            "status": "Applied",
+            "rationale": "why",
+            "file_path": "src/lib.rs",
+            "pre_hash": "11".repeat(32),
+            "post_hash": "22".repeat(32),
+            "diff_patch": ""
+        });
+        let edit = client
+            .call(&ProvenanceRecordEditParams {
+                repo: "repo-http".into(),
+                events: vec![event],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(edit["event_ids"], serde_json::json!(["http-evt-1"]));
+        let verify = client
+            .call(&ProvenanceVerifyChainParams {
+                repo: "repo-http".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(verify["ok"], true);
+        let created = client
+            .call(&AnnotationsCreateParams {
+                repo: "repo-http".into(),
+                kind: "annotation".into(),
+                about: "src/lib.rs::f".into(),
+                body: "- [ ] http
+"
+                .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(created["id"], "annotation:src/lib.rs::f:1");
+        let on = client
+            .call(&AnnotationsOnParams {
+                repo: "repo-http".into(),
+                about: "src/lib.rs::f".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            on[0]["body"],
+            "- [ ] http
+"
+        );
+        let enrich = client
+            .call(&AnnotationsEnrichParams {
+                repo: "repo-http".into(),
+                canonical_ids: vec!["src/lib.rs::f".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(enrich["by_id"]["src/lib.rs::f"]["annotations"][0]["n"], 1);
+        let pins = client
+            .call(&CodeEntitiesEmbeddingPinsParams {
+                repo: "repo-http".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(pins["dimension"], 3);
+        server.abort();
+    }
+
     /// OKF-3/4: the async client calls typed ops on a live server, in tokio.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_async_client_speaks_the_typed_contract() {

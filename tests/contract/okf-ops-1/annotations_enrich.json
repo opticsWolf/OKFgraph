@@ -1,0 +1,25 @@
+{
+  "op": "annotations_enrich",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.19",
+      "params": {
+        "repo": "repo-1",
+        "canonical_ids": [
+          "src/lib.rs::f"
+        ]
+      },
+      "data": {
+        "by_id": {
+          "src/lib.rs::f": {
+            "annotations": [],
+            "comments": [],
+            "open_items": [],
+            "recent_edits": []
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "op": "provenance_verify_chain",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.19",
+      "params": {
+        "repo": "repo-1"
+      },
+      "data": {
+        "ok": true,
+        "length": 1,
+        "head_event_id": "evt-1",
+        "head_entry_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        "errors": []
+      }
+    }
+  ]
+}

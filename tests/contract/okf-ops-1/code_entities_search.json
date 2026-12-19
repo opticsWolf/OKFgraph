@@ -1,0 +1,29 @@
+{
+  "op": "code_entities_search",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.19",
+      "params": {
+        "repo": "repo-1",
+        "vector": [
+          0.1,
+          0.2
+        ],
+        "k": 5,
+        "model": "google/embeddinggemma-2",
+        "preprocess_version": 2,
+        "dimension": 2,
+        "precision": "int8"
+      },
+      "data": {
+        "hits": [
+          {
+            "canonical_id": "src/lib.rs::f",
+            "score": 0.9
+          }
+        ]
+      }
+    }
+  ]
+}

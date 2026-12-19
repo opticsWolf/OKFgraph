@@ -1,0 +1,18 @@
+{
+  "op": "annotations_retire",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.19",
+      "params": {
+        "repo": "repo-1",
+        "id": "annotation:src/lib.rs::f:1"
+      },
+      "data": {
+        "id": "annotation:src/lib.rs::f:1",
+        "retired": true,
+        "existed": true
+      }
+    }
+  ]
+}

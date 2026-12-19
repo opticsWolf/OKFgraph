@@ -6,6 +6,81 @@ commit history, newest first.
 
 ## [Unreleased]
 
+## [0.19.0] — 2026-12-19
+
+Schema **v11** adds the provenance chain, CodeRadar-parity annotations and
+repo-scoped code-entity vectors. Existing v10 graphs migrate in place on the
+first writable open; `okf-ops/1` grows additively from 30 to 48 ops.
+
+### Added
+
+- **Schema v11 (`SCHEMA_VERSION = 11`)**: `CodeEntity`, `Commit`, `EditEvent`
+  and `Annotation` node tables; `TRIGGERED`, `TARGETS`, `SUPERSEDES`,
+  `ANCHORED_IN` and `ABOUT` relationship tables; and the `code_entity_embedding`
+  HNSW index. `NODE_TABLES`/`REL_TABLES` and the table-count tests cover the
+  new schema.
+- **Idempotent v10 -> v11 migration**: writable owners run `migrate_v10_to_v11`
+  before validation under the `<db>.lock` file lock with `IF NOT EXISTS` DDL,
+  creating the vector index and bumping `Meta.schema_version` last. It records
+  `provenance.migrated_from`/`provenance.migrated_at` and is safe to re-run
+  after an interrupted migration. Read-only `Store::open` refuses v10 with a
+  remedy naming `okf serve`; newer/unknown schemas stay refused. `okf doctor`
+  reports schema version and migration state.
+- **Canonicalization helpers**: `normalize_file_path` and
+  `normalize_canonical_id` (Windows/POSIX separators, `./`, duplicate `/`,
+  drive/absolute/`..`/newline refusal, Unicode/case preserved, idempotent) with
+  unit tests; shared by provenance and annotation writes.
+- **18 new `okf-ops/1` ops** (48 router ops total; Python `OPS` and typed
+  `okf-ops/1` params/fixtures updated, client-only builds stay free of
+  `lbug`/`ort`):
+  - Provenance: `provenance_record_commit`, `provenance_record_edit`,
+    `provenance_verify_chain`, `provenance_edit_history`,
+    `provenance_agent_blame`.
+  - Annotations: `annotations_create`, `annotations_revise`,
+    `annotations_retire`, `annotations_on`, `annotations_comments_on`,
+    `annotations_open_items`, `annotations_versions`, `annotations_export`,
+    `annotations_import`, `annotations_enrich`.
+  - Code-entity vectors: `code_entities_upsert_embeddings`,
+    `code_entities_search`, `code_entities_embedding_pins`.
+- **BLAKE3 `EditEvent` chain**: Appendix C canonical encoder
+  (`blake3::Hasher::new_derive_key("okfgraph.edit_event.v1")`, lowercase
+  64-char hex in JSON, 32-byte `BLOB` columns). `provenance_record_edit` appends
+  a batch in one transaction, closes prior active events per target via
+  `SUPERSEDES`, performs the lazy HEAD commit closure when `head.sha` moved,
+  stores chain head metadata for write/verify, and rejects invalid
+  status/op-kind/`based_on` shapes, duplicates and uppercase/truncated
+  digests. `provenance_verify_chain` walks events in `seq` order and reports
+  every failure (contiguity, linkage, recomputed hash, enums, widths, head
+  match). Commit closure is idempotent per `(repo, sha)` and path-scoped.
+- **Annotation parity** with CodeRadar's `annotations.rs`, including the ported
+  markdown linter test vectors (repair-or-refuse task-list grammar, canonical
+  bodies, positive `open` count), monotonic `n` including retired rows, flat
+  `about` grammar, exact prefix scope rules, revisions via `SUPERSEDES`,
+  `coderadar.annotations.v1` export/import with validate-before-write,
+  `skip`/`replace` conflict handling and read-back verification.
+- **Batched `annotations_enrich`**: two list-parameter queries for live
+  annotations/comments and recent `EditEvent`s (`take(5)` per entity), open
+  items derived from canonical bodies, unknown ids get empty lists; 100-id
+  batch test.
+- **Code-entity vector contract**: `{model}#pp{version}#{64 lowercase hex}`
+  key validation, lazy `CodeEntity` anchors, unchanged-key dedup skip,
+  schema-width dimension refusal, repo model/preprocess/precision pins with
+  mixed-space refusal on search, and `code_entities_embedding_pins`.
+- **Explicit precision guard**: `precision = "int8"`/`"fp16"` (and vision
+  `image_precision`) require a measured registry artifact; an unavailable
+  explicit tier returns `CONFIG_INVALID` with a remedy instead of silently
+  falling back to FP32. `precision = "auto"` behavior is unchanged; the
+  registry confirms `google/embeddinggemma-2` ships INT8 for CPU.
+
+### Changed
+
+- Crate, Python binding and PDF addon versions are `0.19.0`; `Cargo.lock`
+  refreshed (`blake3`, optional `pulldown-cmark` under `store`, `uuid` v7).
+- Python `OKFRouter` gains thin delegating methods for all 18 new ops and
+  `OKFClient.OPS` lists 48 names; facade/client smoke tools expect 48.
+- README, quick reference, Python binding guide and migration guide describe
+  the v11 migration and the new ops.
+
 ## [0.18.3] — 2026-12-19
 
 A reembed now looks at the graph's images before it touches anything, can

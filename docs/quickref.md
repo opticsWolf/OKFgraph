@@ -1,4 +1,4 @@
-# Quick reference — OKFgraph 0.18.2
+# Quick reference — OKFgraph 0.18.3
 
 One-page reference for the Rust-backed release. For explanation, see
 [`docs/rust-architecture.md`](rust-architecture.md) and
@@ -35,8 +35,10 @@ okfgraph = { version = "0.18", default-features = false, features = ["client"] }
 
 Features: `meta` (settings, model metadata, ops, contract), `client` (async
 HTTP client), `client-blocking`, `store` (LadybugDB + router), `producer-sqlite`,
-`embed`, `external`, `vision`, `cli`, `server`, `mcp`, `pdf`. A build with
-`store` needs `LBUG_VERSION=0.23.0`; on Windows also
+`embed`, `external`, `vision`, `cli`, `server`, `mcp`, `pdf`. The `pdf`
+feature is a marker read by `build_features()`; the converter itself is the
+separate `okfgraph-pdf` plugin. A build with `store` needs
+`LBUG_VERSION=0.23.1`; on Windows also
 `CXXFLAGS_x86_64_pc_windows_msvc=-DNOMINMAX`.
 
 ## First graph
@@ -76,12 +78,27 @@ usage, `1` state/outcome error.
 `producer-sqlite` among them), `ort` is the ONNX Runtime release the build
 expects (`1.31.1`; the runtime is loaded dynamically) and `lbug` the ladybug
 crate version. `null` means the engine is not compiled in. Plain
-`okf --version` still prints `okf 0.18.2` on one line, and
+`okf --version` still prints `okf 0.18.3` on one line, and
 `okf --version --json` is the form a program parses.
 
 `okf ingest --kind pdf --pdf-path` takes one or more files, folders, or
 `*?` patterns. Multiple matches are deduplicated and sorted; the result is a
 per-file `data.files` report and the first failure is the envelope error.
+
+**Image ingest and reembed (0.18.3).** `okf ingest --kind image --image-path
+F|DIR [--caption TEXT] [--concept-id ID] [--folder DIR] [--materialize]` turns
+each png/jpeg/gif/webp file into one concept (format read from the bytes;
+`title` defaults to the file stem, `type` to `image`), copies the bytes to
+`<root>/_assets/<sha256-prefix>.<ext>` and references
+`![caption](okf-asset://<id>)`. A directory is non-recursive and reports what
+it cannot take in `skipped`. `mode=text` captions; `mode=optional|omni` uses
+the paired vision lane, and an implicit lane with no partner for the graph's
+text model falls back to captions. `okf reembed [--dry-run] [--images
+strict|reembed|demote]` (default `strict`) plans image rows before dropping an
+index: `reembed` re-encodes vision rows with a paired vision lane (ingest
+`mode=optional|omni`), `demote` moves every image row to the text route from
+its caption (ingest `mode=text`), and `strict` refuses a model change that
+would orphan vision rows, naming remedies in `images.options`.
 
 ## Router ops (30)
 
@@ -93,6 +110,9 @@ Write/ingest: `ingest`, `export_bundle`, `export_concept`, `import_bundle`,
 `import_file`, `import_files`, `sync`, `update`, `supersede`, `delete`,
 `repair_links`, `recover_deleted`, `purge_deleted`, `detach`, `diff`,
 `reindex`, `reembed`.
+
+`ingest` accepts `kind=md|pdf|thoughts|bib|image`; `reembed` accepts
+`dry_run` and `images=strict|reembed|demote` (default `strict`).
 
 `init` is CLI-only; it is not a router op.
 

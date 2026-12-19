@@ -1,4 +1,4 @@
-# Rust architecture (0.18.2)
+# Rust architecture (0.18.3)
 
 This is the architecture of the shipped implementation. The older
 `docs/architecture.md` is retained as historical Python 0.15 design evidence.
@@ -82,7 +82,7 @@ none of the engines:
 | `store` | LadybugDB, the router and every op that touches a graph |
 | `producer-sqlite` | the SQLite producer (`produce`, `sync`) |
 | `embed` / `vision` / `external` | the in-process ONNX lanes / image encoding / HTTP lanes |
-| `cli` / `server` / `mcp` / `pdf` | the adapters and the bundled converter |
+| `cli` / `server` / `mcp` / `pdf` | the adapters; `pdf` is a marker reported by `build_features()` (the converter is the separate `okfgraph-pdf` plugin) |
 
 The defaults are `store`, `producer-sqlite`, `embed`, `external` and
 `vision`. An op whose feature is missing answers `FEATURE_DISABLED`.
@@ -123,7 +123,7 @@ images to captions, since image vectors share the embroider text space.
 
 ## Store and connections
 
-LadybugDB 0.23 (`lbug =0.23.1`, prebuilt core 0.23.0 pinned through
+LadybugDB 0.23 (`lbug =0.23.1`, prebuilt core 0.23.1 pinned through
 `LBUG_VERSION`) holds graph, vectors and FTS in one file at storage version 53.
 
 `Store` owns a shared `Database`/`Connection` pair through `self_cell` behind
@@ -167,6 +167,34 @@ redirects disabled and a 20 MiB body cap. Failed remote fetches keep a
 caption-row asset for retry. A vision-route failure that is not a lane outage
 falls back to the same caption row instead of aborting the import, and
 `okf-asset://` ids are confined to one safe name inside the asset store.
+
+## Image ingest and reembed
+
+`ingest kind="image"` takes one png/jpeg/gif/webp file or a directory (no
+recursion, name order; anything else is listed in `skipped`). The format is
+read from the bytes, never the extension. Bytes are copied to the owning
+root's `_assets/<content hash>.<ext>` and the concept body references
+`![caption](okf-asset://<id>)`, so the ordinary import pipeline writes the
+`ImageAsset` row, links `INCLUDES_ASSET`, and applies the normal caption or
+vision route and pins. Re-ingesting the same bytes reuses one row and skips
+re-encoding: both routes hash the caption or bytes before encoding, and an
+alt-text/caption change is refreshed in place without a `write_epoch` bump.
+Only the generated content-addressed copy
+(`<32 lowercase hex>.<ext>`, bytes still hashing to the id) is deleted with
+the last row; a hand-placed `_assets` file stays.
+
+`reembed` plans image rows before touching indexes. `strict` (default) keeps
+vision rows when their pinned partner still matches the configured text
+model, reports precision/space or model drift, and refuses before any write
+when the rows would no longer answer the text model; `images=reembed`
+re-encodes vision rows from stored bytes with the configured paired vision
+lane (requires ingest `mode=optional`/`omni` and refuses a text host whose
+space cannot be reached); `images=demote` re-encodes every image row from its
+caption and clears the vision pins (requires ingest `mode=text`). Both
+cancellation and error exits rebuild the vector indexes. An implicit vision
+lane that cannot pair with the graph's text model routes ingest to captions
+instead of pinning unreachable vectors, and each pin group moves in one
+transaction with the write that depends on it.
 
 ## Roots, writes and lifecycle
 

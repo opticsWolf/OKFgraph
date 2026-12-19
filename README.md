@@ -1,4 +1,4 @@
-# OKFgraph 0.18.2
+# OKFgraph 0.18.3
 
 [![PyPI](https://img.shields.io/badge/pypi-okfgraph-blue)](https://pypi.org/project/okfgraph/)
 [![crates.io](https://img.shields.io/crates/v/okfgraph.svg)](https://crates.io/crates/okfgraph)
@@ -35,12 +35,16 @@ a llama.cpp host by the GGUF file it serves. `okf serve` also binds loopback
 only and refuses a non-loopback `Host` unless you pass `--allow-remote`. See
 [`docs/release-notes-0.18.0.md`](docs/release-notes-0.18.0.md).
 
-0.18.2 is a dependency pin release: `embroider =0.17.0` and `bobine =0.10.3`,
-neither of which changes an API, so no code moved with them. `embroider 0.17.0`
-still pins `ort` exactly at `=2.0.0-rc.13`, and `bobine 0.10.3` accepts
-`embroider >=0.15, <0.18`, so a build with `embed` and `pdf` keeps one
-`embroider` and one `ort`. What moved is listed under
-[`CHANGELOG.md`](CHANGELOG.md).
+0.18.3 adds standalone image ingest (`okf ingest --kind image`), makes
+`okf reembed` image-aware (`--images strict|reembed|demote`), and routes an
+implicit vision lane that cannot pair with the graph's text model to captions.
+It also moves the pins: `embroider =0.17.1`, `bobine =0.13.0` (the separate
+`okfgraph-pdf` plugin) and LadybugDB `lbug =0.23.1` with prebuilt core
+`0.23.1`. `embroider 0.17.1` still pins `ort` exactly at `=2.0.0-rc.13`, and
+`bobine 0.13.0` accepts `embroider >=0.15, <0.18`, so a build with `embed`
+and `pdf` keeps one `embroider` and one `ort`. The core links no `bobine`:
+`pdf` is a marker feature read by `build_features()`, while the converter is
+the separate plugin. What moved is listed under [`CHANGELOG.md`](CHANGELOG.md).
 
 Design stance: **one wheel, few dependencies, no legacy fallbacks.** Embeddings
 run through the `embroider` Rust crate (ONNX Runtime, no torch / transformers /
@@ -57,14 +61,14 @@ inside the wheel. What isn't needed isn't installed.
 | **Embeddings** | `google/embeddinggemma-2` (default), Jina v5 text-nano, and the gemma vision pairing through `embroider`; device `cpu`/`cuda`, precision `auto`/`fp32`/`fp16`/`int8`; model, precision and vector space pinned per graph, never mixed |
 | **Search** | Hybrid RRF fusion (vector + FTS) at concept and chunk granularity; `rank=none\|hub\|ppr\|cross`; PPR is lexical-seeded and model-free; chunk collapse, expansion, token budgets, filters |
 | **Read** | Body / chunks / rebuilt document / graph context, with optional token budgets (`max_tokens`) |
-| **Storage** | LadybugDB 0.23 (`lbug =0.23.1`, core 0.23.0, pinned): graph + vector + FTS in one file; schema v10 |
+| **Storage** | LadybugDB 0.23 (`lbug =0.23.1`, core 0.23.1, pinned): graph + vector + FTS in one file; schema v10 |
 | **Links** | Path links (`](doc.md)`) and `[[wikilinks]]` resolved by `uid` → `aliases` → `title` → filename stem; ambiguity never resolves; broken links tracked and repairable |
 | **Import** | Single files, bundles (delta-aware: only changed files re-embed, `--prune-missing` drops deleted concepts), PDF/Office, raw thoughts, BibTeX; mordant lint on the way in; `okf produce` builds bundles from SQLite |
 | **PDF** | Bundled native converter (`bobine`): PDF, DOCX/XLSX/PPTX and legacy Office; routing `auto\|surgical\|always\|never`; one warm converter per batch |
 | **Diff** | `okf diff`: structural snapshot (dir vs dir, no model) and drift (graph vs dir); CI exit codes and `--json` |
 | **Doctor** | `okf doctor`: 0–100 health score, safe `--fix` that never touches `reviewed: true`, `--strict` CI gate, cache/stale/lock probes |
 | **Export** | OKF round-trip with See Also / Cited By enrichment and index files, or `--flavor obsidian` (`[[Title]]` wikilinks, no index files, edge-lossless re-import) |
-| **Images** | Caption-based (`mode=text`) or image-content (`mode=optional`/`omni`) with content-hash dedup and the `okf-asset://` protocol; unsafe asset ids are refused |
+| **Images** | Caption-based (`mode=text`) or image-content (`mode=optional`/`omni`) with content-hash dedup and the `okf-asset://` protocol; standalone `ingest kind="image"` (single file or directory) and image-aware `reembed --images strict\|reembed\|demote`; unsafe asset ids are refused |
 | **Surfaces** | Python (`OKFRouter`, `OKFClient`), 30-command `okf` CLI (29 from 0.15 plus `settings`), 11 MCP tools over stdio or `/mcp`, and one `okf serve` owner over TCP or POSIX UDS |
 | **Jobs** | In-memory HTTP job lane; `reembed`, `import_files`, `import_bundle`, `sync`, `produce`, `reindex` and `export_bundle` run as jobs, one at a time, with progress over `GET /jobs/<id>/events` (SSE) and cooperative cancel |
 
@@ -201,7 +205,7 @@ one build serves CPU, CUDA and DirectML. These builds expect **ONNX Runtime
 
 ```bash
 okf --version --json    # {version, contract, features, ort, lbug}
-okf --version           # okf 0.18.2, unchanged
+okf --version           # okf 0.18.3, unchanged
 ```
 
 `contract` is the op contract (`okf-ops/1`), `features` is the same list
@@ -284,11 +288,22 @@ router, the CLI or MCP.
 | `pdf` | `router.ingest("pdf", pdf_path=…, routing_mode?, extract_images?, auto_import?, output_dir?) -> {"concept_ids","page_count","md_path","image_dir"}` | bundled converter; auto-imports by default (`auto_import=False` converts only) |
 | `thoughts` | `router.ingest("thoughts", thoughts=…, topic=…, concept_id?, tags?) -> {"concept_id","topic","chunk_count",…}` | persist session reasoning under `thoughts/<topic>/<ts>_<id>` |
 | `bib` | `router.ingest("bib", bib_path=…, tags?) -> {"concept_ids","entry_count","skipped_entries",…}` | one `reference` concept per `@entry` as `refs/<key>`; malformed entries are reported per entry, never fatal |
+| `image` | `router.ingest("image", image_path=…, caption?, concept_id?, title?, description?, tags?, type?, folder?, extra?, materialize?, mode?) -> {"concept_id","asset_id","file_name","mime_type","route","image_count","chunk_count",…}` | one png/jpeg/gif/webp file — or a directory (no recursion; unsupported entries in `skipped`) — becomes one concept per image. Format is read from the bytes; the bytes are copied to `<bundle_root>/_assets/<sha256-prefix>.<ext>` and referenced as `okf-asset://<id>`, so a shared image is one row. `mode=text` captions it, `optional`/`omni` uses the paired vision lane; a directory refuses per-file `concept_id`/`title`/`caption` and returns `{images, skipped}` |
 
 Params that belong to another kind are refused (`BAD_VALUE` naming them), not
-silently dropped. `okf ingest --kind pdf --pdf-path A.pdf B.docx` (or a folder
-or a `*.pdf` pattern) converts a batch with one warm converter and reports each
-file.
+silently dropped. `okf ingest --kind image --image-path F|DIR [--caption TEXT]
+[--folder DIR] [--materialize]` is the CLI form. `okf ingest --kind pdf
+--pdf-path A.pdf B.docx` (or a folder or a `*.pdf` pattern) converts a batch
+with one warm converter and reports each file.
+
+`reembed` is image-aware too. `--images strict` (the default) leaves vision
+rows alone when their pinned partner still matches the configured text model,
+reports the two encodings a graph may hold, and refuses before dropping an
+index if the rows would become unreachable; `--images reembed` re-encodes
+vision rows with the configured paired vision lane (ingest `mode=optional` or
+`omni`); `--images demote` re-encodes every image row from its caption and
+leaves it on the text route (ingest `mode=text`). A dry run reports the plan,
+counts, reason and options under `images`.
 
 Frontmatter that matters: `title`, `type`, `tags`, `aliases: [...]`,
 `id:` (stable identity, preserved as `uid`, written back on export),
@@ -336,7 +351,7 @@ in `error.fields.crash_report`.
 | `okf search QUERY [--target concepts\|chunks\|images] [--rank none\|hub\|ppr\|cross] [--expand] [--hub-rerank]` | Concepts (RRF hybrid), chunks, images; `--rank ppr` is model-free |
 | `okf read ID [--include body\|chunks\|document\|context] [--max-tokens N]` | Full shapes uncapped; budgeted section list with `--max-tokens` |
 | `okf traverse [ID] [--relationship CONTAINS\|LINKS_TO\|PART_OF\|INCLUDES_ASSET] [--direction …] [--target ID]` | Relationships, directory listing (empty ID = root), shortest path via `--target` |
-| `okf ingest --kind md\|pdf\|thoughts\|bib …` | `--md-path`, `--pdf-path FILE\|DIR\|PATTERN...`, `--thoughts --topic`, `--bib-path` |
+| `okf ingest --kind md\|pdf\|thoughts\|bib\|image …` | `--md-path`, `--pdf-path FILE\|DIR\|PATTERN...`, `--thoughts --topic`, `--bib-path`, `--image-path FILE\|DIR [--caption TEXT]` |
 | `okf export --all\|--concept-id ID --output-dir DIR [--flavor okf\|obsidian]` | Bundle or single-concept export |
 | `okf images CONCEPT_ID` / `okf image ASSET_ID [--output-path F]` | Image metadata; `image` also returns bytes |
 | `okf diff [OLD] [NEW] [--json]` | Snapshot (two dirs, no model) or drift (graph vs dir) |
@@ -346,7 +361,7 @@ in `error.fields.crash_report`.
 | `okf produce --from sqlite --source DB --output-dir DIR` | Generate a bundle from SQLite; lint pre-flighted, CLI-only |
 | `okf detach [--bundle-path DIR] [--no-verify] [--force]` | End the mirror: the DB becomes the artifact |
 | `okf serve --listen HOST:PORT\|unix:///PATH` | One owner for HTTP ops, jobs and `/mcp`; writes `<db>.serve.json` |
-| `okf init`, `okf model-info`, `okf shell`, `okf reindex`, `okf reembed [--dry-run]`, `okf broken-links`, `okf repair-links`, `okf retitle-thoughts`, `okf deleted-*`, `okf delete ID`, `okf update`, `okf supersede`, `okf setup` | Setup, cache inspection, REPL, index rebuild, link/thought/soft-delete maintenance, frontmatter writes, skills and extensions |
+| `okf init`, `okf model-info`, `okf shell`, `okf reindex`, `okf reembed [--dry-run] [--images strict\|reembed\|demote]`, `okf broken-links`, `okf repair-links`, `okf retitle-thoughts`, `okf deleted-*`, `okf delete ID`, `okf update`, `okf supersede`, `okf setup` | Setup, cache inspection, REPL, index rebuild, link/thought/soft-delete maintenance, frontmatter writes, skills and extensions |
 
 Only commands that embed text (`search` except `--rank ppr`, `import`,
 `ingest`) load the model; `read`, `traverse`, `lint`, `diff`, `doctor` and
@@ -426,7 +441,7 @@ envelope; failures set `isError: true` with the error envelope as text.
 | `search(query, target?, rank?, …)` | `concepts` = open questions; `chunks` = exact passages; `images` = assets; `rank=ppr` = model-free |
 | `read(concept_id, include?, max_tokens?)` | Full shapes, or a budgeted section list |
 | `traverse(start_id, relationship?, direction?, target?, …)` | Walk edges, list dirs, connect two concepts |
-| `ingest(kind, …)` | `md` / `pdf` / `thoughts` / `bib` with per-kind params |
+| `ingest(kind, …)` | `md` / `pdf` / `thoughts` / `bib` / `image` with per-kind params |
 | `export_bundle(output_dir, …, flavor?)` | `okf` or `obsidian` |
 | `export_concept(concept_id, output_dir, flavor?)` | Single concept |
 | `list_images(concept_id)` / `get_image(asset_id)` | Asset metadata; `get_image` adds base64 `data` |
@@ -519,7 +534,7 @@ Write/ingest (17):
 | `detach(bundle_path?, verify?, force?)` | End or refuse the mirror |
 | `repair_links()` | Re-point broken links |
 | `export_bundle(output_dir, …, flavor?)` / `export_concept(concept_id, output_dir, flavor?)` | OKF or Obsidian |
-| `diff(old?, new?)` / `reindex(if_dirty?)` / `reembed(dry_run?)` | Drift, index rebuild, re-encode under the configured engine |
+| `diff(old?, new?)` / `reindex(if_dirty?)` / `reembed(dry_run?, images?)` | Drift, index rebuild, re-encode under the configured engine; `images` = `strict` (default) / `reembed` / `demote` |
 
 ---
 
@@ -591,22 +606,25 @@ docs/                    current docs, historical 0.15 records, release gates
 ## Requirements
 
 - Rust 1.88+ to build from source; Python 3.12–3.14 for the wheel.
-- LadybugDB 0.23 (`lbug =0.23.1`, core 0.23.0; statically linked; storage
+- LadybugDB 0.23 (`lbug =0.23.1`, core 0.23.1; statically linked; storage
   and extensions move with the minor version).
 - Exactly one ORT provider: `okfgraph[cpu]` or `okfgraph[gpu]`; shared by the
   core and the bundled converter via `ORT_DYLIB_PATH`.
 - No torch, transformers, optimum or Python PDF stack anywhere.
-- The crates.io package targets Linux and macOS Rust builds. Windows Rust
-  builds should use this repository, where the vendored `esaxx-rs` patch keeps
-  the MSVC CRT compatible with Ladybug's prebuilt archive; wheel users are
-  unaffected. Any build with `store` needs `LBUG_VERSION=0.23.0` (this
+- The crates.io package targets Linux and macOS Rust builds. The core's `store`
+  build no longer enables tokenizers' `esaxx_fast` C++ helper, avoiding the
+  static MSVC CRT mismatch on Windows. The separate `okfgraph-pdf` plugin
+  build still enables `esaxx_fast` through bobine, so building the plugin from
+  this repository uses the vendored `esaxx-rs` patch to keep the MSVC CRT
+  compatible with Ladybug's prebuilt archive; wheel users are unaffected. Any
+  build with `store` needs `LBUG_VERSION=0.23.1` (this
   repository sets it in `.cargo/config.toml`), and Windows needs
   `CXXFLAGS_x86_64_pc_windows_msvc=-DNOMINMAX`. The `client` build links no
   ladybug and needs neither.
 
 ### Upgrading ladybug (0.23, okfgraph 0.17)
 
-okfgraph 0.17 links ladybug 0.23 (crate `lbug` 0.23.1, core 0.23.0). The
+okfgraph 0.17 links ladybug 0.23 (crate `lbug` 0.23.1, core 0.23.1). The
 first open of a graph rewrites its storage version (49 → 53). **This is
 one-way:** okfgraph 0.16 and the Python 0.15 install (both on ladybug 0.22)
 can no longer open that file afterwards. Back up each graph file (`kb.db`
@@ -615,7 +633,7 @@ graph first. The extension note below applies again: 0.23 fetches its own
 `vector` and `fts` builds on the first open.
 
 Building okfgraph from crates.io on Windows needs two environment variables
-that this repository sets in `.cargo/config.toml`: `LBUG_VERSION=0.23.0`
+that this repository sets in `.cargo/config.toml`: `LBUG_VERSION=0.23.1`
 (otherwise lbug downloads whatever core is latest) and
 `CXXFLAGS_x86_64_pc_windows_msvc=-DNOMINMAX` (lbug 0.23.1's C++ shim
 fails under MSVC without it).

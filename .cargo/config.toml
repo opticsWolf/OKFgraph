@@ -4,7 +4,7 @@ LBUG_PREBUILT_CACHE_DIR = { value = "target/lbug-prebuilt", relative = true }
 # Pin the prebuilt Ladybug core. Without it the lbug build script downloads
 # the core's "latest" release, so the C++ engine (and its storage version)
 # silently moves ahead of the `lbug` crate pin in Cargo.toml.
-LBUG_VERSION = { value = "0.23.0", force = false }
+LBUG_VERSION = { value = "0.23.1", force = false }
 # lbug 0.23.1's src/lbug_rs.cpp calls std::numeric_limits<...>::max() after
 # lbug.h has pulled in <windows.h>, whose `max` macro breaks the MSVC compile.
 CXXFLAGS_x86_64_pc_windows_msvc = { value = "-DNOMINMAX", force = false }

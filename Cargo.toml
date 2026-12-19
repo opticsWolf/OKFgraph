@@ -5,13 +5,15 @@ resolver = "2"
 
 # tokenizers enables esaxx-rs/cpp by default; its upstream build.rs forces
 # the static MSVC CRT, which cannot link with Ladybug's MD prebuilt archive.
-# This vendored copy only flips static_crt(false).
+# embroider 0.17.1 turns the tokenizers defaults off, but bobine (built only
+# as the separate okfgraph-pdf plugin) still turns them on. This vendored copy
+# only flips static_crt(false).
 [patch.crates-io]
 esaxx-rs = { path = "vendor/esaxx-rs" }
 
 [package]
 name = "okfgraph"
-version = "0.18.2"
+version = "0.18.3"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0 OR MIT"
@@ -40,14 +42,13 @@ tracing = "0.1"
 glob = "0.3"
 
 # Optional core capabilities. Pins track the parity oracle dependency set.
-# ort must match embroider 0.17.0's own exact pin (`=2.0.0-rc.13`); rc.15
+# ort must match embroider 0.17.1's own exact pin (`=2.0.0-rc.13`); rc.15
 # takes `&Environment` in `Session::builder()` and does not compile here.
 ort = { version = "=2.0.0-rc.13", optional = true, default-features = false }
 # The registry alone for `meta` (no ORT, tokenizers, hf-hub or ndarray);
 # `embed` adds the runtime (OKF-2).
-embroider = { version = "=0.17.0", optional = true, default-features = false, features = ["registry"] }
+embroider = { version = "=0.17.1", optional = true, default-features = false, features = ["registry"] }
 image = { version = "=0.25.10", optional = true, default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-bobine = { version = "=0.10.3", optional = true }
 # 0.11 enables every engine by default; keep the 0.16 engine set explicitly.
 mordant = { version = "=0.11.0", default-features = false, features = ["std", "html-entities", "chunker", "linter", "meta", "math", "footnotes", "emoji"] }
 # 0.13 renamed the TLS feature (`rustls-tls` → `rustls`) and made `query`
@@ -82,7 +83,10 @@ vision = ["embed", "dep:image"]
 cli = ["store", "client-blocking", "dep:clap", "dep:tokio"]
 server = ["store", "client-blocking", "dep:axum", "dep:tokio", "dep:futures-util"]
 mcp = ["dep:rmcp", "server", "cli", "external"]
-pdf = ["dep:bobine"]
+# Marker only: `build_features()` reports `pdf` for a core built with the
+# converter available. The converter itself is the separate `okfgraph-pdf`
+# plugin loaded with `libloading`, so this feature links no bobine.
+pdf = []
 
 [dev-dependencies]
 tempfile = "3"

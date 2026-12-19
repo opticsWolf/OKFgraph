@@ -68,7 +68,7 @@ See [`docs/README.md`](README.md) for the documentation map and
   program that only talks to an owner can use `client` alone.
 - `OpHttpClient` moved to `client::blocking`; the old `server::client` paths
   still work.
-- A build with `store` needs `LBUG_VERSION=0.23.0`; Windows also needs
+- A build with `store` needs `LBUG_VERSION=0.23.1`; Windows also needs
   `CXXFLAGS_x86_64_pc_windows_msvc=-DNOMINMAX`.
 - The Python API, CLI verbs, router ops, MCP tools and schema v10 are
   unchanged. New: `okf settings [--schema]`, `--settings FILE`,

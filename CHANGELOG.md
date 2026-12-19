@@ -6,6 +6,8 @@ commit history, newest first.
 
 ## [Unreleased]
 
+## [0.18.3] — 2026-12-19
+
 A reembed now looks at the graph's images before it touches anything, can
 re-encode them with a paired vision model or demote them to the text route, and
 a cancelled or failed one no longer leaves the graph without vector indexes.
@@ -93,6 +95,13 @@ changed, and stops re-encoding an image whose bytes never moved.
 
 ### Changed
 
+- **Dependency pins: `embroider =0.17.1`, `bobine =0.13.0` and LadybugDB
+  `lbug =0.23.1` (prebuilt core `LBUG_VERSION=0.23.1`).** The core no longer
+  depends on `bobine`: `pdf` is a marker feature read by `build_features()`,
+  while the converter is built only as the separate `okfgraph-pdf` plugin.
+  That keeps tokenizers' default `esaxx_fast` feature (and the vendored
+  `esaxx-rs` CRT patch) out of the core build; the plugin build still
+  enables `esaxx_fast` through bobine and keeps the patch.
 - **An implicit vision lane that cannot pair with the graph's text model now
   stores captions.** With `embedding.image_model_id` unset, the lane follows
   the registry pairing of the text model, and a text model the registry pairs
@@ -357,6 +366,20 @@ changed, and stops re-encoding an image whose bytes never moved.
   text query could reach, with no error. The partner mismatch is now refused
   before any pin is written and on every import, so a graph an earlier refused
   import already left pinned is refused again rather than silently accepted.
+
+### Pins
+
+- `embroider =0.17.1` — was `=0.17.0`. Same models and vector spaces; it is
+  still the crate that pins `ort` at `=2.0.0-rc.13`. It turns off
+  `tokenizers`' default features, so the core no longer builds
+  `esaxx-rs/cpp`.
+- `bobine =0.13.0` — was `=0.10.3`. Built only as the separate
+  `okfgraph-pdf` plugin; the plugin still enables `tokenizers`' defaults
+  (and so `esaxx-rs/cpp`), which keeps the vendored CRT patch needed there.
+- LadybugDB prebuilt core `LBUG_VERSION=0.23.1` — was `0.23.0`; the `lbug`
+  crate pin stays `=0.23.1` (storage 53 unchanged).
+- `ort =2.0.0-rc.13`, `mordant =0.11.0`, `rmcp =3.11.0`, `image =0.25.10` —
+  unchanged.
 
 ## [0.18.2] — 2026-12-06
 

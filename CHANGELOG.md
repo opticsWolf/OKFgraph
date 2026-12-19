@@ -6,6 +6,16 @@ commit history, newest first.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Linux/macOS wheels link the shared Ladybug core.** Rust cdylibs hide
+  statically linked C++ symbols, so the dynamically loaded `vector`/`fts`
+  extensions failed on the first v10 -> v11 migration with undefined
+  `IndexAuxInfo`/`DUMMY_TRANSACTION` symbols. `build_wheel.py` now fetches the
+  matching `liblbug.so`/`liblbug.dylib`, links it into the Unix wheel, and the
+  Python facade loads `_native` with `RTLD_GLOBAL` so extension symbols resolve.
+  Windows keeps the static core path.
+
 ## [0.19.0] — 2026-12-19
 
 Schema **v11** adds the provenance chain, CodeRadar-parity annotations and

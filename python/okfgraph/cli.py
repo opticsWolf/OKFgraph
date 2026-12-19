@@ -4,8 +4,10 @@ from __future__ import annotations
 import sys
 from typing import Optional
 
-from . import _native
+from ._loader import load_native
 from ._pdf import resolve_plugin
+
+_native = load_native()
 
 
 def main(argv: Optional[list[str]] = None) -> int:

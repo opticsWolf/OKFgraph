@@ -99,9 +99,12 @@ from Python, poll `job(id)` for `progress {fraction, done, total, message}`.
 ## Wheel layout
 
 One wheel contains `okfgraph/`, `okfgraph/_native*.pyd|so`,
-`okfgraph/_plugin/` (the native PDF/Office plugin), and the OpenSSL DLLs it
-needs. `cpu`/`gpu` install ONNX Runtime; `pdf` is a no-op alias for 0.15
-install commands. Importability is extras-independent.
+`okfgraph/_plugin/` (the native PDF/Office plugin), and the OpenSSL libraries it
+needs. Linux and macOS wheels also bundle Ladybug's shared core
+(`liblbug.so`/`liblbug.dylib`) and load `_native` with `RTLD_GLOBAL` so the
+dynamically loaded `vector`/`fts` extensions resolve its C++ symbols; Windows
+links the static core instead. `cpu`/`gpu` install ONNX Runtime; `pdf` is a
+no-op alias for 0.15 install commands. Importability is extras-independent.
 
 ## Verification
 

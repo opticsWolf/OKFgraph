@@ -31,8 +31,9 @@ __all__ = ["version", "schema_version", "op_names", *_EXPORTS]
 
 def __getattr__(name: str):
     if name in ("version", "schema_version", "op_names"):
-        from . import _native
+        from ._loader import load_native
 
+        _native = load_native()
         value = getattr(_native, name)
         globals()[name] = value
         return value

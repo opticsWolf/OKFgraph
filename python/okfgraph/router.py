@@ -4,10 +4,12 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, Iterable, List, Optional
 
-from . import _native
+from ._loader import load_native
 from ._pdf import resolve_plugin
 from .errors import OKFError
 from .models import ConceptModel
+
+_native = load_native()
 
 
 class OKFRouter:

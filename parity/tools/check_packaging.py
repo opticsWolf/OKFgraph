@@ -47,6 +47,10 @@ def check_main(path: Path) -> None:
             libraries = [n for n in names if n.startswith("okfgraph.libs/")]
             assert any("libssl" in n for n in libraries), libraries
             assert any("libcrypto" in n for n in libraries), libraries
+        else:
+            # Unix wheels link the shared Ladybug core so its C++ symbols stay
+            # visible to dynamically loaded vector/fts extensions.
+            assert any("liblbug" in n for n in names), names
         assert any(n.endswith("entry_points.txt") for n in names), names
         assert "Description-Content-Type: text/markdown" in meta, meta
         assert "Project-URL: Homepage," in meta, meta

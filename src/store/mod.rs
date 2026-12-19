@@ -588,6 +588,16 @@ impl Store {
     }
 
     fn load_extensions(&self, conn: &Connection<'_>) -> Result<()> {
+        // Ladybug 0.23.1's installer races on a cold extension cache: two
+        // threads can both download and rename the same file, and the loser's
+        // cleanup drops the context needed to remove its temp file (Windows
+        // surfaces that as "not within the allowed list of files to be
+        // removed"). Serialize extension loading so one thread installs and
+        // the rest see the cached file.
+        static EXTENSION_LOAD_LOCK: Mutex<()> = Mutex::new(());
+        let _load_guard = EXTENSION_LOAD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for extension in ["vector", "fts"] {
             if let Some(dir) = self.settings.extension_dir.as_ref() {
                 let dir = PathBuf::from(dir);

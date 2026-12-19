@@ -1,4 +1,4 @@
-# Rust architecture (0.18.3)
+# Rust architecture (0.19.0)
 
 This is the architecture of the shipped implementation. The older
 `docs/architecture.md` is retained as historical Python 0.15 design evidence.
@@ -99,10 +99,24 @@ features and the op catalog, and `OkfClient::connect` refuses another major
 (`CONTRACT_MISMATCH`). The recorded fixtures in `tests/contract/okf-ops-1/`
 cannot change without a new major (`scripts/check_contract_fixtures.py`).
 
-`client::OkfClient` also reads the server side of the 0.18 surfaces: `connect`
+The 0.19.0 catalog has **48 router ops**: the original 30 plus 18 additive
+`okf-ops/1` ops — five provenance (`provenance_record_commit`,
+`provenance_record_edit`, `provenance_verify_chain`,
+`provenance_edit_history`, `provenance_agent_blame`), ten annotation
+(`annotations_create`, `annotations_revise`, `annotations_retire`,
+`annotations_on`, `annotations_comments_on`, `annotations_open_items`,
+`annotations_versions`, `annotations_export`, `annotations_import`,
+`annotations_enrich`), and three code-entity vector ops
+(`code_entities_upsert_embeddings`, `code_entities_search`,
+`code_entities_embedding_pins`). `OP_NAMES`, `READ_OPS` and `WRITE_OPS` carry
+the split; Python `okfgraph.client.OPS` lists the same 48 names and the
+facade delegates each one without adding Python-side logic.
+
+`client::OkfClient` also exposes the owner-facing surface added in 0.18: `connect`
 finds the owner and its token, `with_token` pins one by hand, `job_events`
 returns a `JobEvents` whose `next` yields one event, and `take_lease`,
 `renew_lease`, `release_lease` and `shutdown` cover the owner's lifetime.
+The 18 new ops use the same typed `Op` path and HTTP `/ops/<op>` route.
 
 ## Vector spaces and pins
 
@@ -120,6 +134,33 @@ upgraded to the gguf space on the next write, with no re-embed.
 `/health.pins` shows the graph's pin
 next to the loaded engine's without loading one. A declared text lane sends
 images to captions, since image vectors share the embroider text space.
+
+**Code-entity vectors and consumer-owned pins.** Repo-scoped `CodeEntity`
+vectors use the same schema width as `Concept`. `embedding_key` must be
+`{model}#pp{preprocess_version}#{64 lowercase hex}` (the consumer's 64-hex
+BLAKE3 dedup component); the upsert validates the key and width, skips rows
+whose key is unchanged, nudges the HNSW `code_entity_embedding` index, and
+records the repo's `{model, preprocess_version, precision}` pins in
+`MetaText` beside the schema width. `code_entities_embedding_pins` reports
+that shared space; `code_entities_search` refuses a query whose model,
+preprocess version, width or precision differs from the repo pins
+(`BAD_VALUE`) instead of mixing spaces. `CodeEntity.embedding` is intentionally
+schema-coupled: a future model or MRL-width change needs an explicit v12
+migration and re-embed, never an implicit reshuffle.
+
+The pins are consumer-owned configuration. A database owner sets `model_id`,
+`embedding_dim`, `precision` and `device` through the existing settings
+surface at owner startup (and may pass `precision` on an upsert); OKFgraph's
+generic defaults remain the pre-0.19 baseline (`google/embeddinggemma-2`,
+512d, `device = "auto"`, `precision = "auto"`). No consumer's model or
+precision is a global default — a CodeRadar-style graph, for example, gets
+Gemma 2 / 512d / `int8` on CPU from CodeRadar's own configuration. Explicit
+precision is fail-closed: `NativeEmbedder::open` and `NativeVision::open`
+refuse an explicit `int8`/`fp16` tier the embroider registry ships no measured
+artifact for, returning `CONFIG_INVALID` with a remedy instead of silently
+falling back to FP32; generic `precision = "auto"` keeps its existing device
+rule. The registry ships a measured INT8 artifact for `google/embeddinggemma-2`
+on CPU.
 
 ## Store and connections
 
@@ -144,10 +185,71 @@ still refuses a missing file. The graph width comes from the stored schema
 
 ## Data model
 
-Schema v10 is the only supported schema. There are 13 node tables and 4
-relationship tables. `Meta.embedding_dim` is never written by `okf init`; the
-width is adopted from the schema `FLOAT[N]`. Older/missing schemas are refused
-with `CONFIG_INVALID`.
+Schema v11 (`SCHEMA_VERSION = 11`) is the supported schema. There are 17 node
+tables and 9 relationship tables. The 0.19 additions are the node tables
+`CodeEntity`, `Commit`, `EditEvent` and `Annotation`; the relationship tables
+`TRIGGERED` (`Concept` → `EditEvent`), `TARGETS` (`EditEvent` → `CodeEntity`),
+`SUPERSEDES`, `ANCHORED_IN` and `ABOUT` (`Annotation` → `CodeEntity`); and the
+`code_entity_embedding` HNSW index on `CodeEntity.embedding` (cosine, same
+parameters as the `Concept` index). `Meta.embedding_dim` is never written by
+`okf init`; the width is adopted from the schema `FLOAT[N]`.
+
+Writable owners migrate a v10 graph idempotently before validation: additive
+`IF NOT EXISTS` DDL, index creation, and then the `Meta.schema_version` bump
+with `provenance.migrated_from` / `provenance.migrated_at` text in `MetaText`.
+Ladybug rejects `CREATE_VECTOR_INDEX` inside an explicit transaction, so the
+additive DDL and index creation auto-commit first and only the version bump
+and provenance record run in the transaction, under the `<db>.lock` file
+lock. An interrupted migration re-runs cleanly and a repeated open is a
+no-op. A read-only `Store::open` on an unmigrated v10 graph refuses with
+`CONFIG_INVALID` and a remedy naming `okf serve`; run the writable owner once
+to migrate. Older/schema-less graphs and newer-than-v11 schemas remain
+refused, and `okf doctor` reports the schema version and migration state.
+
+### Provenance, annotations and canonical ids
+
+`src/canonical.rs` provides the shared lexical canonicalizers:
+`normalize_file_path` normalizes Windows/POSIX separators, leading `./` and
+duplicate slashes, preserves Unicode and case, refuses absolute/drive/`..`
+paths and newlines; `normalize_canonical_id` applies that to the path half of
+`<path>::<symbol>` or a file-only anchor. Annotation `about` keeps legacy
+arbitrary targets (`commit:…`, branch-scoped strings, URLs) verbatim, refuses
+empty/newline/nested `annotation:`/`comment:` targets, and otherwise
+canonicalizes the id.
+
+The provenance ledger is an append-only BLAKE3 hash chain:
+`src/provenance.rs` encodes each `EditEvent` in a fixed canonical byte order
+(length-prefixed strings, fixed 32-byte digests, explicit optional fields)
+under `blake3::Hasher::new_derive_key("okfgraph.edit_event.v1")`; the API
+exposes lowercase 64-hex digests while `EditEvent` stores 32-byte `BLOB`
+columns. Genesis is `seq = 1` with empty `prev_event_id` and a zero
+`prev_hash`; `provenance_record_edit` appends a whole batch in one write
+transaction (one lock acquisition and one HTTP round trip), validates
+`op_kind`/`status`/`based_on` and digest shapes, closes the prior active event
+per target with `SUPERSEDES` and `valid_to`, and performs the lazy HEAD commit
+closure when `head.sha` moved. `provenance_record_commit` is idempotent per
+`(repo, sha)` and path-scoped. Because `valid_to` is part of the canonical
+hash, closing events rehashes the affected suffix; the returned event hashes
+are the final ones. `provenance_verify_chain` walks `seq` order and returns
+every fault (contiguity, linkage, recomputed hash, enum/shape errors, digest
+widths, head metadata mismatch) rather than stopping at the first.
+`provenance_edit_history` and `provenance_agent_blame` read newest-first
+history, targets, latest-per-file blame and chain summary.
+
+`src/annotations.rs` ports CodeRadar's annotation contract: IDs
+`annotation:<about>:<n>` / `comment:<about>:<n>` with monotonic `n` including
+retired rows; a repair-or-refuse markdown linter (annotations require a flat
+list/question-list shape, comments take prose/code/headings/tables); each
+revision is an `Annotation` node closed with `valid_to` and linked by
+`SUPERSEDES`; retired rows vanish from live reads but stay in version history.
+Prefix scopes are exact (`a.py` matches `a.py` and `a.py::C`; `a.pyx` is
+separate; `a.py/` does not match). `annotations_export` emits
+`coderadar.annotations.v1`; `annotations_import` validates every row/version
+before writing anything, preserves bodies, timestamps, `retired`, `branch`
+and `n`, supports `skip` or `replace`, and verifies read-back before commit.
+`annotations_enrich` answers many ids with two batched list queries for live
+annotations/comments and recent `EditEvent`s (default five per entity), with
+empty lists for unknown ids.
 
 ## Search
 

@@ -43,7 +43,9 @@ export/import and batched enrichment, and explicit model/precision pins that
 never silently fall back to FP32. Existing v10 graphs migrate automatically
 on the first writable open (a read-only open refuses with an `okf serve`
 remedy). Explicit `precision = "int8"` now requires a measured artifact and is
-honored on CPU.
+honored on CPU. See
+[`docs/release-notes-0.19.0.md`](docs/release-notes-0.19.0.md) for the
+complete migration and surface notes.
 
 0.18.3 adds standalone image ingest (`okf ingest --kind image`), makes
 `okf reembed` image-aware (`--images strict|reembed|demote`), and routes an

@@ -78,6 +78,11 @@ Earlier release notes remain in
 - **Version and docs.** Crate, Python binding and PDF addon are `0.19.0`;
   README, quick reference, architecture and migration docs describe the v11
   migration and the 48-op surface.
+- **Linux/macOS wheels link the shared Ladybug core.** Unix wheels now fetch
+  and link the matching `liblbug.so`/`liblbug.dylib` and load the binding with
+  `RTLD_GLOBAL`, so dynamically loaded `vector`/`fts` extensions resolve their
+  C++ symbols during the v10 -> v11 migration; Windows keeps the static core
+  path.
 
 ## Verification
 

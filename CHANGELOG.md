@@ -6,16 +6,6 @@ commit history, newest first.
 
 ## [Unreleased]
 
-### Fixed
-
-- **Linux/macOS wheels link the shared Ladybug core.** Rust cdylibs hide
-  statically linked C++ symbols, so the dynamically loaded `vector`/`fts`
-  extensions failed on the first v10 -> v11 migration with undefined
-  `IndexAuxInfo`/`DUMMY_TRANSACTION` symbols. `build_wheel.py` now fetches the
-  matching `liblbug.so`/`liblbug.dylib`, links it into the Unix wheel, and the
-  Python facade loads `_native` with `RTLD_GLOBAL` so extension symbols resolve.
-  Windows keeps the static core path.
-
 ## [0.19.0] — 2026-12-19
 
 Schema **v11** adds the provenance chain, CodeRadar-parity annotations and
@@ -90,6 +80,16 @@ first writable open; `okf-ops/1` grows additively from 30 to 48 ops.
   `OKFClient.OPS` lists 48 names; facade/client smoke tools expect 48.
 - README, quick reference, Python binding guide and migration guide describe
   the v11 migration and the new ops.
+
+### Fixed
+
+- **Linux/macOS wheels link the shared Ladybug core.** Rust cdylibs hide
+  statically linked C++ symbols, so the dynamically loaded `vector`/`fts`
+  extensions failed on the first v10 -> v11 migration with undefined
+  `IndexAuxInfo`/`DUMMY_TRANSACTION` symbols. `build_wheel.py` now fetches the
+  matching `liblbug.so`/`liblbug.dylib`, links it into the Unix wheel, and the
+  Python facade loads `_native` with `RTLD_GLOBAL` so extension symbols resolve.
+  Windows keeps the static core path.
 
 ## [0.18.3] — 2026-12-19
 

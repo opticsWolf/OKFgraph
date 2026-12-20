@@ -1,0 +1,96 @@
+{
+  "op": "task_rescope",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {
+        "task_id": "t3",
+        "drop": true,
+        "actor": "lead",
+        "rationale": "docs move to the next plan"
+      },
+      "data": {
+        "status": "applied",
+        "plan": {
+          "plan_id": "default",
+          "revision": 6,
+          "goal": {
+            "text": "ship the parser refactor",
+            "original_text": "ship the parser refactor",
+            "acceptance": [
+              "tests pass"
+            ],
+            "revised": false
+          },
+          "tasks": [
+            {
+              "id": "t1",
+              "title": "split the lexer",
+              "status": "done",
+              "parent": null,
+              "order": 1,
+              "note": "lexer split started",
+              "origin": "initial",
+              "added_by": "lead",
+              "claimed_by": null,
+              "claim_run": null,
+              "done_by": "coder",
+              "created_at": "2026-12-20T15:35:18.49726Z",
+              "updated_at": "2026-12-20T15:35:18.528003Z"
+            },
+            {
+              "id": "t2",
+              "title": "port the tests",
+              "status": "pending",
+              "parent": "t1",
+              "order": 2,
+              "note": "keep the fixtures",
+              "origin": "initial",
+              "added_by": "lead",
+              "claimed_by": null,
+              "claim_run": null,
+              "done_by": null,
+              "created_at": "2026-12-20T15:35:18.49726Z",
+              "updated_at": "2026-12-20T15:35:18.49726Z"
+            },
+            {
+              "id": "t3",
+              "title": "update docs",
+              "status": "dropped",
+              "parent": null,
+              "order": 3,
+              "note": null,
+              "origin": "added",
+              "added_by": "lead",
+              "claimed_by": null,
+              "claim_run": null,
+              "done_by": null,
+              "created_at": "2026-12-20T15:35:18.50659Z",
+              "updated_at": "2026-12-20T15:35:18.534395Z"
+            }
+          ],
+          "created_at": "2026-12-20T15:35:18.49726Z",
+          "updated_at": "2026-12-20T15:35:18.534395Z"
+        },
+        "revision": {
+          "revision": 6,
+          "at": "2026-12-20T15:35:18.534395Z",
+          "actor": "lead",
+          "op": "task_rescope",
+          "args": {
+            "task_id": "t3",
+            "drop": true,
+            "title": null
+          },
+          "rationale": "docs move to the next plan",
+          "deviation": {
+            "kind": "drop_task",
+            "task_id": "t3",
+            "from_status": "pending"
+          }
+        }
+      }
+    }
+  ]
+}

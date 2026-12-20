@@ -2782,6 +2782,43 @@ impl Router {
             "code_entities_embedding_pins" => {
                 crate::provenance::code_entities_embedding_pins(&self.store, &self.settings, params)
             }
+            "transcript_create" => crate::session::transcript_create(&self.store, params),
+            "transcript_fork" => crate::session::transcript_fork(&self.store, params),
+            "transcript_append" => crate::session::transcript_append(&self.store, params),
+            "transcript_compact" => crate::session::transcript_compact(&self.store, params),
+            "transcript_rewind" => crate::session::transcript_rewind(&self.store, params),
+            "transcript_redact" => crate::session::transcript_redact(&self.store, params),
+            "transcript_head" => crate::session::transcript_head(&self.store, params),
+            "transcript_entry" => crate::session::transcript_entry(&self.store, params),
+            "transcript_path" => crate::session::transcript_path(&self.store, params),
+            "transcript_context" => crate::session::transcript_context(&self.store, params),
+            "transcript_list" => crate::session::transcript_list(&self.store, params),
+            "blob_put" => crate::session::blob_put(&self.store, params),
+            "blob_get" => crate::session::blob_get(&self.store, params),
+            "plan_start" => crate::session::plan_start(&self.store, params),
+            "plan_get" => crate::session::plan_get(&self.store, params),
+            "plan_revisions" => crate::session::plan_revisions(&self.store, params),
+            "task_add" => crate::session::task_add(&self.store, params),
+            "task_update" => crate::session::task_update(&self.store, params),
+            "task_complete" => crate::session::task_complete(&self.store, params),
+            "task_rescope" => crate::session::task_rescope(&self.store, params),
+            "goal_revise" => crate::session::goal_revise(&self.store, params),
+            "task_claim" => crate::session::task_claim(&self.store, params),
+            "history_run_start" => crate::session::history_run_start(&self.store, params),
+            "history_turn_append" => crate::session::history_turn_append(&self.store, params),
+            "history_run_finish" => crate::session::history_run_finish(&self.store, params),
+            "history_compact" => crate::session::history_compact(&self.store, params),
+            "history_reap" => crate::session::history_reap(&self.store, params),
+            "history_run" => crate::session::history_run(&self.store, params),
+            "history_runs" => crate::session::history_runs(&self.store, params),
+            "history_turns" => crate::session::history_turns(&self.store, params),
+            "history_compactions" => crate::session::history_compactions(&self.store, params),
+            "history_touched" => crate::session::history_touched(&self.store, params),
+            "history_used" => crate::session::history_used(&self.store, params),
+            "history_recall" => crate::session::history_recall(&self.store, params),
+            "session_stats" => crate::session::session_stats(&self.store, params),
+            "session_export" => crate::session::session_export(&self.store, params),
+            "session_import" => crate::session::session_import(&self.store, params),
             "export_bundle" => self.export_bundle(params),
             "export_concept" => self.export_concept(params),
             "delete" => self.delete(params),
@@ -6480,7 +6517,7 @@ mod tests {
 
     #[test]
     fn op_vocabulary() {
-        assert_eq!(OP_NAMES.len(), 48);
+        assert_eq!(OP_NAMES.len(), 85);
         assert!(is_op("get_by_id"));
         assert!(!is_op("init"));
     }

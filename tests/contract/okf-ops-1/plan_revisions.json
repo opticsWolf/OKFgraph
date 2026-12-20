@@ -1,0 +1,42 @@
+{
+  "op": "plan_revisions",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {
+        "limit": 2
+      },
+      "data": [
+        {
+          "revision": 6,
+          "at": "2026-12-20T15:35:18.534395Z",
+          "actor": "lead",
+          "op": "task_rescope",
+          "args": {
+            "task_id": "t3",
+            "drop": true,
+            "title": null
+          },
+          "rationale": "docs move to the next plan",
+          "deviation": {
+            "kind": "drop_task",
+            "task_id": "t3",
+            "from_status": "pending"
+          }
+        },
+        {
+          "revision": 5,
+          "at": "2026-12-20T15:35:18.528003Z",
+          "actor": "coder",
+          "op": "task_complete",
+          "args": {
+            "task_id": "t1"
+          },
+          "rationale": "lexer split merged",
+          "deviation": null
+        }
+      ]
+    }
+  ]
+}

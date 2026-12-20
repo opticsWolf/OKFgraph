@@ -1,0 +1,65 @@
+{
+  "op": "history_turns",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {
+        "run_id": "run-1"
+      },
+      "data": [
+        {
+          "id": "run-1:1",
+          "run_id": "run-1",
+          "index": 1,
+          "role": "assistant",
+          "text": "split the lexer",
+          "at": "2026-12-20T15:35:18.556581Z",
+          "tools": [
+            "read",
+            "edit"
+          ],
+          "files": [
+            "src/parser.rs",
+            "src/lexer.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": "v0.20",
+      "params": {
+        "run_id": "run-1",
+        "include_superseded": true
+      },
+      "data": [
+        {
+          "id": "run-1:0",
+          "run_id": "run-1",
+          "index": 0,
+          "role": "user",
+          "text": "refactor the parser",
+          "at": "2026-12-20T15:35:18.550379Z",
+          "tools": [],
+          "files": []
+        },
+        {
+          "id": "run-1:1",
+          "run_id": "run-1",
+          "index": 1,
+          "role": "assistant",
+          "text": "split the lexer",
+          "at": "2026-12-20T15:35:18.556581Z",
+          "tools": [
+            "read",
+            "edit"
+          ],
+          "files": [
+            "src/parser.rs",
+            "src/lexer.rs"
+          ]
+        }
+      ]
+    }
+  ]
+}

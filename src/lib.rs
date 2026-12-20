@@ -8,7 +8,7 @@
 #![allow(clippy::result_large_err)]
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const SCHEMA_VERSION: u16 = 11;
+pub const SCHEMA_VERSION: u16 = 12;
 
 pub fn version() -> &'static str {
     VERSION
@@ -60,6 +60,8 @@ pub mod ops;
 pub mod provenance;
 #[cfg(feature = "store")]
 pub mod purge;
+#[cfg(feature = "store")]
+pub mod session;
 #[cfg(feature = "store")]
 pub mod store;
 // `produce`/`sync` need `producer-sqlite`; without it they refuse.

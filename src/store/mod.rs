@@ -1,4 +1,4 @@
-//! Ladybug wrapper, schema v11, migrations, indexes, and locking.
+//! Ladybug wrapper, schema v12, migrations, indexes, and locking.
 //!
 //! Read queries reuse one owned `Database`/`Connection` pair through
 //! `self_cell`; writes still get a dedicated transactional connection and
@@ -36,6 +36,18 @@ pub const NODE_TABLES: &[&str] = &[
     "Commit",
     "EditEvent",
     "Annotation",
+    // v12 session data.
+    "Conversation",
+    "Entry",
+    "Head",
+    "Blob",
+    "Plan",
+    "Task",
+    "TaskRevision",
+    "Agent",
+    "Run",
+    "Turn",
+    "Compaction",
 ];
 
 pub const REL_TABLES: &[&str] = &[
@@ -48,6 +60,24 @@ pub const REL_TABLES: &[&str] = &[
     "SUPERSEDES",
     "ANCHORED_IN",
     "ABOUT",
+    // v12 session data.
+    "PARENT",
+    "IN_CONV",
+    "FORKED_FROM",
+    "REPLACES",
+    "HAS_BLOB",
+    "IN_RUN",
+    "BY_AGENT",
+    "COMPACTS",
+];
+
+/// The v12 session full-text indexes (transcript entries, history turns and
+/// run goals). Created with the schema, not by ingest, because a session
+/// database never runs an ingest.
+const SESSION_FTS: [&str; 3] = [
+    "CALL CREATE_FTS_INDEX('Entry', 'entry_fts', ['text'])",
+    "CALL CREATE_FTS_INDEX('Turn', 'turn_fts', ['text'])",
+    "CALL CREATE_FTS_INDEX('Run', 'run_fts', ['goal'])",
 ];
 
 /// Concept ids and directed LINKS_TO edges for ranking algorithms.
@@ -96,6 +126,8 @@ pub struct Store {
     settings: Settings,
     read_only: bool,
     shared: Arc<Mutex<SharedConnection>>,
+    /// Committed session writes since this handle opened (checkpoint policy).
+    session_writes: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Store {
@@ -105,6 +137,7 @@ impl Store {
             settings: settings.clone(),
             read_only,
             shared: Arc::new(Mutex::new(SharedConnection::default())),
+            session_writes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -139,14 +172,14 @@ impl Store {
             .remedy("run okf init"));
         }
         if version < SCHEMA_VERSION {
-            let remedy = if version == 10 {
+            let remedy = if version == 10 || version == 11 {
                 format!(
-                    "run `okf serve` once (the writable owner migrates v10 to v{SCHEMA_VERSION}), \
+                    "run `okf serve` once (the writable owner migrates v{version} to v{SCHEMA_VERSION}), \
                      or open the database once with a writable okf command"
                 )
             } else {
                 format!(
-                    "this build can only migrate v10 to v{SCHEMA_VERSION}; recreate the database \
+                    "this build can only migrate v10 and v11 to v{SCHEMA_VERSION}; recreate the database \
                      or migrate it with a release that supports schema v{version}"
                 )
             };
@@ -231,6 +264,7 @@ impl Store {
             settings: Settings::default(),
             read_only: false,
             shared: Arc::new(Mutex::new(SharedConnection::default())),
+            session_writes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
         let mut warnings = Vec::new();
         store.create_schema(embedding_dim, &mut warnings)?;
@@ -399,6 +433,28 @@ impl Store {
             rows.push(row);
         }
         Ok(rows)
+    }
+
+    /// Count one committed session write and run `CHECKPOINT` every
+    /// `every` of them.
+    ///
+    /// Ladybug keeps the versions an update leaves until a checkpoint, so
+    /// a row updated on every write (a transcript head) reads slower each
+    /// time; its automatic checkpoint waits for a large WAL and then takes
+    /// seconds. A checkpoint costs about 150 ms whatever the interval, so
+    /// the session ops take one every `every` writes. A failed checkpoint
+    /// is not an error of the write that already committed.
+    pub(crate) fn session_write_done(&self, every: u64) {
+        let n = self
+            .session_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if every > 0 && n.is_multiple_of(every) {
+            let _ = self.with_write_conn(|conn| {
+                conn.query("CHECKPOINT").map_err(map_lbug)?;
+                Ok(())
+            });
+        }
     }
 
     /// Run `f` inside one explicit write transaction.
@@ -592,6 +648,9 @@ impl Store {
                 "CALL DROP_VECTOR_INDEX('Chunk', 'chunk_embedding')",
                 "CALL DROP_FTS_INDEX('Chunk', 'chunk_fts')",
                 "CALL DROP_VECTOR_INDEX('CodeEntity', 'code_entity_embedding')",
+                "CALL DROP_FTS_INDEX('Entry', 'entry_fts')",
+                "CALL DROP_FTS_INDEX('Turn', 'turn_fts')",
+                "CALL DROP_FTS_INDEX('Run', 'run_fts')",
             ] {
                 match conn.query(sql) {
                     Ok(_) => {}
@@ -612,6 +671,9 @@ impl Store {
                 "CALL CREATE_VECTOR_INDEX('Chunk', 'chunk_embedding', 'embedding', mu := 30, ml := 60, metric := 'cosine', efc := 200)",
                 "CALL CREATE_FTS_INDEX('Chunk', 'chunk_fts', ['chunk_text'])",
                 "CALL CREATE_VECTOR_INDEX('CodeEntity', 'code_entity_embedding', 'embedding', mu := 30, ml := 60, metric := 'cosine', efc := 200)",
+                SESSION_FTS[0],
+                SESSION_FTS[1],
+                SESSION_FTS[2],
             ] {
                 match conn.query(sql) {
                     Ok(_) => {}
@@ -784,6 +846,19 @@ impl Store {
         query: &str,
         k: i64,
     ) -> Result<Vec<(String, f64)>> {
+        self.fts_hits_by(table, index, query, k, "id")
+    }
+
+    /// [`Store::fts_hits`] for a table whose key property is not `id`
+    /// (the session tables: `Run.run_id`).
+    pub(crate) fn fts_hits_by(
+        &self,
+        table: &str,
+        index: &str,
+        query: &str,
+        k: i64,
+        key: &str,
+    ) -> Result<Vec<(String, f64)>> {
         let sql = format!(
             "CALL QUERY_FTS_INDEX('{table}', '{index}', $query, top := $k) \
              RETURN node, score"
@@ -814,7 +889,7 @@ impl Store {
                 }
                 if let Some(id) = node_json
                     .as_ref()
-                    .and_then(|n| n.get("id"))
+                    .and_then(|n| n.get(key))
                     .and_then(Json::as_str)
                 {
                     hits.push((id.to_string(), score));
@@ -978,12 +1053,31 @@ impl Store {
             ))
             .map_err(map_lbug)?;
             Ok(())
+        })?;
+        self.create_session_fts()
+    }
+
+    /// Create the v12 session FTS indexes; an existing index is not an error.
+    fn create_session_fts(&self) -> Result<()> {
+        self.with_write_conn(|conn| {
+            for sql in SESSION_FTS {
+                match conn.query(sql) {
+                    Ok(_) => {}
+                    Err(err) if benign_index_error(&err) => {}
+                    Err(err) => return Err(map_search_lbug(err)),
+                }
+            }
+            Ok(())
         })
     }
 
     fn migrate_if_needed(&self) -> Result<()> {
         match self.schema_version()? {
-            10 => self.migrate_v10_to_v11(),
+            10 => {
+                self.migrate_v10_to_v11()?;
+                self.migrate_v11_to_v12()
+            }
+            11 => self.migrate_v11_to_v12(),
             _ => Ok(()),
         }
     }
@@ -1084,9 +1178,7 @@ impl Store {
             let committed = (|| -> Result<()> {
                 Store::write_on(
                     conn,
-                    &format!(
-                        "MERGE (m:Meta {{key: 'schema_version'}}) SET m.value = {SCHEMA_VERSION}"
-                    ),
+                    "MERGE (m:Meta {key: 'schema_version'}) SET m.value = 11",
                     vec![],
                 )?;
                 let now = format!("{}Z", crate::model::utc_now_datetime().isoformat());
@@ -1105,6 +1197,126 @@ impl Store {
                 }
             }
         })
+    }
+
+    /// Migrate a v11 database to schema v12: the session tables (OKFgraph
+    /// 0.20, session data). Additive and idempotent like v10 to v11: every
+    /// statement is `IF NOT EXISTS` or a benign duplicate index, and the
+    /// version bump is the commit point, so an interrupted run re-runs.
+    pub fn migrate_v11_to_v12(&self) -> Result<()> {
+        if self.schema_version()? != 11 {
+            return Ok(());
+        }
+        if self.read_only {
+            return Err(OkfError::new(
+                "DB_LOCKED",
+                "this store was opened read-only; migration is refused",
+            )
+            .remedy("open the database writable (run okf serve once) to migrate"));
+        }
+        let mut lock = self.migration_lock_file()?;
+        let _file_guard = match lock.as_mut() {
+            Some(lock) => match lock.try_write() {
+                Ok(guard) => Some(guard),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Err(OkfError::new(
+                        "WRITE_LOCK_TIMEOUT",
+                        "another process owns the database write lock; v11 to v12 migration refused",
+                    )
+                    .remedy("stop the other writer and start okf serve once to migrate the database"));
+                }
+                Err(err) => {
+                    return Err(OkfError::internal(
+                        format!("cannot acquire database write lock: {err}"),
+                        "std::io::Error",
+                    ));
+                }
+            },
+            None => None,
+        };
+        self.with_write_conn(|conn| {
+            for ddl in v12_extension_ddl() {
+                conn.query(&ddl).map_err(map_lbug)?;
+            }
+            for sql in SESSION_FTS {
+                match conn.query(sql) {
+                    Ok(_) => {}
+                    Err(err) if benign_index_error(&err) => {}
+                    Err(err) => return Err(map_search_lbug(err)),
+                }
+            }
+            conn.query("BEGIN TRANSACTION").map_err(map_lbug)?;
+            let committed = (|| -> Result<()> {
+                Store::write_on(
+                    conn,
+                    "MERGE (m:Meta {key: 'schema_version'}) SET m.value = 12",
+                    vec![],
+                )?;
+                let now = format!("{}Z", crate::model::utc_now_datetime().isoformat());
+                Store::set_meta_text_on(conn, "session.migrated_from", "11")?;
+                Store::set_meta_text_on(conn, "session.migrated_at", &now)?;
+                Ok(())
+            })();
+            match committed {
+                Ok(()) => {
+                    conn.query("COMMIT").map_err(map_lbug)?;
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = conn.query("ROLLBACK");
+                    Err(err)
+                }
+            }
+        })
+    }
+
+    /// The `<db>.lock` file a migration takes, `None` for `:memory:`.
+    fn migration_lock_file(&self) -> Result<Option<fd_lock::RwLock<std::fs::File>>> {
+        if self.path == Path::new(":memory:") {
+            return Ok(None);
+        }
+        let lock_path = std::path::absolute(format!("{}.lock", self.path.to_string_lossy()))
+            .unwrap_or_else(|_| PathBuf::from(format!("{}.lock", self.path.display())));
+        let lock_text = lock_path.to_string_lossy().into_owned();
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|err| {
+                OkfError::internal(
+                    format!("cannot open write lock {lock_text}: {err}"),
+                    "std::io::Error",
+                )
+            })?;
+        Ok(Some(fd_lock::RwLock::new(file)))
+    }
+
+    /// The raw bytes of the first row's first column, for `BLOB` reads.
+    /// [`Store::rows_on`] turns a `BLOB` into Python's `b'...'` text (four
+    /// times the size and slow); session blobs read through this instead.
+    pub(crate) fn blob_on(
+        conn: &Connection<'_>,
+        sql: &str,
+        params: Vec<(&str, Value)>,
+    ) -> Result<Option<Vec<u8>>> {
+        let mut stmt = conn.prepare(sql).map_err(map_lbug)?;
+        let mut result = conn.execute(&mut stmt, params).map_err(map_lbug)?;
+        let first = result
+            .next()
+            .transpose()
+            .map_err(lbug::Error::from)
+            .map_err(map_lbug)?;
+        Ok(match first.and_then(|values| values.into_iter().next()) {
+            Some(Value::Blob(bytes)) => Some(bytes),
+            _ => None,
+        })
+    }
+
+    /// Read raw blob bytes on the shared read connection.
+    pub(crate) fn blob(&self, sql: &str, params: Vec<(&str, Value)>) -> Result<Option<Vec<u8>>> {
+        self.with_conn(|conn| Self::blob_on(conn, sql, params))
     }
 
     /// Width of the stored `Concept.embedding` column, if the table exists.
@@ -3148,6 +3360,71 @@ fn v11_extension_ddl(dim: usize) -> Vec<String> {
     ]
 }
 
+/// The v12 session tables (OKFgraph 0.20). Timestamps a person reads are
+/// ISO-8601 strings, as Silk writes them; `valid_from`/`valid_to` and the
+/// `*_us` columns are microseconds since the epoch, so versions order and
+/// `as_of` compares as integers. An absent optional id is `""`.
+fn v12_extension_ddl() -> Vec<String> {
+    [
+        "CREATE NODE TABLE IF NOT EXISTS Conversation (
+            conv_id STRING PRIMARY KEY, title STRING, agent STRING,
+            created_at STRING, created_us INT64, parent_conv STRING,
+            fork_point STRING, retired BOOLEAN)",
+        "CREATE NODE TABLE IF NOT EXISTS Entry (
+            id STRING PRIMARY KEY, conv_id STRING, seq INT64, kind STRING,
+            parent STRING, at STRING, created_us INT64, role STRING,
+            message STRING, text STRING, run_id STRING, files STRING,
+            first_kept STRING, from_leaf STRING, meta STRING,
+            content_blob STRING, content_size INT64, preview STRING,
+            replaces STRING, redacted BOOLEAN)",
+        "CREATE NODE TABLE IF NOT EXISTS Head (
+            key STRING PRIMARY KEY, conv_id STRING, leaf STRING, seq INT64,
+            version INT64, valid_from INT64, valid_to INT64)",
+        "CREATE NODE TABLE IF NOT EXISTS Blob (
+            hash STRING PRIMARY KEY, size INT64, mime STRING, data BLOB,
+            created_us INT64)",
+        "CREATE NODE TABLE IF NOT EXISTS Plan (
+            key STRING PRIMARY KEY, plan_id STRING, revision INT64,
+            goal STRING, created_at STRING, updated_at STRING,
+            valid_from INT64, valid_to INT64)",
+        "CREATE NODE TABLE IF NOT EXISTS Task (
+            key STRING PRIMARY KEY, plan_id STRING, task_id STRING,
+            version INT64, title STRING, status STRING, parent STRING,
+            ord INT64, note STRING, origin STRING, added_by STRING,
+            claimed_by STRING, claim_run STRING, done_by STRING,
+            created_at STRING, updated_at STRING, valid_from INT64,
+            valid_to INT64)",
+        "CREATE NODE TABLE IF NOT EXISTS TaskRevision (
+            key STRING PRIMARY KEY, plan_id STRING, n INT64, at STRING,
+            actor STRING, op STRING, args STRING, rationale STRING,
+            deviation STRING, recorded_us INT64)",
+        "CREATE NODE TABLE IF NOT EXISTS Agent (
+            actor STRING PRIMARY KEY, first_seen STRING)",
+        "CREATE NODE TABLE IF NOT EXISTS Run (
+            run_id STRING PRIMARY KEY, agent STRING, session STRING,
+            goal STRING, started_at STRING, updated_at STRING,
+            finished_at STRING, status STRING, summary STRING, owner STRING,
+            turns INT64, started_us INT64)",
+        "CREATE NODE TABLE IF NOT EXISTS Turn (
+            id STRING PRIMARY KEY, run_id STRING, idx INT64, role STRING,
+            text STRING, at STRING, tools STRING, files STRING)",
+        "CREATE NODE TABLE IF NOT EXISTS Compaction (
+            id STRING PRIMARY KEY, run_id STRING, n INT64, dropped STRING,
+            kept INT64, rationale STRING, at STRING)",
+        "CREATE REL TABLE IF NOT EXISTS PARENT (FROM Entry TO Entry)",
+        "CREATE REL TABLE IF NOT EXISTS IN_CONV (FROM Entry TO Conversation)",
+        "CREATE REL TABLE IF NOT EXISTS FORKED_FROM (FROM Conversation TO Entry)",
+        "CREATE REL TABLE IF NOT EXISTS REPLACES (FROM Entry TO Entry)",
+        "CREATE REL TABLE IF NOT EXISTS HAS_BLOB (FROM Entry TO Blob)",
+        "CREATE REL TABLE IF NOT EXISTS IN_RUN (FROM Entry TO Run, FROM Turn TO Run)",
+        "CREATE REL TABLE IF NOT EXISTS BY_AGENT (FROM Run TO Agent, FROM TaskRevision TO Agent)",
+        "CREATE REL TABLE IF NOT EXISTS COMPACTS (FROM Compaction TO Run)",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
 fn schema_ddl(dim: usize) -> Vec<String> {
     let mut out: Vec<String> = vec![
         format!(
@@ -3209,6 +3486,7 @@ fn schema_ddl(dim: usize) -> Vec<String> {
         "CREATE REL TABLE IF NOT EXISTS PART_OF (FROM Concept TO Chunk)".into(),
     ];
     out.extend(v11_extension_ddl(dim));
+    out.extend(v12_extension_ddl());
     out
 }
 
@@ -3218,8 +3496,8 @@ mod tests {
 
     #[test]
     fn schema_table_names() {
-        assert_eq!(NODE_TABLES.len(), 17);
-        assert_eq!(REL_TABLES.len(), 9);
+        assert_eq!(NODE_TABLES.len(), 28);
+        assert_eq!(REL_TABLES.len(), 17);
     }
 
     #[test]
@@ -3393,7 +3671,7 @@ mod tests {
             .expect("settings");
         Store::open_writable(&settings).expect("migrate");
         let store = Store::open(&settings).expect("open");
-        assert_eq!(store.schema_version().expect("version"), 11);
+        assert_eq!(store.schema_version().expect("version"), 12);
         assert!(store.get_by_id("alpha").expect("get").is_some());
     }
 
@@ -3423,7 +3701,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let (_path, settings) = v10_fixture(&dir);
         let store = Store::open_writable(&settings).expect("owner migration");
-        assert_eq!(store.schema_version().expect("version"), 11);
+        assert_eq!(store.schema_version().expect("version"), 12);
         assert_eq!(
             store
                 .meta_text("provenance.migrated_from")
@@ -3443,12 +3721,12 @@ mod tests {
         drop(store);
 
         let read_only = Store::open(&settings).expect("read-only reopen succeeds");
-        assert_eq!(read_only.schema_version().expect("version"), 11);
+        assert_eq!(read_only.schema_version().expect("version"), 12);
         assert!(read_only.get_by_id("alpha").expect("get").is_some());
         drop(read_only);
 
         let reopened = Store::open_writable(&settings).expect("repeated open");
-        assert_eq!(reopened.schema_version().expect("version"), 11);
+        assert_eq!(reopened.schema_version().expect("version"), 12);
         assert_eq!(
             reopened
                 .meta_text("provenance.migrated_at")
@@ -3456,6 +3734,42 @@ mod tests {
             Some(migrated_at),
             "repeated owner open must not re-run migration"
         );
+    }
+
+    #[test]
+    fn v11_database_migrates_to_v12_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (_path, settings) = v10_fixture(&dir);
+        let store = Store::new(&settings, false);
+        store.migrate_v10_to_v11().expect("v10 to v11");
+        assert_eq!(store.schema_version().expect("version"), 11);
+        drop(store);
+        let store = Store::open_writable(&settings).expect("v11 to v12");
+        assert_eq!(store.schema_version().expect("version"), 12);
+        assert_eq!(
+            store.meta_text("session.migrated_from").expect("from"),
+            Some("11".to_string())
+        );
+        let at = store.meta_text("session.migrated_at").expect("at");
+        assert!(at.is_some());
+        for table in [
+            "Conversation",
+            "Entry",
+            "Head",
+            "Blob",
+            "Plan",
+            "Task",
+            "Run",
+            "Turn",
+        ] {
+            store
+                .query(&format!("MATCH (n:{table}) RETURN count(n) AS n"), vec![])
+                .unwrap_or_else(|err| panic!("table {table}: {err:?}"));
+        }
+        assert!(store.get_by_id("alpha").expect("get").is_some());
+        drop(store);
+        let again = Store::open_writable(&settings).expect("reopen");
+        assert_eq!(again.meta_text("session.migrated_at").expect("at"), at);
     }
 
     #[test]
@@ -3474,7 +3788,7 @@ mod tests {
         drop(store);
 
         let migrated = Store::open_writable(&settings).expect("rerun migration");
-        assert_eq!(migrated.schema_version().expect("version"), 11);
+        assert_eq!(migrated.schema_version().expect("version"), 12);
         assert_eq!(
             migrated
                 .meta_text("provenance.migrated_from")

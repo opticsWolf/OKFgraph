@@ -1,0 +1,19 @@
+{
+  "op": "blob_put",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {
+        "data": "aGVsbG8gYmxvYg==",
+        "mime": "text/plain"
+      },
+      "data": {
+        "hash": "49dff33534b2a9317666f1489258b1bb3ede9d8341b146ce6ef0c2bdb20b9f53",
+        "size": 10,
+        "mime": "text/plain",
+        "created": true
+      }
+    }
+  ]
+}

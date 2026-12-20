@@ -407,6 +407,80 @@ ops! {
     ]
     /// `code_entities_embedding_pins`: the CodeEntity vector-space pins for a repo.
     "code_entities_embedding_pins" => CodeEntitiesEmbeddingPinsParams -> Value { repo: String } []
+    /// `transcript_create` (0.20): new conversation.
+    "transcript_create" => TranscriptCreateParams -> Value {} [conv_id: String, title: String, agent: String]
+    /// `transcript_fork` (0.20): a conversation that starts at an entry of another.
+    "transcript_fork" => TranscriptForkParams -> Value { conv_id: String } [at: String, title: String, new_conv_id: String, agent: String]
+    /// `transcript_append` (0.20): append messages under the leaf.
+    "transcript_append" => TranscriptAppendParams -> Value { conv_id: String } [message: Value, messages: Vec<Value>, run_id: String, files: Vec<String>, expected_seq: i64, blob_threshold: i64]
+    /// `transcript_compact` (0.20): summarize the context window before an entry.
+    "transcript_compact" => TranscriptCompactParams -> Value { conv_id: String, summary: String, first_kept: String } [meta: Value, expected_seq: i64]
+    /// `transcript_rewind` (0.20): move the leaf back, optionally leaving a branch summary.
+    "transcript_rewind" => TranscriptRewindParams -> Value { conv_id: String } [to: String, summary: String, expected_seq: i64]
+    /// `transcript_redact` (0.20): clear one entry's content.
+    "transcript_redact" => TranscriptRedactParams -> Value { id: String } []
+    /// `transcript_head` (0.20): a conversation's head, now or as of a time.
+    "transcript_head" => TranscriptHeadParams -> Value { conv_id: String } [as_of: Value]
+    /// `transcript_entry` (0.20): one entry.
+    "transcript_entry" => TranscriptEntryParams -> Value { id: String } [inline_blobs: bool]
+    /// `transcript_path` (0.20): the entries from the root to the leaf.
+    "transcript_path" => TranscriptPathParams -> Value { conv_id: String } [as_of: Value, inline_blobs: bool, limit: i64]
+    /// `transcript_context` (0.20): the newest compaction and the entries it keeps.
+    "transcript_context" => TranscriptContextParams -> Value { conv_id: String } [as_of: Value, inline_blobs: bool]
+    /// `transcript_list` (0.20): conversations, newest first.
+    "transcript_list" => TranscriptListParams -> Value {} [limit: i64]
+    /// `blob_put` (0.20): store base64 bytes by content hash.
+    "blob_put" => BlobPutParams -> Value { data: String } [mime: String]
+    /// `blob_get` (0.20): one base64 range of a blob.
+    "blob_get" => BlobGetParams -> Value { hash: String } [offset: i64, len: i64]
+    /// `plan_start` (0.20): a goal and its initial tasks.
+    "plan_start" => PlanStartParams -> Value { goal: String, actor: String } [plan_id: String, acceptance: Vec<String>, tasks: Vec<Value>, rationale: String]
+    /// `plan_get` (0.20): the plan, now or as of a time.
+    "plan_get" => PlanGetParams -> Value {} [plan_id: String, as_of: Value]
+    /// `plan_revisions` (0.20): revision entries, newest first.
+    "plan_revisions" => PlanRevisionsParams -> Value {} [plan_id: String, limit: i64]
+    /// `task_add` (0.20): add a task.
+    "task_add" => TaskAddParams -> Value { title: String, actor: String } [plan_id: String, parent: String, note: String, rationale: String, expected_revision: i64]
+    /// `task_update` (0.20): change an open task's status, title or note.
+    "task_update" => TaskUpdateParams -> Value { task_id: String, actor: String } [plan_id: String, status: String, title: String, note: String, rationale: String, expected_revision: i64]
+    /// `task_complete` (0.20): close a task as done.
+    "task_complete" => TaskCompleteParams -> Value { task_id: String, actor: String, rationale: String } [plan_id: String, note: String, expected_revision: i64]
+    /// `task_rescope` (0.20): drop a task or change its title (a deviation).
+    "task_rescope" => TaskRescopeParams -> Value { task_id: String, actor: String, rationale: String } [plan_id: String, drop: bool, title: String, note: String, expected_revision: i64]
+    /// `goal_revise` (0.20): revise the goal text or acceptance (a deviation).
+    "goal_revise" => GoalReviseParams -> Value { actor: String, rationale: String } [plan_id: String, text: String, acceptance: Vec<String>, expected_revision: i64]
+    /// `task_claim` (0.20): claim a task for an actor, or release it.
+    "task_claim" => TaskClaimParams -> Value { task_id: String, actor: String } [plan_id: String, run_id: String, release: bool, expected_revision: i64]
+    /// `history_run_start` (0.20): start (or fill in) a run.
+    "history_run_start" => HistoryRunStartParams -> Value { run_id: String } [agent: String, session: String, goal: String, owner: String]
+    /// `history_turn_append` (0.20): record one turn of a run.
+    "history_turn_append" => HistoryTurnAppendParams -> Value { run_id: String, index: i64, role: String } [text: String, tools: Vec<String>, files: Vec<String>]
+    /// `history_run_finish` (0.20): finish a run.
+    "history_run_finish" => HistoryRunFinishParams -> Value { run_id: String, status: String } [summary: String]
+    /// `history_compact` (0.20): mark turns of a run as dropped.
+    "history_compact" => HistoryCompactParams -> Value { run_id: String, dropped: Vec<i64>, rationale: String } [kept: i64]
+    /// `history_reap` (0.20): interrupt a dead owner's runs and release their claims.
+    "history_reap" => HistoryReapParams -> Value { owner: String } []
+    /// `history_run` (0.20): one run.
+    "history_run" => HistoryRunParams -> Value { run_id: String } []
+    /// `history_runs` (0.20): runs, newest first.
+    "history_runs" => HistoryRunsParams -> Value {} [agent: String, session: String, status: String, owner: String, limit: i64]
+    /// `history_turns` (0.20): a run's turns by index.
+    "history_turns" => HistoryTurnsParams -> Value { run_id: String } [include_superseded: bool]
+    /// `history_compactions` (0.20): a run's compactions.
+    "history_compactions" => HistoryCompactionsParams -> Value { run_id: String } []
+    /// `history_touched` (0.20): files the turns touched.
+    "history_touched" => HistoryTouchedParams -> Value {} [run_id: String]
+    /// `history_used` (0.20): tools the turns used.
+    "history_used" => HistoryUsedParams -> Value {} [run_id: String]
+    /// `history_recall` (0.20): full-text recall over turns and runs.
+    "history_recall" => HistoryRecallParams -> Value { query: String } [top_k: i64, kinds: Vec<String>]
+    /// `session_stats` (0.20): row counts per session table.
+    "session_stats" => SessionStatsParams -> Value {} []
+    /// `session_export` (0.20): the `okfgraph.session.v1` document.
+    "session_export" => SessionExportParams -> Value {} []
+    /// `session_import` (0.20): import a session document into an empty session.
+    "session_import" => SessionImportParams -> Value { document: Value } []
 }
 
 /// An op that may run as a background job (`JOB_OPS`).

@@ -1817,6 +1817,96 @@ mod tests {
         server.abort();
     }
 
+    /// 0.20: the session ops (schema v12) over HTTP with the typed client,
+    /// on a database migrated from v10 at open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_ops_round_trip_over_http() {
+        use crate::client::OkfClient;
+        use crate::meta::contract::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("session.db");
+        std::fs::copy("parity/fixtures/oracle-v10.db", &db).unwrap();
+        let settings = Settings {
+            db_path: db.to_string_lossy().into_owned(),
+            embedding_dim: 32,
+            ..Settings::default()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = http_router(Arc::new(Router::open(&settings).unwrap()), settings);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = OkfClient::at(&url).unwrap();
+
+        let appended = client
+            .call(&TranscriptAppendParams {
+                conv_id: "c1".into(),
+                message: Some(serde_json::json!({"role": "user", "content": "over http"})),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(appended["ids"], serde_json::json!(["msg:c1:1"]));
+        let stale = client
+            .call(&TranscriptAppendParams {
+                conv_id: "c1".into(),
+                message: Some(serde_json::json!({"role": "user", "content": "late"})),
+                expected_seq: Some(0),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(stale.code, "REVISION_CONFLICT");
+        let context = client
+            .call(&TranscriptContextParams {
+                conv_id: "c1".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(context["entries"][0]["message"]["content"], "over http");
+        let started = client
+            .call(&PlanStartParams {
+                goal: "g".into(),
+                actor: "lead".into(),
+                tasks: Some(vec![serde_json::json!("t")]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(started["status"], "applied");
+        let claimed = client
+            .call(&TaskClaimParams {
+                task_id: "t1".into(),
+                actor: "w".into(),
+                run_id: Some("r1".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(claimed["plan"]["tasks"][0]["claimed_by"], "w");
+        client
+            .call(&HistoryRunStartParams {
+                run_id: "r1".into(),
+                owner: Some("proc".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let reaped = client
+            .call(&HistoryReapParams {
+                owner: "proc".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(reaped["interrupted"], serde_json::json!(["r1"]));
+        assert_eq!(reaped["released"][0]["task_id"], "t1");
+        server.abort();
+    }
+
     /// OKF-3/4: the async client calls typed ops on a live server, in tokio.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_async_client_speaks_the_typed_contract() {

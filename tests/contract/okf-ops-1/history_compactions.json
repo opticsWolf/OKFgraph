@@ -1,0 +1,25 @@
+{
+  "op": "history_compactions",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {
+        "run_id": "run-1"
+      },
+      "data": [
+        {
+          "id": "run-1:c0",
+          "run_id": "run-1",
+          "index": 0,
+          "dropped": [
+            0
+          ],
+          "kept": 1,
+          "rationale": "context limit",
+          "at": "2026-12-20T15:35:18.561118Z"
+        }
+      ]
+    }
+  ]
+}

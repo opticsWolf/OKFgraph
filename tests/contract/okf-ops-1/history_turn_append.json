@@ -1,0 +1,42 @@
+{
+  "op": "history_turn_append",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {
+        "run_id": "run-1",
+        "index": 0,
+        "role": "user",
+        "text": "refactor the parser"
+      },
+      "data": {
+        "id": "run-1:0",
+        "run_id": "run-1",
+        "index": 0
+      }
+    },
+    {
+      "scenario": "v0.20",
+      "params": {
+        "run_id": "run-1",
+        "index": 1,
+        "role": "assistant",
+        "text": "split the lexer",
+        "tools": [
+          "read",
+          "edit"
+        ],
+        "files": [
+          "src/parser.rs",
+          "src/lexer.rs"
+        ]
+      },
+      "data": {
+        "id": "run-1:1",
+        "run_id": "run-1",
+        "index": 1
+      }
+    }
+  ]
+}

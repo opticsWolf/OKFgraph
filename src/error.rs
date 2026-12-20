@@ -58,6 +58,14 @@ pub const STATE_CODES: &[&str] = &[
     "AUTH_REQUIRED",
     // 0.18: a request whose `Host` is not loopback (OKF-7), HTTP 421.
     "HOST_REFUSED",
+    // 0.20: session ops (schema v12). A transcript or plan write whose
+    // `expected_seq` / `expected_revision` is stale; `fields.current` has
+    // the value to re-read against.
+    "REVISION_CONFLICT",
+    "UNKNOWN_CONVERSATION",
+    "UNKNOWN_ENTRY",
+    "UNKNOWN_BLOB",
+    "UNKNOWN_RUN",
     "INTERNAL",
 ];
 
@@ -113,7 +121,14 @@ pub enum ErrorCategory {
 pub fn category_of(code: &str) -> Option<ErrorCategory> {
     use ErrorCategory::*;
     Some(match code {
-        "UNKNOWN_CONCEPT" | "UNKNOWN_ASSET" | "FILE_NOT_FOUND" | "NOT_RECOVERABLE" => NotFound,
+        "UNKNOWN_CONCEPT"
+        | "UNKNOWN_ASSET"
+        | "FILE_NOT_FOUND"
+        | "NOT_RECOVERABLE"
+        | "UNKNOWN_CONVERSATION"
+        | "UNKNOWN_ENTRY"
+        | "UNKNOWN_BLOB"
+        | "UNKNOWN_RUN" => NotFound,
         "BAD_VALUE" | "MISSING_PARAM" | "CONFIG_INVALID" => InvalidParams,
         "DIM_MISMATCH"
         | "MODEL_PIN_MISMATCH"
@@ -133,7 +148,8 @@ pub fn category_of(code: &str) -> Option<ErrorCategory> {
         | "DETACH_REFUSED"
         | "PURGE_REFUSED_ABSENT_ROOT"
         | "AUTH_REQUIRED"
-        | "HOST_REFUSED" => Refused,
+        | "HOST_REFUSED"
+        | "REVISION_CONFLICT" => Refused,
         "CONVERSION_FAILED" => Io,
         "DOCTOR_FINDINGS" | "LINT_ERRORS" | "DIFF_DIFFERENT" => Outcome,
         "INTERNAL" => Internal,

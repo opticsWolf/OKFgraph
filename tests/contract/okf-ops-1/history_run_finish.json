@@ -1,0 +1,27 @@
+{
+  "op": "history_run_finish",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {
+        "run_id": "run-1",
+        "status": "done",
+        "summary": "lexer split"
+      },
+      "data": {
+        "run_id": "run-1",
+        "agent": "coder",
+        "session": "conv-1",
+        "goal": "refactor the parser",
+        "status": "done",
+        "summary": "lexer split",
+        "owner": "proc-a",
+        "turns": 2,
+        "started_at": "2026-12-20T15:35:18.543464Z",
+        "updated_at": "2026-12-20T15:35:18.589496Z",
+        "finished_at": "2026-12-20T15:35:18.589496Z"
+      }
+    }
+  ]
+}

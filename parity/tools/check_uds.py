@@ -70,7 +70,7 @@ def main() -> int:
         client = OKFClient(url, timeout=10, token=token_for(db))
         health = client.health()
         assert health["pid"] == owner.pid, health
-        assert health["ops"] and len(health["ops"]) == 48, health
+        assert health["ops"] and len(health["ops"]) == 85, health
         concept = client.get_by_id("alpha")
         assert concept["id"] == "alpha", concept
         try:

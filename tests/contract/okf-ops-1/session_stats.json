@@ -1,0 +1,26 @@
+{
+  "op": "session_stats",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {},
+      "data": {
+        "schema_version": 12,
+        "counts": {
+          "Agent": 2,
+          "Conversation": 2,
+          "Blob": 2,
+          "Run": 2,
+          "Entry": 6,
+          "Head": 7,
+          "Plan": 6,
+          "Task": 7,
+          "TaskRevision": 6,
+          "Turn": 2,
+          "Compaction": 1
+        }
+      }
+    }
+  ]
+}

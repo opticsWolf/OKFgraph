@@ -1,0 +1,19 @@
+{
+  "op": "transcript_head",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {
+        "conv_id": "conv-1"
+      },
+      "data": {
+        "conv_id": "conv-1",
+        "leaf": "msg:conv-1:4",
+        "seq": 4,
+        "version": 4,
+        "valid_from": "2026-12-20T15:35:18.44257Z"
+      }
+    }
+  ]
+}

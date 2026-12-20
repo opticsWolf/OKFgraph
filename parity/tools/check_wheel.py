@@ -35,6 +35,17 @@ def main() -> int:
         "annotations_import", "annotations_enrich",
         "code_entities_upsert_embeddings", "code_entities_search",
         "code_entities_embedding_pins",
+        "transcript_create", "transcript_fork", "transcript_append",
+        "transcript_compact", "transcript_rewind", "transcript_redact",
+        "transcript_head", "transcript_entry", "transcript_path",
+        "transcript_context", "transcript_list", "blob_put", "blob_get",
+        "plan_start", "plan_get", "plan_revisions", "task_add", "task_update",
+        "task_complete", "task_rescope", "goal_revise", "task_claim",
+        "history_run_start", "history_turn_append", "history_run_finish",
+        "history_compact", "history_reap", "history_run", "history_runs",
+        "history_turns", "history_compactions", "history_touched",
+        "history_used", "history_recall", "session_stats", "session_export",
+        "session_import",
     )
     print("op_names:", len(names), names[:3])
     assert callable(_native.run_cli) and callable(_native.run_mcp)
@@ -69,7 +80,7 @@ def main() -> int:
     okf_mcp = scripts / ("okf-mcp.exe" if os.name == "nt" else "okf-mcp")
     assert okf.is_file() and okf_mcp.is_file(), (okf, okf_mcp)
     version = subprocess.check_output([str(okf), "--version"], text=True)
-    assert "0.19.0" in version, version
+    assert "0.20.0" in version, version
     help_text = subprocess.check_output([str(okf_mcp), "--help"], text=True)
     assert "OKFgraph MCP server" in help_text, help_text
 

@@ -1,0 +1,17 @@
+{
+  "op": "transcript_redact",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {
+        "id": "msg:conv-1:4"
+      },
+      "data": {
+        "id": "msg:conv-1:4",
+        "redacted": true,
+        "blob_deleted": false
+      }
+    }
+  ]
+}

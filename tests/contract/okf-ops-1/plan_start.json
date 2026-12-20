@@ -1,0 +1,88 @@
+{
+  "op": "plan_start",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {
+        "goal": "ship the parser refactor",
+        "acceptance": [
+          "tests pass"
+        ],
+        "actor": "lead",
+        "tasks": [
+          "split the lexer",
+          {
+            "title": "port the tests",
+            "parent": "t1",
+            "note": "keep the fixtures"
+          }
+        ]
+      },
+      "data": {
+        "status": "applied",
+        "plan": {
+          "plan_id": "default",
+          "revision": 1,
+          "goal": {
+            "text": "ship the parser refactor",
+            "original_text": "ship the parser refactor",
+            "acceptance": [
+              "tests pass"
+            ],
+            "revised": false
+          },
+          "tasks": [
+            {
+              "id": "t1",
+              "title": "split the lexer",
+              "status": "pending",
+              "parent": null,
+              "order": 1,
+              "note": null,
+              "origin": "initial",
+              "added_by": "lead",
+              "claimed_by": null,
+              "claim_run": null,
+              "done_by": null,
+              "created_at": "2026-12-20T15:35:18.49726Z",
+              "updated_at": "2026-12-20T15:35:18.49726Z"
+            },
+            {
+              "id": "t2",
+              "title": "port the tests",
+              "status": "pending",
+              "parent": "t1",
+              "order": 2,
+              "note": "keep the fixtures",
+              "origin": "initial",
+              "added_by": "lead",
+              "claimed_by": null,
+              "claim_run": null,
+              "done_by": null,
+              "created_at": "2026-12-20T15:35:18.49726Z",
+              "updated_at": "2026-12-20T15:35:18.49726Z"
+            }
+          ],
+          "created_at": "2026-12-20T15:35:18.49726Z",
+          "updated_at": "2026-12-20T15:35:18.49726Z"
+        },
+        "revision": {
+          "revision": 1,
+          "at": "2026-12-20T15:35:18.49726Z",
+          "actor": "lead",
+          "op": "plan_start",
+          "args": {
+            "goal": "ship the parser refactor",
+            "acceptance": [
+              "tests pass"
+            ],
+            "tasks": 2
+          },
+          "rationale": null,
+          "deviation": null
+        }
+      }
+    }
+  ]
+}

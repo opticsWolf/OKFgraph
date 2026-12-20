@@ -1,0 +1,73 @@
+{
+  "op": "transcript_context",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {
+        "conv_id": "conv-1"
+      },
+      "data": {
+        "conv_id": "conv-1",
+        "head": {
+          "conv_id": "conv-1",
+          "leaf": "cmp:conv-1:5",
+          "seq": 5,
+          "version": 5,
+          "valid_from": "2026-12-20T15:35:18.457913Z"
+        },
+        "compaction": {
+          "id": "cmp:conv-1:5",
+          "conv_id": "conv-1",
+          "seq": 5,
+          "kind": "compaction",
+          "parent": "msg:conv-1:4",
+          "at": "2026-12-20T15:35:18.453805Z",
+          "summary": "user asked for a parser refactor",
+          "first_kept": "msg:conv-1:3",
+          "replaces": [
+            "msg:conv-1:1",
+            "msg:conv-1:2"
+          ],
+          "meta": {
+            "tokens_before": 1200
+          }
+        },
+        "entries": [
+          {
+            "id": "msg:conv-1:3",
+            "conv_id": "conv-1",
+            "seq": 3,
+            "kind": "message",
+            "parent": "msg:conv-1:2",
+            "at": "2026-12-20T15:35:18.432125Z",
+            "message": {
+              "role": "tool",
+              "tool_call_id": "call-1",
+              "content": "fn parse() {}"
+            },
+            "run_id": "run-1",
+            "files": [
+              "src/parser.rs"
+            ],
+            "content_blob": "9b050dcd54a7abe426d8acef5b3a3ced86eb563fe2d2b532b95cfb257eec270b",
+            "content_size": 13,
+            "preview": "fn parse() {}"
+          },
+          {
+            "id": "msg:conv-1:4",
+            "conv_id": "conv-1",
+            "seq": 4,
+            "kind": "message",
+            "parent": "msg:conv-1:3",
+            "at": "2026-12-20T15:35:18.440765Z",
+            "message": {
+              "role": "assistant",
+              "content": "done"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

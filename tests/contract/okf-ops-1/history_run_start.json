@@ -1,0 +1,49 @@
+{
+  "op": "history_run_start",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {
+        "run_id": "run-1",
+        "agent": "coder",
+        "session": "conv-1",
+        "goal": "refactor the parser",
+        "owner": "proc-a"
+      },
+      "data": {
+        "run_id": "run-1",
+        "agent": "coder",
+        "session": "conv-1",
+        "goal": "refactor the parser",
+        "status": "running",
+        "summary": null,
+        "owner": "proc-a",
+        "turns": 0,
+        "started_at": "2026-12-20T15:35:18.543464Z",
+        "updated_at": "2026-12-20T15:35:18.543464Z",
+        "finished_at": null
+      }
+    },
+    {
+      "scenario": "v0.20",
+      "params": {
+        "run_id": "run-2",
+        "owner": "proc-b"
+      },
+      "data": {
+        "run_id": "run-2",
+        "agent": null,
+        "session": null,
+        "goal": "",
+        "status": "running",
+        "summary": null,
+        "owner": "proc-b",
+        "turns": 0,
+        "started_at": "2026-12-20T15:35:18.584312Z",
+        "updated_at": "2026-12-20T15:35:18.584312Z",
+        "finished_at": null
+      }
+    }
+  ]
+}

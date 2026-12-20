@@ -1,0 +1,91 @@
+{
+  "op": "task_add",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {
+        "title": "update docs",
+        "actor": "lead",
+        "expected_revision": 1
+      },
+      "data": {
+        "status": "applied",
+        "plan": {
+          "plan_id": "default",
+          "revision": 2,
+          "goal": {
+            "text": "ship the parser refactor",
+            "original_text": "ship the parser refactor",
+            "acceptance": [
+              "tests pass"
+            ],
+            "revised": false
+          },
+          "tasks": [
+            {
+              "id": "t1",
+              "title": "split the lexer",
+              "status": "pending",
+              "parent": null,
+              "order": 1,
+              "note": null,
+              "origin": "initial",
+              "added_by": "lead",
+              "claimed_by": null,
+              "claim_run": null,
+              "done_by": null,
+              "created_at": "2026-12-20T15:35:18.49726Z",
+              "updated_at": "2026-12-20T15:35:18.49726Z"
+            },
+            {
+              "id": "t2",
+              "title": "port the tests",
+              "status": "pending",
+              "parent": "t1",
+              "order": 2,
+              "note": "keep the fixtures",
+              "origin": "initial",
+              "added_by": "lead",
+              "claimed_by": null,
+              "claim_run": null,
+              "done_by": null,
+              "created_at": "2026-12-20T15:35:18.49726Z",
+              "updated_at": "2026-12-20T15:35:18.49726Z"
+            },
+            {
+              "id": "t3",
+              "title": "update docs",
+              "status": "pending",
+              "parent": null,
+              "order": 3,
+              "note": null,
+              "origin": "added",
+              "added_by": "lead",
+              "claimed_by": null,
+              "claim_run": null,
+              "done_by": null,
+              "created_at": "2026-12-20T15:35:18.50659Z",
+              "updated_at": "2026-12-20T15:35:18.50659Z"
+            }
+          ],
+          "created_at": "2026-12-20T15:35:18.49726Z",
+          "updated_at": "2026-12-20T15:35:18.50659Z"
+        },
+        "revision": {
+          "revision": 2,
+          "at": "2026-12-20T15:35:18.50659Z",
+          "actor": "lead",
+          "op": "task_add",
+          "args": {
+            "task_id": "t3",
+            "title": "update docs",
+            "parent": ""
+          },
+          "rationale": null,
+          "deviation": null
+        }
+      }
+    }
+  ]
+}

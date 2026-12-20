@@ -379,14 +379,14 @@ fn doctor_reports_schema_v11_and_migration_provenance() -> Result<()> {
     let info = report["report"]["info"].as_array().unwrap();
     assert!(
         info.iter().any(|row| row["rule"] == "schema"
-            && row["message"].as_str().unwrap_or("").contains("schema v11")
+            && row["message"].as_str().unwrap_or("").contains("schema v12")
             && row["message"]
                 .as_str()
                 .unwrap_or("")
                 .contains("migrated from v10")),
         "doctor info missing migration line: {info:?}"
     );
-    assert_eq!(report["report"]["schema"]["version"], 11);
+    assert_eq!(report["report"]["schema"]["version"], 12);
     assert_eq!(report["report"]["schema"]["migrated_from"], "10");
     assert!(report["report"]["schema"]["migrated_at"].as_str().is_some());
     Ok(())

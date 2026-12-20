@@ -1,0 +1,105 @@
+{
+  "op": "goal_revise",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {
+        "text": "ship the parser refactor and its tests",
+        "actor": "lead",
+        "rationale": "tests are part of it",
+        "expected_revision": 6
+      },
+      "data": {
+        "status": "applied",
+        "plan": {
+          "plan_id": "default",
+          "revision": 7,
+          "goal": {
+            "text": "ship the parser refactor and its tests",
+            "original_text": "ship the parser refactor",
+            "acceptance": [
+              "tests pass"
+            ],
+            "revised": true
+          },
+          "tasks": [
+            {
+              "id": "t1",
+              "title": "split the lexer",
+              "status": "done",
+              "parent": null,
+              "order": 1,
+              "note": "lexer split started",
+              "origin": "initial",
+              "added_by": "lead",
+              "claimed_by": null,
+              "claim_run": null,
+              "done_by": "coder",
+              "created_at": "2026-12-20T15:35:47.530141Z",
+              "updated_at": "2026-12-20T15:35:47.560552Z"
+            },
+            {
+              "id": "t2",
+              "title": "port the tests",
+              "status": "pending",
+              "parent": "t1",
+              "order": 2,
+              "note": "keep the fixtures",
+              "origin": "initial",
+              "added_by": "lead",
+              "claimed_by": null,
+              "claim_run": null,
+              "done_by": null,
+              "created_at": "2026-12-20T15:35:47.530141Z",
+              "updated_at": "2026-12-20T15:35:47.530141Z"
+            },
+            {
+              "id": "t3",
+              "title": "update docs",
+              "status": "dropped",
+              "parent": null,
+              "order": 3,
+              "note": null,
+              "origin": "added",
+              "added_by": "lead",
+              "claimed_by": null,
+              "claim_run": null,
+              "done_by": null,
+              "created_at": "2026-12-20T15:35:47.539097Z",
+              "updated_at": "2026-12-20T15:35:47.566985Z"
+            }
+          ],
+          "created_at": "2026-12-20T15:35:47.530141Z",
+          "updated_at": "2026-12-20T15:35:47.573438Z"
+        },
+        "revision": {
+          "revision": 7,
+          "at": "2026-12-20T15:35:47.573438Z",
+          "actor": "lead",
+          "op": "goal_revise",
+          "args": {
+            "text": "ship the parser refactor and its tests",
+            "acceptance": null
+          },
+          "rationale": "tests are part of it",
+          "deviation": {
+            "kind": "revise_goal",
+            "from": {
+              "text": "ship the parser refactor",
+              "acceptance": [
+                "tests pass"
+              ]
+            },
+            "to": {
+              "text": "ship the parser refactor and its tests",
+              "acceptance": [
+                "tests pass"
+              ]
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "op": "transcript_create",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {
+        "conv_id": "conv-1",
+        "title": "parser work",
+        "agent": "coder"
+      },
+      "data": {
+        "conv_id": "conv-1",
+        "head": {
+          "conv_id": "conv-1",
+          "leaf": null,
+          "seq": 0,
+          "version": 1,
+          "valid_from": "2026-12-20T15:35:18.413186Z"
+        }
+      }
+    }
+  ]
+}

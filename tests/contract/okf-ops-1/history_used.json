@@ -1,0 +1,14 @@
+{
+  "op": "history_used",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {},
+      "data": [
+        "edit",
+        "read"
+      ]
+    }
+  ]
+}

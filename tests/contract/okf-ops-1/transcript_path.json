@@ -1,0 +1,70 @@
+{
+  "op": "transcript_path",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {
+        "conv_id": "conv-1",
+        "limit": 3
+      },
+      "data": {
+        "conv_id": "conv-1",
+        "head": {
+          "conv_id": "conv-1",
+          "leaf": "bsum:conv-1:6",
+          "seq": 6,
+          "version": 6,
+          "valid_from": "2026-12-20T15:35:18.474193Z"
+        },
+        "total": 3,
+        "entries": [
+          {
+            "id": "msg:conv-1:1",
+            "conv_id": "conv-1",
+            "seq": 1,
+            "kind": "message",
+            "parent": null,
+            "at": "2026-12-20T15:35:18.418816Z",
+            "message": {
+              "role": "user",
+              "content": "refactor the parser"
+            }
+          },
+          {
+            "id": "msg:conv-1:2",
+            "conv_id": "conv-1",
+            "seq": 2,
+            "kind": "message",
+            "parent": "msg:conv-1:1",
+            "at": "2026-12-20T15:35:18.427619Z",
+            "message": {
+              "role": "assistant",
+              "content": "reading it",
+              "tool_calls": [
+                {
+                  "id": "call-1",
+                  "name": "read"
+                }
+              ]
+            },
+            "run_id": "run-1",
+            "files": [
+              "src/parser.rs"
+            ]
+          },
+          {
+            "id": "bsum:conv-1:6",
+            "conv_id": "conv-1",
+            "seq": 6,
+            "kind": "branch_summary",
+            "parent": "msg:conv-1:2",
+            "at": "2026-12-20T15:35:18.472532Z",
+            "summary": "abandoned the first approach",
+            "from_leaf": "cmp:conv-1:5"
+          }
+        ]
+      }
+    }
+  ]
+}

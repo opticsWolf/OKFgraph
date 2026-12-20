@@ -20,8 +20,8 @@ def main() -> int:
     ap.add_argument("--db", required=True)
     args = ap.parse_args()
 
-    assert okfgraph.version().startswith("0.19.")
-    assert len(OPS) == 48
+    assert okfgraph.version().startswith("0.20.")
+    assert len(OPS) == 85
     assert len(SETTINGS) == 52
     assert DEFAULT_MODEL_ID == "google/embeddinggemma-2"
     assert callable(OKFClient) and callable(discover) and callable(serve_file_for)
@@ -33,7 +33,7 @@ def main() -> int:
     assert {"stale_days", "fix", "strict", "cache_dir"} <= set(doctor_params)
 
     # Settings/open contract: unknown or invalid kwargs are typed refusals,
-    # and a fresh path creates a v11 graph without a separate `okf init`.
+    # and a fresh path creates a v12 graph without a separate `okf init`.
     for kwargs in ({"bogus_setting": 1}, {"embedding_dim": 8}):
         try:
             OKFRouter(db_path=str(Path(args.db)), **kwargs)

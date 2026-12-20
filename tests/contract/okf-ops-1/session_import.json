@@ -1,0 +1,57 @@
+{
+  "op": "session_import",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {
+        "document": {
+          "format": "okfgraph.session.v1",
+          "exported_at": "2026-12-20T15:35:18.608252Z",
+          "schema_version": 12,
+          "tables": {
+            "Conversation": [
+              {
+                "conv_id": "conv-2",
+                "title": "alternative",
+                "agent": "coder",
+                "created_at": "2026-12-20T15:35:18.483909Z",
+                "created_us": 1797780918483909,
+                "parent_conv": "conv-1",
+                "fork_point": "msg:conv-1:2",
+                "retired": false
+              }
+            ],
+            "Head": [
+              {
+                "key": "conv-2",
+                "conv_id": "conv-2",
+                "leaf": "msg:conv-1:2",
+                "seq": 0,
+                "version": 1,
+                "valid_from": 1797780918483909,
+                "valid_to": 9223372036854775807
+              }
+            ]
+          }
+        }
+      },
+      "data": {
+        "format": "okfgraph.session.v1",
+        "imported": {
+          "Agent": 0,
+          "Conversation": 1,
+          "Blob": 0,
+          "Run": 0,
+          "Entry": 0,
+          "Head": 1,
+          "Plan": 0,
+          "Task": 0,
+          "TaskRevision": 0,
+          "Turn": 0,
+          "Compaction": 0
+        }
+      }
+    }
+  ]
+}

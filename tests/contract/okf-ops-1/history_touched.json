@@ -1,0 +1,16 @@
+{
+  "op": "history_touched",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {
+        "run_id": "run-1"
+      },
+      "data": [
+        "src/lexer.rs",
+        "src/parser.rs"
+      ]
+    }
+  ]
+}

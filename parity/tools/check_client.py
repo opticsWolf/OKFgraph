@@ -66,7 +66,7 @@ def main() -> int:
         client = OKFClient(url, token=token)
         health = client.health()
         assert health["pid"] == proc.pid, health
-        assert len(health["ops"]) == 48
+        assert len(health["ops"]) == 85
         assert discover(db) == url
         assert connect(db).get_by_id("alpha")["id"] == "alpha"
         concept = client.get_by_id("alpha")
@@ -79,7 +79,7 @@ def main() -> int:
             assert err.code == "UNKNOWN_CONCEPT", err.code
         else:
             raise SystemExit("unknown concept did not raise")
-        assert len(OPS) == 48
+        assert len(OPS) == 85
 
         # The Rust CLI must borrow the live owner instead of opening the DB.
         cli = subprocess.run(

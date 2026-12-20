@@ -394,3 +394,160 @@ class OKFRouter:
 
     def code_entities_embedding_pins(self, repo: str) -> Dict[str, Any]:
         return self.call("code_entities_embedding_pins", {"repo": repo})
+
+    # ------------------------------------------------------------------
+    # session data (0.20, schema v12): transcript, blobs, plan, history
+    # Optional params are keyword arguments; None is left out.
+
+    def _session(self, op: str, required: Dict[str, Any], optional: Dict[str, Any]) -> Any:
+        params = dict(required)
+        params.update({k: v for k, v in optional.items() if v is not None})
+        return self.call(op, params)
+
+    def transcript_create(self, **params: Any) -> Any:
+        """The `transcript_create` op (see docs/quickref.md)."""
+        return self._session("transcript_create", {}, params)
+
+    def transcript_fork(self, conv_id: Any, **params: Any) -> Any:
+        """The `transcript_fork` op (see docs/quickref.md)."""
+        return self._session("transcript_fork", {"conv_id": conv_id}, params)
+
+    def transcript_append(self, conv_id: Any, **params: Any) -> Any:
+        """The `transcript_append` op (see docs/quickref.md)."""
+        return self._session("transcript_append", {"conv_id": conv_id}, params)
+
+    def transcript_compact(self, conv_id: Any, summary: Any, first_kept: Any, **params: Any) -> Any:
+        """The `transcript_compact` op (see docs/quickref.md)."""
+        return self._session("transcript_compact", {"conv_id": conv_id, "summary": summary, "first_kept": first_kept}, params)
+
+    def transcript_rewind(self, conv_id: Any, **params: Any) -> Any:
+        """The `transcript_rewind` op (see docs/quickref.md)."""
+        return self._session("transcript_rewind", {"conv_id": conv_id}, params)
+
+    def transcript_redact(self, id: Any, **params: Any) -> Any:
+        """The `transcript_redact` op (see docs/quickref.md)."""
+        return self._session("transcript_redact", {"id": id}, params)
+
+    def transcript_head(self, conv_id: Any, **params: Any) -> Any:
+        """The `transcript_head` op (see docs/quickref.md)."""
+        return self._session("transcript_head", {"conv_id": conv_id}, params)
+
+    def transcript_entry(self, id: Any, **params: Any) -> Any:
+        """The `transcript_entry` op (see docs/quickref.md)."""
+        return self._session("transcript_entry", {"id": id}, params)
+
+    def transcript_path(self, conv_id: Any, **params: Any) -> Any:
+        """The `transcript_path` op (see docs/quickref.md)."""
+        return self._session("transcript_path", {"conv_id": conv_id}, params)
+
+    def transcript_context(self, conv_id: Any, **params: Any) -> Any:
+        """The `transcript_context` op (see docs/quickref.md)."""
+        return self._session("transcript_context", {"conv_id": conv_id}, params)
+
+    def transcript_list(self, **params: Any) -> Any:
+        """The `transcript_list` op (see docs/quickref.md)."""
+        return self._session("transcript_list", {}, params)
+
+    def blob_put(self, data: Any, **params: Any) -> Any:
+        """The `blob_put` op (see docs/quickref.md)."""
+        return self._session("blob_put", {"data": data}, params)
+
+    def blob_get(self, hash: Any, **params: Any) -> Any:
+        """The `blob_get` op (see docs/quickref.md)."""
+        return self._session("blob_get", {"hash": hash}, params)
+
+    def plan_start(self, goal: Any, actor: Any, **params: Any) -> Any:
+        """The `plan_start` op (see docs/quickref.md)."""
+        return self._session("plan_start", {"goal": goal, "actor": actor}, params)
+
+    def plan_get(self, **params: Any) -> Any:
+        """The `plan_get` op (see docs/quickref.md)."""
+        return self._session("plan_get", {}, params)
+
+    def plan_revisions(self, **params: Any) -> Any:
+        """The `plan_revisions` op (see docs/quickref.md)."""
+        return self._session("plan_revisions", {}, params)
+
+    def task_add(self, title: Any, actor: Any, **params: Any) -> Any:
+        """The `task_add` op (see docs/quickref.md)."""
+        return self._session("task_add", {"title": title, "actor": actor}, params)
+
+    def task_update(self, task_id: Any, actor: Any, **params: Any) -> Any:
+        """The `task_update` op (see docs/quickref.md)."""
+        return self._session("task_update", {"task_id": task_id, "actor": actor}, params)
+
+    def task_complete(self, task_id: Any, actor: Any, rationale: Any, **params: Any) -> Any:
+        """The `task_complete` op (see docs/quickref.md)."""
+        return self._session("task_complete", {"task_id": task_id, "actor": actor, "rationale": rationale}, params)
+
+    def task_rescope(self, task_id: Any, actor: Any, rationale: Any, **params: Any) -> Any:
+        """The `task_rescope` op (see docs/quickref.md)."""
+        return self._session("task_rescope", {"task_id": task_id, "actor": actor, "rationale": rationale}, params)
+
+    def goal_revise(self, actor: Any, rationale: Any, **params: Any) -> Any:
+        """The `goal_revise` op (see docs/quickref.md)."""
+        return self._session("goal_revise", {"actor": actor, "rationale": rationale}, params)
+
+    def task_claim(self, task_id: Any, actor: Any, **params: Any) -> Any:
+        """The `task_claim` op (see docs/quickref.md)."""
+        return self._session("task_claim", {"task_id": task_id, "actor": actor}, params)
+
+    def history_run_start(self, run_id: Any, **params: Any) -> Any:
+        """The `history_run_start` op (see docs/quickref.md)."""
+        return self._session("history_run_start", {"run_id": run_id}, params)
+
+    def history_turn_append(self, run_id: Any, index: Any, role: Any, **params: Any) -> Any:
+        """The `history_turn_append` op (see docs/quickref.md)."""
+        return self._session("history_turn_append", {"run_id": run_id, "index": index, "role": role}, params)
+
+    def history_run_finish(self, run_id: Any, status: Any, **params: Any) -> Any:
+        """The `history_run_finish` op (see docs/quickref.md)."""
+        return self._session("history_run_finish", {"run_id": run_id, "status": status}, params)
+
+    def history_compact(self, run_id: Any, dropped: Any, rationale: Any, **params: Any) -> Any:
+        """The `history_compact` op (see docs/quickref.md)."""
+        return self._session("history_compact", {"run_id": run_id, "dropped": dropped, "rationale": rationale}, params)
+
+    def history_reap(self, owner: Any, **params: Any) -> Any:
+        """The `history_reap` op (see docs/quickref.md)."""
+        return self._session("history_reap", {"owner": owner}, params)
+
+    def history_run(self, run_id: Any, **params: Any) -> Any:
+        """The `history_run` op (see docs/quickref.md)."""
+        return self._session("history_run", {"run_id": run_id}, params)
+
+    def history_runs(self, **params: Any) -> Any:
+        """The `history_runs` op (see docs/quickref.md)."""
+        return self._session("history_runs", {}, params)
+
+    def history_turns(self, run_id: Any, **params: Any) -> Any:
+        """The `history_turns` op (see docs/quickref.md)."""
+        return self._session("history_turns", {"run_id": run_id}, params)
+
+    def history_compactions(self, run_id: Any, **params: Any) -> Any:
+        """The `history_compactions` op (see docs/quickref.md)."""
+        return self._session("history_compactions", {"run_id": run_id}, params)
+
+    def history_touched(self, **params: Any) -> Any:
+        """The `history_touched` op (see docs/quickref.md)."""
+        return self._session("history_touched", {}, params)
+
+    def history_used(self, **params: Any) -> Any:
+        """The `history_used` op (see docs/quickref.md)."""
+        return self._session("history_used", {}, params)
+
+    def history_recall(self, query: Any, **params: Any) -> Any:
+        """The `history_recall` op (see docs/quickref.md)."""
+        return self._session("history_recall", {"query": query}, params)
+
+    def session_stats(self, **params: Any) -> Any:
+        """The `session_stats` op (see docs/quickref.md)."""
+        return self._session("session_stats", {}, params)
+
+    def session_export(self, **params: Any) -> Any:
+        """The `session_export` op (see docs/quickref.md)."""
+        return self._session("session_export", {}, params)
+
+    def session_import(self, document: Any, **params: Any) -> Any:
+        """The `session_import` op (see docs/quickref.md)."""
+        return self._session("session_import", {"document": document}, params)

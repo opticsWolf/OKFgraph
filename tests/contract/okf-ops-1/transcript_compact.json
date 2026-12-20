@@ -1,0 +1,32 @@
+{
+  "op": "transcript_compact",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {
+        "conv_id": "conv-1",
+        "summary": "user asked for a parser refactor",
+        "first_kept": "msg:conv-1:3",
+        "meta": {
+          "tokens_before": 1200
+        }
+      },
+      "data": {
+        "conv_id": "conv-1",
+        "id": "cmp:conv-1:5",
+        "replaced": [
+          "msg:conv-1:1",
+          "msg:conv-1:2"
+        ],
+        "head": {
+          "conv_id": "conv-1",
+          "leaf": "cmp:conv-1:5",
+          "seq": 5,
+          "version": 5,
+          "valid_from": "2026-12-20T15:35:18.457913Z"
+        }
+      }
+    }
+  ]
+}

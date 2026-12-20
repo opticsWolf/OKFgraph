@@ -1,0 +1,89 @@
+{
+  "op": "task_complete",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {
+        "task_id": "t1",
+        "actor": "coder",
+        "rationale": "lexer split merged"
+      },
+      "data": {
+        "status": "applied",
+        "plan": {
+          "plan_id": "default",
+          "revision": 5,
+          "goal": {
+            "text": "ship the parser refactor",
+            "original_text": "ship the parser refactor",
+            "acceptance": [
+              "tests pass"
+            ],
+            "revised": false
+          },
+          "tasks": [
+            {
+              "id": "t1",
+              "title": "split the lexer",
+              "status": "done",
+              "parent": null,
+              "order": 1,
+              "note": "lexer split started",
+              "origin": "initial",
+              "added_by": "lead",
+              "claimed_by": null,
+              "claim_run": null,
+              "done_by": "coder",
+              "created_at": "2026-12-20T15:35:18.49726Z",
+              "updated_at": "2026-12-20T15:35:18.528003Z"
+            },
+            {
+              "id": "t2",
+              "title": "port the tests",
+              "status": "pending",
+              "parent": "t1",
+              "order": 2,
+              "note": "keep the fixtures",
+              "origin": "initial",
+              "added_by": "lead",
+              "claimed_by": null,
+              "claim_run": null,
+              "done_by": null,
+              "created_at": "2026-12-20T15:35:18.49726Z",
+              "updated_at": "2026-12-20T15:35:18.49726Z"
+            },
+            {
+              "id": "t3",
+              "title": "update docs",
+              "status": "pending",
+              "parent": null,
+              "order": 3,
+              "note": null,
+              "origin": "added",
+              "added_by": "lead",
+              "claimed_by": null,
+              "claim_run": null,
+              "done_by": null,
+              "created_at": "2026-12-20T15:35:18.50659Z",
+              "updated_at": "2026-12-20T15:35:18.50659Z"
+            }
+          ],
+          "created_at": "2026-12-20T15:35:18.49726Z",
+          "updated_at": "2026-12-20T15:35:18.528003Z"
+        },
+        "revision": {
+          "revision": 5,
+          "at": "2026-12-20T15:35:18.528003Z",
+          "actor": "coder",
+          "op": "task_complete",
+          "args": {
+            "task_id": "t1"
+          },
+          "rationale": "lexer split merged",
+          "deviation": null
+        }
+      }
+    }
+  ]
+}

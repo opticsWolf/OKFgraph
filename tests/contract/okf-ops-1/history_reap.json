@@ -1,0 +1,19 @@
+{
+  "op": "history_reap",
+  "contract": "okf-ops/1",
+  "examples": [
+    {
+      "scenario": "v0.20",
+      "params": {
+        "owner": "proc-b"
+      },
+      "data": {
+        "owner": "proc-b",
+        "interrupted": [
+          "run-2"
+        ],
+        "released": []
+      }
+    }
+  ]
+}

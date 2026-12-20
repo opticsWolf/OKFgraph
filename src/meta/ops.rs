@@ -354,11 +354,12 @@ mod tests {
     #[test]
     fn the_catalog_lists_each_op_once() {
         let catalog = op_catalog();
-        assert_eq!(catalog.len(), 50);
+        // 85 public ops in `OP_NAMES`, plus the CLI/parity verbs `lint` and `produce`.
+        assert_eq!(catalog.len(), 87);
         let mut names: Vec<_> = catalog.iter().map(|o| o.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 50);
+        assert_eq!(names.len(), 87);
         assert_eq!(catalog[0].name, "search");
         let reembed = catalog.iter().find(|o| o.name == "reembed").unwrap();
         assert_eq!((reembed.kind, reembed.job), (OpKind::Write, true));

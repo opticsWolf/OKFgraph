@@ -6,6 +6,13 @@ commit history, newest first.
 
 ## [Unreleased]
 
+### Pins
+
+- `mordant =0.12.0` — was `=0.11.0`. Includes the `MarkdownChunker` fix for
+  top-level nodes left out of source order (opticsWolf/mordant#1): the former
+  crashing body now produces its real Heading and Table blocks with valid
+  offsets. The chunker panic guard stays as a defensive fallback.
+
 ## [0.19.0] — 2026-12-19
 
 Schema **v11** adds the provenance chain, CodeRadar-parity annotations and

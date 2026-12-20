@@ -39,10 +39,10 @@ pub fn word_count(text: &str) -> usize {
 /// in cold paths/tests. It must match the oracle's counter for exact offsets.
 ///
 /// mordant 0.11.0's chunker panics on some bodies (`byte range starts at 2 but
-/// ends at 0`: a node whose end precedes its start, opticsWolf/mordant#1), which
-/// used to abort the import of the document carrying them. The call is caught,
-/// and a body mordant cannot chunk is stored as one paragraph over the same
-/// offsets, so the tiling and size-cap contracts still hold.
+/// ends at 0`: a node whose end precedes its start, opticsWolf/mordant#1),
+/// which used to abort the import of the document carrying them. mordant 0.12
+/// fixed that bug; the call stays caught so a future chunker panic degrades to
+/// one paragraph over the same offsets instead of aborting the import.
 pub fn split_into_chunks(
     body: &str,
     document_id: &str,
@@ -95,7 +95,8 @@ pub fn split_into_chunks(
 /// parser, which shares the node ranges the chunker walks. The panic hook still
 /// prints the panic to stderr — `set_hook` is process-global and would race
 /// every other thread in a server — so the warning below is what names the
-/// document.
+/// document. The fallback remains after mordant 0.12 fixed opticsWolf/mordant#1
+/// as a guard for any other chunker panic.
 fn mordant_blocks(body: &str, document_id: &str) -> Option<Vec<mordant::chunker::Chunk>> {
     catch_unwind(AssertUnwindSafe(|| {
         MarkdownChunker::new(body.to_string()).get_all_chunks()
@@ -928,44 +929,42 @@ mod tests {
         );
     }
 
-    /// mordant 0.11.0's chunker panics on this body (`byte range starts at 2 but
-    /// ends at 0`, opticsWolf/mordant#1), which used to take the whole import of
-    /// a document carrying it. The body becomes one paragraph chunk instead, and
-    /// the size cap still splits that chunk into exact-tiling continuations.
+    /// mordant 0.11.0's chunker panicked on this body (`byte range starts at 2
+    /// but ends at 0`, opticsWolf/mordant#1), which used to take the whole
+    /// import of a document carrying it. mordant 0.12.0 fixes the chunker, so
+    /// the body now produces its real blocks with valid offsets; the size cap
+    /// still splits them into exact-tiling continuations.
     #[test]
-    fn a_chunker_panic_still_yields_a_tiled_paragraph_chunk() {
+    fn former_mordant_panic_body_chunks_normally() {
         let body = "/\n:\n-:\n- ";
         let chunks = split_into_chunks(body, "doc", 1000, word_count);
-        assert_eq!(chunks.len(), 1, "one block for the whole body");
-        let chunk = &chunks[0];
-        assert_eq!(chunk.block_type, "Paragraph");
-        assert_eq!(chunk.start_offset, 0);
-        assert_eq!(chunk.end_offset, body.trim_end().len() as i64);
-        assert_eq!(chunk.chunk_text, body.trim_end());
-        assert_eq!(chunk.chunk_index, 0);
-        assert_eq!(
-            reconstruct_document(&chunks).as_deref(),
-            Some(body.trim_end())
-        );
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].block_type, "Heading");
+        assert_eq!(chunks[0].chunk_text, "/");
+        assert_eq!((chunks[0].start_offset, chunks[0].end_offset), (0, 1));
+        assert_eq!(chunks[1].block_type, "Table");
+        assert_eq!(chunks[1].chunk_text, ":\n-:\n-");
+        assert_eq!((chunks[1].start_offset, chunks[1].end_offset), (2, 8));
+        assert_eq!(chunks[1].heading_context, "/");
+        for (index, chunk) in chunks.iter().enumerate() {
+            assert_eq!(chunk.chunk_index, index as i64);
+            assert_eq!(
+                chunk.chunk_text,
+                &body[chunk.start_offset as usize..chunk.end_offset as usize]
+            );
+        }
 
         let capped = split_into_chunks(body, "doc", 1, word_count);
-        assert!(capped.len() > 1, "the word cap still applies");
-        let mut previous_end = 0;
+        assert!(capped.len() >= chunks.len(), "the word cap still applies");
         for (index, piece) in capped.iter().enumerate() {
             assert_eq!(piece.chunk_index, index as i64);
-            assert_eq!(piece.start_offset, previous_end, "the pieces tile the body");
-            assert!(
-                piece.block_type == "Paragraph"
-                    || piece.block_type == format!("Paragraph{CONTINUATION_SUFFIX}"),
-                "{piece:?}"
-            );
+            assert!(piece.end_offset > piece.start_offset, "{piece:?}");
+            assert!(piece.end_offset <= body.len() as i64);
             assert_eq!(
                 piece.chunk_text,
                 &body[piece.start_offset as usize..piece.end_offset as usize]
             );
-            previous_end = piece.end_offset;
         }
-        assert_eq!(previous_end, body.trim_end().len() as i64);
     }
 
     #[test]

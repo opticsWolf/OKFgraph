@@ -129,7 +129,7 @@ Command and environment lookup: [`docs/quickref.md`](quickref.md).
 - [x] `lbug = "=0.23.1"` (prebuilt core `LBUG_VERSION=0.23.1`, storage 53)
 - [x] `embroider = "=0.17.1"` (`registry` for `meta`, `runtime` for `embed`)
 - [x] `bobine = "=0.13.0"` (separate `okfgraph-pdf` plugin)
-- [x] `mordant = "=0.11.0"` (explicit 0.16 engine set)
+- [x] `mordant = "=0.12.0"` (explicit 0.16 engine set)
 
 ## I. M6 security hardening (Stage C)
 

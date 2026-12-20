@@ -54,8 +54,8 @@ string for text and `null` for structured content. `blob_get` reads ranges:
 default 1 MiB, maximum 4 MiB, with an `eof` flag.
 
 **Plans.** `plan_start` begins at revision 1. Each mutation takes
-`expected_revision` and returns `outcome: "applied"` with the new revision,
-or `outcome: "conflict"` with a reason: `stale_revision`, `task_closed`,
+`expected_revision` and returns `status: "applied"` with the new revision,
+or `status: "conflict"` with `conflict.reason`: `stale_revision`, `task_closed`,
 `claimed` or `plan_exists`. Conflicts are data, not errors, so an agent can
 re-read and retry without exception handling. `task_rescope` and
 `goal_revise` record deviations (`drop_task`, `rescope_task`, `revise_goal`,

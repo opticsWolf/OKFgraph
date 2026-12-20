@@ -51,7 +51,7 @@ Existing v11 (and v10) graphs migrate in place on the first writable open;
 - Bitemporal reads: transcript heads, plans and tasks are versioned rows, so
   `as_of` reads return the state at a past instant.
 - Plan conflicts (`stale_revision`, `task_closed`, `claimed`, `plan_exists`)
-  come back as data with `outcome: "conflict"`; `task_claim` has exactly one
+  come back as data with `status: "conflict"`; `task_claim` has exactly one
   winner under concurrent claims.
 
 ### Changed

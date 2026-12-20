@@ -565,7 +565,7 @@ Write/ingest (17, plus 7 provenance/annotation/code-entity writes in 0.19 and 20
 | `annotations_create(repo, kind, about, body)` / `annotations_revise(repo, id, body)` / `annotations_retire(repo, id)` / `annotations_import(repo, document, on_conflict?)` | Linted annotation/comment writes, revisions, retirement and validate-before-write v1 import (`skip` or `replace`) |
 | `code_entities_upsert_embeddings(repo, model, preprocess_version, items, precision?)` | Deduplicated, dimension/key/pin-checked `CodeEntity` vector upsert |
 | `blob_put` / `transcript_create` / `transcript_fork` / `transcript_append` / `transcript_compact` / `transcript_rewind` / `transcript_redact` | Session blob and transcript writes; a stale `expected_seq` refuses with `REVISION_CONFLICT` |
-| `plan_start` / `task_add` / `task_update` / `task_complete` / `task_rescope` / `goal_revise` / `task_claim` | Revisioned plan writes; conflicts return `outcome: "conflict"` as data; `task_claim` has one winner |
+| `plan_start` / `task_add` / `task_update` / `task_complete` / `task_rescope` / `goal_revise` / `task_claim` | Revisioned plan writes; conflicts return `status: "conflict"` as data; `task_claim` has one winner |
 | `history_run_start` / `history_turn_append` / `history_run_finish` / `history_compact` / `history_reap` / `session_import` | Run history writes, crash reaping, and validate-before-write session import into an empty session store |
 
 ---

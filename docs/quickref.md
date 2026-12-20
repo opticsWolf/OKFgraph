@@ -141,7 +141,7 @@ Python facade method (`okf.transcript_append(conv_id, role=..., content=...)`).
   (default 1 MiB, max 4 MiB) and reports `eof`.
 - **Plans** are revisioned. Mutations take `expected_revision`; a stale
   revision, a closed task, a held claim or an existing plan comes back as data
-  (`outcome: "conflict"`, `reason: stale_revision | task_closed | claimed |
+  (`status: "conflict"` with `conflict.reason: stale_revision | task_closed | claimed |
   plan_exists`), not as an error. `task_claim` has one winner under
   concurrency; `release: true` gives the claim back.
 - **History** records runs and turns; `history_recall` is full-text over

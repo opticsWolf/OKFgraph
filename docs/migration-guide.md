@@ -17,7 +17,7 @@ See [`docs/README.md`](README.md) for the documentation map and
 - **New error codes.** `REVISION_CONFLICT`, `UNKNOWN_CONVERSATION`,
   `UNKNOWN_ENTRY`, `UNKNOWN_BLOB` and `UNKNOWN_RUN`. Clients with an exhaustive
   match on codes need the new arms; unknown codes still normalize to
-  `INTERNAL`. Plan conflicts are data (`outcome: "conflict"`), not errors.
+  `INTERNAL`. Plan conflicts are data (`status: "conflict"`), not errors.
 - **Periodic checkpoints.** Session writes trigger a Ladybug `CHECKPOINT`
   every 1,000 writes, so an owner doing heavy session traffic sees an
   occasional 150–250 ms write instead of a multi-second stall.

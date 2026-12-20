@@ -1,4 +1,4 @@
-# OKFgraph 0.19.0
+# OKFgraph 0.20.0
 
 [![PyPI](https://img.shields.io/badge/pypi-okfgraph-blue)](https://pypi.org/project/okfgraph/)
 [![crates.io](https://img.shields.io/crates/v/okfgraph.svg)](https://crates.io/crates/okfgraph)
@@ -35,6 +35,14 @@ a llama.cpp host by the GGUF file it serves. `okf serve` also binds loopback
 only and refuses a non-loopback `Host` unless you pass `--allow-remote`. See
 [`docs/release-notes-0.18.0.md`](docs/release-notes-0.18.0.md).
 
+0.20.0 adds schema v12 agent session state: append-only transcripts with
+forks, compactions and content blobs; revisioned plans whose conflicts come
+back as data and whose task claims have one winner; and run history with
+full-text recall and crash reaping. That is 37 new ops (85 router ops total),
+each with a Python facade method. Existing v11 graphs migrate automatically on
+the first writable open. See
+[`docs/release-notes-0.20.0.md`](docs/release-notes-0.20.0.md).
+
 0.19.0 adds the schema v11 provenance, annotation and code-entity vector
 surface: the `provenance_*`, `annotations_*` and `code_entities_*` ops (48
 router ops total), a BLAKE3-chained `EditEvent` ledger with canonical
@@ -69,11 +77,11 @@ inside the wheel. What isn't needed isn't installed.
 
 | Category | Features |
 |---|---|
-| **Core** | Rust core in `src/`; 48 router ops shared by the Python facade, CLI, HTTP and MCP; transactional imports; one writer per database |
+| **Core** | Rust core in `src/`; 85 router ops shared by the Python facade, CLI, HTTP and MCP; transactional imports; one writer per database |
 | **Embeddings** | `google/embeddinggemma-2` (default), Jina v5 text-nano, and the gemma vision pairing through `embroider`; device `cpu`/`cuda`, precision `auto`/`fp32`/`fp16`/`int8`; model, precision and vector space pinned per graph, never mixed |
 | **Search** | Hybrid RRF fusion (vector + FTS) at concept and chunk granularity; `rank=none\|hub\|ppr\|cross`; PPR is lexical-seeded and model-free; chunk collapse, expansion, token budgets, filters |
 | **Read** | Body / chunks / rebuilt document / graph context, with optional token budgets (`max_tokens`) |
-| **Storage** | LadybugDB 0.23 (`lbug =0.23.1`, core 0.23.1, pinned): graph + vector + FTS in one file; schema v11 (`CodeEntity`, `Commit`, `EditEvent`, `Annotation`) |
+| **Storage** | LadybugDB 0.23 (`lbug =0.23.1`, core 0.23.1, pinned): graph + vector + FTS in one file; schema v12 (session tables `Conversation`, `Entry`, `Head`, `Blob`, `Plan`, `Task`, `TaskRevision`, `Agent`, `Run`, `Turn`, `Compaction` on top of the v11 `CodeEntity`, `Commit`, `EditEvent`, `Annotation` tables) |
 | **Links** | Path links (`](doc.md)`) and `[[wikilinks]]` resolved by `uid` → `aliases` → `title` → filename stem; ambiguity never resolves; broken links tracked and repairable |
 | **Import** | Single files, bundles (delta-aware: only changed files re-embed, `--prune-missing` drops deleted concepts), PDF/Office, raw thoughts, BibTeX; mordant lint on the way in; `okf produce` builds bundles from SQLite |
 | **PDF** | Bundled native converter (`bobine`): PDF, DOCX/XLSX/PPTX and legacy Office; routing `auto\|surgical\|always\|never`; one warm converter per batch |
@@ -81,7 +89,7 @@ inside the wheel. What isn't needed isn't installed.
 | **Doctor** | `okf doctor`: 0–100 health score, safe `--fix` that never touches `reviewed: true`, `--strict` CI gate, cache/stale/lock probes |
 | **Export** | OKF round-trip with See Also / Cited By enrichment and index files, or `--flavor obsidian` (`[[Title]]` wikilinks, no index files, edge-lossless re-import) |
 | **Images** | Caption-based (`mode=text`) or image-content (`mode=optional`/`omni`) with content-hash dedup and the `okf-asset://` protocol; standalone `ingest kind="image"` (single file or directory) and image-aware `reembed --images strict\|reembed\|demote`; unsafe asset ids are refused |
-| **Surfaces** | Python (`OKFRouter`, `OKFClient`), 30-command `okf` CLI (29 from 0.15 plus `settings`), 11 MCP tools over stdio or `/mcp`, and one `okf serve` owner over TCP or POSIX UDS serving all 48 router ops |
+| **Surfaces** | Python (`OKFRouter`, `OKFClient`), 30-command `okf` CLI (29 from 0.15 plus `settings`), 11 MCP tools over stdio or `/mcp`, and one `okf serve` owner over TCP or POSIX UDS serving all 85 router ops |
 | **Jobs** | In-memory HTTP job lane; `reembed`, `import_files`, `import_bundle`, `sync`, `produce`, `reindex` and `export_bundle` run as jobs, one at a time, with progress over `GET /jobs/<id>/events` (SSE) and cooperative cancel |
 
 ---
@@ -190,8 +198,8 @@ with embroider's, in either direction. The known families are `embeddinggemma-2`
 ### Rust crate
 
 ```toml
-okfgraph = "0.19"                                   # everything, as the wheel
-okfgraph = { version = "0.19", default-features = false, features = ["client"] }
+okfgraph = "0.20"                                   # everything, as the wheel
+okfgraph = { version = "0.20", default-features = false, features = ["client"] }
 ```
 
 The defaults (`store`, `producer-sqlite`, `embed`, `external`, `vision`) build
@@ -217,7 +225,7 @@ one build serves CPU, CUDA and DirectML. These builds expect **ONNX Runtime
 
 ```bash
 okf --version --json    # {version, contract, features, ort, lbug}
-okf --version           # okf 0.19.0, unchanged
+okf --version           # okf 0.20.0, unchanged
 ```
 
 `contract` is the op contract (`okf-ops/1`), `features` is the same list
@@ -476,11 +484,12 @@ targets another harness and `--skill NAME` (repeatable) picks some.
 
 ```
 src/                     Rust core (all business logic)
-  store/                 v11 Ladybug schema, migration, one owned connection, write lock
+  store/                 v12 Ladybug schema, migration, one owned connection, write lock
   embed/                 native and external embed/rerank/vision lanes
   search/                hybrid RRF/PPR, filters, expansion, budget
   ingest/                import, delta, links, export, doctor, images
-  ops/                   the public 48-op router
+  session/               transcripts, plans, run history, session export/import
+  ops/                   the public 85-op router
   cli/, server/, mcp/    feature-gated adapters (also native binaries)
   util/                  paths, hashing, SSRF, extension checks, crash reports
 bindings/python/         PyO3 adapter, no business logic
@@ -522,7 +531,7 @@ The facade delegates every op to the native core. Failures raise
 carry the report on `err.data`. A passed param the chosen path ignores is
 refused with `BAD_VALUE` naming it.
 
-Read-oriented (13, plus 11 provenance/annotation/code-entity reads in 0.19):
+Read-oriented (13, plus 11 provenance/annotation/code-entity reads in 0.19 and 17 session reads in 0.20):
 
 | Op | Description |
 |---|---|
@@ -537,8 +546,10 @@ Read-oriented (13, plus 11 provenance/annotation/code-entity reads in 0.19):
 | `provenance_verify_chain(repo)` / `provenance_edit_history(repo, ...)` / `provenance_agent_blame(repo, canonical_id)` | Verify the BLAKE3 `EditEvent` chain, list history, or read latest per-file blame |
 | `annotations_on(repo, about)` / `annotations_comments_on(repo, about)` / `annotations_open_items(repo, scope?)` / `annotations_versions(repo, id)` / `annotations_export(repo)` / `annotations_enrich(repo, canonical_ids)` | Live annotations/comments, open task items, revision history, v1 export and batched enrichment (`annotations`, `comments`, `open_items`, `recent_edits`) |
 | `code_entities_search(repo, vector, k?)` / `code_entities_embedding_pins(repo)` | HNSW search over repo-scoped `CodeEntity` vectors and its consumer-set pins |
+| `blob_get` / `transcript_head` / `transcript_entry` / `transcript_path` / `transcript_context` / `transcript_list` | Session blobs and append-only transcripts; `as_of` reads past heads, `transcript_context` returns the model-facing window |
+| `plan_get` / `plan_revisions` / `history_run` / `history_runs` / `history_turns` / `history_compactions` / `history_touched` / `history_used` / `history_recall` / `session_stats` / `session_export` | Revisioned plans, run history with full-text recall, and whole-session stats/export (`okfgraph.session.v1`) |
 
-Write/ingest (17, plus 7 provenance/annotation/code-entity writes in 0.19):
+Write/ingest (17, plus 7 provenance/annotation/code-entity writes in 0.19 and 20 session writes in 0.20):
 
 | Op | Description |
 |---|---|
@@ -553,18 +564,23 @@ Write/ingest (17, plus 7 provenance/annotation/code-entity writes in 0.19):
 | `provenance_record_edit(repo, events, head?)` / `provenance_record_commit(repo, sha, ...)` | Append atomic `EditEvent` batches (lazy HEAD closure included) or close live events at a commit |
 | `annotations_create(repo, kind, about, body)` / `annotations_revise(repo, id, body)` / `annotations_retire(repo, id)` / `annotations_import(repo, document, on_conflict?)` | Linted annotation/comment writes, revisions, retirement and validate-before-write v1 import (`skip` or `replace`) |
 | `code_entities_upsert_embeddings(repo, model, preprocess_version, items, precision?)` | Deduplicated, dimension/key/pin-checked `CodeEntity` vector upsert |
+| `blob_put` / `transcript_create` / `transcript_fork` / `transcript_append` / `transcript_compact` / `transcript_rewind` / `transcript_redact` | Session blob and transcript writes; a stale `expected_seq` refuses with `REVISION_CONFLICT` |
+| `plan_start` / `task_add` / `task_update` / `task_complete` / `task_rescope` / `goal_revise` / `task_claim` | Revisioned plan writes; conflicts return `outcome: "conflict"` as data; `task_claim` has one winner |
+| `history_run_start` / `history_turn_append` / `history_run_finish` / `history_compact` / `history_reap` / `session_import` | Run history writes, crash reaping, and validate-before-write session import into an empty session store |
 
 ---
 
 ## Compatibility and migration
 
-- v10 databases migrate to schema v11 automatically on the first writable
-  open (`okf serve`, CLI/MCP owner or `Store::open_writable`). The migration
-  is idempotent, records `provenance.migrated_from`/`migrated_at` for
-  `okf doctor`, and leaves earlier data intact.
-- A read-only open of an unmigrated v10 database refuses with
+- v11 databases migrate to schema v12 automatically on the first writable
+  open (`okf serve`, CLI/MCP owner or `Store::open_writable`); a v10 graph
+  runs both migrations in one open. The migrations are idempotent, leave
+  earlier data intact, and record the source schema and time in `MetaText`
+  (`provenance.migrated_from`/`migrated_at` for v10 → v11, which `okf doctor`
+  reports; `session.migrated_from`/`migrated_at` for v11 → v12).
+- A read-only open of an unmigrated v10 or v11 database refuses with
   `CONFIG_INVALID` and a remedy naming `okf serve`; run the writable owner once
-  to migrate. Older or schema-less databases and newer-than-v11 databases are
+  to migrate. Older or schema-less databases and newer-than-v12 databases are
   refused.
 - `code_entities_embedding_pins` reports the consumer-set model, preprocess
   version, dimension and precision of each repo's shared `CodeEntity` vector

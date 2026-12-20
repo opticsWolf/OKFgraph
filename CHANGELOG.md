@@ -13,6 +13,56 @@ commit history, newest first.
   crashing body now produces its real Heading and Table blocks with valid
   offsets. The chunker panic guard stays as a defensive fallback.
 
+## [0.20.0] — 2026-12-20
+
+Schema **v12** adds agent session state: transcripts, plans and run history.
+Existing v11 (and v10) graphs migrate in place on the first writable open;
+`okf-ops/1` grows additively from 48 to 85 ops.
+
+### Added
+
+- **Schema v12 (`SCHEMA_VERSION = 12`)**: node tables `Conversation`, `Entry`,
+  `Head`, `Blob`, `Plan`, `Task`, `TaskRevision`, `Agent`, `Run`, `Turn` and
+  `Compaction`; relationship tables `PARENT`, `IN_CONV`, `FORKED_FROM`,
+  `REPLACES`, `HAS_BLOB`, `IN_RUN`, `BY_AGENT` and `COMPACTS`; FTS indexes
+  `entry_fts`, `turn_fts` and `run_fts`, created with the schema.
+- **Idempotent v11 -> v12 migration** (`migrate_v11_to_v12`), under the
+  `<db>.lock` file lock; a v10 graph runs both migrations in one open.
+  Read-only opens of v11 refuse naming `okf serve`.
+- **37 session ops** (85 router ops total; Python `OPS`, facade methods and
+  typed contract fixtures cover them):
+  - blobs: `blob_put`, `blob_get` (BLAKE3-addressed, base64, range reads);
+  - transcript: `transcript_create`, `transcript_fork`, `transcript_append`,
+    `transcript_compact`, `transcript_rewind`, `transcript_redact`,
+    `transcript_head`, `transcript_entry`, `transcript_path`,
+    `transcript_context`, `transcript_list`;
+  - plan: `plan_start`, `task_add`, `task_update`, `task_complete`,
+    `task_rescope`, `goal_revise`, `task_claim`, `plan_get`,
+    `plan_revisions`;
+  - history: `history_run_start`, `history_turn_append`,
+    `history_run_finish`, `history_compact`, `history_run`, `history_runs`,
+    `history_turns`, `history_compactions`, `history_touched`,
+    `history_used`, `history_recall`, `history_reap`;
+  - whole session: `session_stats`, `session_export`, `session_import`
+    (`okfgraph.session.v1`).
+- **Error codes** `REVISION_CONFLICT` (Refused) and `UNKNOWN_CONVERSATION`,
+  `UNKNOWN_ENTRY`, `UNKNOWN_BLOB`, `UNKNOWN_RUN` (NotFound), mirrored in
+  Python `errors.py`.
+- Bitemporal reads: transcript heads, plans and tasks are versioned rows, so
+  `as_of` reads return the state at a past instant.
+- Plan conflicts (`stale_revision`, `task_closed`, `claimed`, `plan_exists`)
+  come back as data with `outcome: "conflict"`; `task_claim` has exactly one
+  winner under concurrent claims.
+
+### Changed
+
+- Session writes run a Ladybug `CHECKPOINT` every 1,000 writes. Without it,
+  rows updated on every append (the transcript head) build up versions:
+  append latency grew linearly and the automatic checkpoint stalled for
+  about 6 s. Measured through the Router over 10,000 appends: p50 3.7 ms,
+  p95 4.2 ms, p99 5.2 ms, max 239 ms (the checkpoint itself).
+- `Store::fts_hits` delegates to a table/index-generic `fts_hits_by`.
+
 ## [0.19.0] — 2026-12-19
 
 Schema **v11** adds the provenance chain, CodeRadar-parity annotations and

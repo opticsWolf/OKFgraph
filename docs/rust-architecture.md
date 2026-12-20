@@ -1,4 +1,4 @@
-# Rust architecture (0.19.0)
+# Rust architecture (0.20.0)
 
 This is the architecture of the shipped implementation. The older
 `docs/architecture.md` is retained as historical Python 0.15 design evidence.
@@ -99,7 +99,13 @@ features and the op catalog, and `OkfClient::connect` refuses another major
 (`CONTRACT_MISMATCH`). The recorded fixtures in `tests/contract/okf-ops-1/`
 cannot change without a new major (`scripts/check_contract_fixtures.py`).
 
-The 0.19.0 catalog has **48 router ops**: the original 30 plus 18 additive
+The 0.20.0 catalog has **85 router ops**. 0.20 added 37 session ops (module
+`session`: `blob`, `transcript`, `plan`, `history`, `export`) over the schema
+v12 tables; they write through `session::write`, which wraps
+`Store::with_write_tx` and runs a Ladybug `CHECKPOINT` every 1,000 session
+writes, because updated rows (the transcript head) otherwise accumulate
+versions and slow every later write. Before that, 0.19 had **48 ops**: the
+original 30 plus 18 additive
 `okf-ops/1` ops — five provenance (`provenance_record_commit`,
 `provenance_record_edit`, `provenance_verify_chain`,
 `provenance_edit_history`, `provenance_agent_blame`), ten annotation
@@ -109,14 +115,15 @@ The 0.19.0 catalog has **48 router ops**: the original 30 plus 18 additive
 `annotations_enrich`), and three code-entity vector ops
 (`code_entities_upsert_embeddings`, `code_entities_search`,
 `code_entities_embedding_pins`). `OP_NAMES`, `READ_OPS` and `WRITE_OPS` carry
-the split; Python `okfgraph.client.OPS` lists the same 48 names and the
+the split; Python `okfgraph.client.OPS` lists the same 85 names and the
 facade delegates each one without adding Python-side logic.
 
 `client::OkfClient` also exposes the owner-facing surface added in 0.18: `connect`
 finds the owner and its token, `with_token` pins one by hand, `job_events`
 returns a `JobEvents` whose `next` yields one event, and `take_lease`,
 `renew_lease`, `release_lease` and `shutdown` cover the owner's lifetime.
-The 18 new ops use the same typed `Op` path and HTTP `/ops/<op>` route.
+The 0.19 and 0.20 additions use the same typed `Op` path and HTTP
+`/ops/<op>` route.
 
 ## Vector spaces and pins
 
@@ -185,26 +192,33 @@ still refuses a missing file. The graph width comes from the stored schema
 
 ## Data model
 
-Schema v11 (`SCHEMA_VERSION = 11`) is the supported schema. There are 17 node
-tables and 9 relationship tables. The 0.19 additions are the node tables
-`CodeEntity`, `Commit`, `EditEvent` and `Annotation`; the relationship tables
-`TRIGGERED` (`Concept` → `EditEvent`), `TARGETS` (`EditEvent` → `CodeEntity`),
-`SUPERSEDES`, `ANCHORED_IN` and `ABOUT` (`Annotation` → `CodeEntity`); and the
-`code_entity_embedding` HNSW index on `CodeEntity.embedding` (cosine, same
-parameters as the `Concept` index). `Meta.embedding_dim` is never written by
-`okf init`; the width is adopted from the schema `FLOAT[N]`.
+Schema v12 (`SCHEMA_VERSION = 12`) is the supported schema. There are 28 node
+tables and 17 relationship tables. The 0.20 additions are the eleven session
+node tables (`Conversation`, `Entry`, `Head`, `Blob`, `Plan`, `Task`,
+`TaskRevision`, `Agent`, `Run`, `Turn`, `Compaction`), the eight relationship
+tables `PARENT`, `IN_CONV`, `FORKED_FROM`, `REPLACES`, `HAS_BLOB`, `IN_RUN`,
+`BY_AGENT` and `COMPACTS`, and the FTS indexes `entry_fts`, `turn_fts` and
+`run_fts` over entry text, turn text and run goals. The 0.19 additions are the
+node tables `CodeEntity`, `Commit`, `EditEvent` and `Annotation`; the
+relationship tables `TRIGGERED` (`Concept` → `EditEvent`), `TARGETS`
+(`EditEvent` → `CodeEntity`), `SUPERSEDES`, `ANCHORED_IN` and `ABOUT`
+(`Annotation` → `CodeEntity`); and the `code_entity_embedding` HNSW index on
+`CodeEntity.embedding` (cosine, same parameters as the `Concept` index).
+`Meta.embedding_dim` is never written by `okf init`; the width is adopted from
+the schema `FLOAT[N]`.
 
-Writable owners migrate a v10 graph idempotently before validation: additive
-`IF NOT EXISTS` DDL, index creation, and then the `Meta.schema_version` bump
-with `provenance.migrated_from` / `provenance.migrated_at` text in `MetaText`.
-Ladybug rejects `CREATE_VECTOR_INDEX` inside an explicit transaction, so the
-additive DDL and index creation auto-commit first and only the version bump
-and provenance record run in the transaction, under the `<db>.lock` file
-lock. An interrupted migration re-runs cleanly and a repeated open is a
-no-op. A read-only `Store::open` on an unmigrated v10 graph refuses with
-`CONFIG_INVALID` and a remedy naming `okf serve`; run the writable owner once
-to migrate. Older/schema-less graphs and newer-than-v11 schemas remain
-refused, and `okf doctor` reports the schema version and migration state.
+Writable owners migrate a v11 graph idempotently before validation: additive
+`IF NOT EXISTS` DDL, FTS index creation, and then a transaction that bumps
+`Meta.schema_version` and records `session.migrated_from`/`migrated_at` in
+`MetaText`, under the `<db>.lock` file lock. A v10 graph runs `migrate_v10_to_v11`
+first, which creates the v11 vector index outside the transaction (Ladybug
+rejects `CREATE_VECTOR_INDEX` inside an explicit transaction) and records
+`provenance.migrated_from`/`migrated_at` with the version bump. An interrupted
+migration re-runs cleanly and a repeated open is a no-op. A read-only
+`Store::open` on an unmigrated v10 or v11 graph refuses with `CONFIG_INVALID`
+and a remedy naming `okf serve`; run the writable owner once to migrate.
+Older/schema-less graphs and newer-than-v12 schemas remain refused, and
+`okf doctor` reports the schema version and v10→v11 migration state.
 
 ### Provenance, annotations and canonical ids
 

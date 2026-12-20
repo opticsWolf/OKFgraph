@@ -1,4 +1,4 @@
-# Quick reference — OKFgraph 0.19.0
+# Quick reference — OKFgraph 0.20.0
 
 One-page reference for the Rust-backed release. For explanation, see
 [`docs/rust-architecture.md`](rust-architecture.md) and
@@ -29,8 +29,8 @@ storage (49 → 53, one way). Back up `graph.db` (and `graph.db.wal`) first.
 Rust crate:
 
 ```toml
-okfgraph = "0.19"                      # store, producer-sqlite, embed, external, vision
-okfgraph = { version = "0.19", default-features = false, features = ["client"] }
+okfgraph = "0.20"                      # store, producer-sqlite, embed, external, vision
+okfgraph = { version = "0.20", default-features = false, features = ["client"] }
 ```
 
 Features: `meta` (settings, model metadata, ops, contract), `client` (async
@@ -78,7 +78,7 @@ usage, `1` state/outcome error.
 `producer-sqlite` among them), `ort` is the ONNX Runtime release the build
 expects (`1.31.1`; the runtime is loaded dynamically) and `lbug` the ladybug
 crate version. `null` means the engine is not compiled in. Plain
-`okf --version` still prints `okf 0.19.0` on one line, and
+`okf --version` still prints `okf 0.20.0` on one line, and
 `okf --version --json` is the form a program parses.
 
 `okf ingest --kind pdf --pdf-path` takes one or more files, folders, or
@@ -100,7 +100,7 @@ index: `reembed` re-encodes vision rows with a paired vision lane (ingest
 its caption (ingest `mode=text`), and `strict` refuses a model change that
 would orphan vision rows, naming remedies in `images.options`.
 
-## Router ops (48)
+## Router ops (85)
 
 Read-oriented: `search`, `read`, `traverse`, `embed`, `doctor`, `pin_info`,
 `lanes`, `list_broken_links`, `list_deleted`, `list_images`, `get_image`,
@@ -108,14 +108,57 @@ Read-oriented: `search`, `read`, `traverse`, `embed`, `doctor`, `pin_info`,
 `provenance_edit_history`, `provenance_agent_blame`, `annotations_on`,
 `annotations_comments_on`, `annotations_open_items`, `annotations_versions`,
 `annotations_export`, `annotations_enrich`, `code_entities_search`,
-`code_entities_embedding_pins`.
+`code_entities_embedding_pins`, and the session reads listed below.
 
 Write/ingest: `ingest`, `export_bundle`, `export_concept`, `import_bundle`,
 `import_file`, `import_files`, `sync`, `update`, `supersede`, `delete`,
 `repair_links`, `recover_deleted`, `purge_deleted`, `detach`, `diff`,
 `reindex`, `reembed`, `provenance_record_commit`, `provenance_record_edit`,
 `annotations_create`, `annotations_revise`, `annotations_retire`,
-`annotations_import`, `code_entities_upsert_embeddings`.
+`annotations_import`, `code_entities_upsert_embeddings`, and the session
+writes listed below.
+
+### Session ops (0.20, schema v12)
+
+Agent session state: transcripts, plans and run history. Each op is also a
+Python facade method (`okf.transcript_append(conv_id, role=..., content=...)`).
+
+| Area | Reads | Writes |
+|---|---|---|
+| Blobs | `blob_get` | `blob_put` |
+| Transcript | `transcript_head`, `transcript_entry`, `transcript_path`, `transcript_context`, `transcript_list` | `transcript_create`, `transcript_fork`, `transcript_append`, `transcript_compact`, `transcript_rewind`, `transcript_redact` |
+| Plan | `plan_get`, `plan_revisions` | `plan_start`, `task_add`, `task_update`, `task_complete`, `task_rescope`, `goal_revise`, `task_claim` |
+| History | `history_run`, `history_runs`, `history_turns`, `history_compactions`, `history_touched`, `history_used`, `history_recall` | `history_run_start`, `history_turn_append`, `history_run_finish`, `history_compact`, `history_reap` |
+| Whole session | `session_stats`, `session_export` | `session_import` |
+
+- **Transcripts** are append-only. Entry ids are `msg:`, `cmp:` or
+  `bsum:<conv>:<seq>`. `transcript_append` creates the conversation on first
+  use; `expected_seq` refuses a stale append with `REVISION_CONFLICT`.
+  `transcript_context` returns the model-facing window (compactions replace
+  the entries they cover); `as_of` reads past heads.
+- **Blobs**: content over 4096 bytes, and any non-empty tool output, moves to
+  a BLAKE3-addressed blob (base64 on the wire). `blob_get` reads ranges
+  (default 1 MiB, max 4 MiB) and reports `eof`.
+- **Plans** are revisioned. Mutations take `expected_revision`; a stale
+  revision, a closed task, a held claim or an existing plan comes back as data
+  (`outcome: "conflict"`, `reason: stale_revision | task_closed | claimed |
+  plan_exists`), not as an error. `task_claim` has one winner under
+  concurrency; `release: true` gives the claim back.
+- **History** records runs and turns; `history_recall` is full-text over
+  turns and runs; `history_reap` marks runs whose owner died as
+  `interrupted` and releases their task claims.
+- **Export/import** use the `okfgraph.session.v1` document; import requires
+  an empty session store and validates before writing.
+- **Checkpoints**: the store runs a Ladybug `CHECKPOINT` every 1,000 session
+  writes. This keeps `transcript_append` under 5 ms p95; the checkpoint
+  itself takes about 150–250 ms.
+
+**Schema v12 (0.20).** Adds the session tables (`Conversation`, `Entry`,
+`Head`, `Blob`, `Plan`, `Task`, `TaskRevision`, `Agent`, `Run`, `Turn`,
+`Compaction`; edges `PARENT`, `IN_CONV`, `FORKED_FROM`, `REPLACES`,
+`HAS_BLOB`, `IN_RUN`, `BY_AGENT`, `COMPACTS`) plus FTS indexes over entry
+text, turn text and run goals. Writable owners migrate
+v11 in place on first open; read-only opens of v11 refuse naming `okf serve`.
 
 **Schema v11 (0.19).** Writable owners migrate v10 graphs in place on first
 open (recorded in `provenance.migrated_from`/`migrated_at`); a read-only open
@@ -289,7 +332,10 @@ Closed set shared with Python 0.15, plus the additions marked below:
   `AUTH_REQUIRED` (0.18: missing or wrong bearer token, 401),
   `HOST_REFUSED` (0.18: `Host` is not loopback, 421),
   `FEATURE_DISABLED` (0.17: the build left out a feature the op needs),
-  `CONTRACT_MISMATCH` (0.17: the database's owner speaks another op contract), `INTERNAL`
+  `CONTRACT_MISMATCH` (0.17: the database's owner speaks another op contract),
+  `REVISION_CONFLICT` (0.20: a transcript append with a stale `expected_seq`),
+  `UNKNOWN_CONVERSATION`, `UNKNOWN_ENTRY`, `UNKNOWN_BLOB`, `UNKNOWN_RUN`
+  (0.20: session lookups), `INTERNAL`
 - Outcome: `DOCTOR_FINDINGS`, `LINT_ERRORS`, `DIFF_DIFFERENT`
 
 Unknown codes normalize to `INTERNAL`. Empty Python `fields` are `null`.

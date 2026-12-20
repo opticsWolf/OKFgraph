@@ -1,7 +1,26 @@
-# Migration guide — Python 0.15 and 0.16 to 0.17.0, 0.17 to 0.18.0, and 0.18 to 0.19.0
+# Migration guide — Python 0.15 and 0.16 to 0.17.0, 0.17 to 0.18.0, 0.18 to 0.19.0, and 0.19 to 0.20.0
 
 See [`docs/README.md`](README.md) for the documentation map and
 [`quickref.md`](quickref.md) for the new command/op surface.
+
+## From 0.19 to 0.20
+
+- **Schema v12.** A writable open of a 0.19 graph migrates v11 to v12 in
+  place: it adds the session tables and their FTS indexes and touches no
+  existing data. Back up `graph.db` first. A v10 graph runs both migrations in
+  one open. Read-only opens of v11 are refused with an `okf serve` remedy, as
+  in 0.19.
+- **Ops grew from 48 to 85.** The 37 additive session ops (`blob_*`,
+  `transcript_*`, `plan_*`/`task_*`/`goal_revise`, `history_*`, `session_*`)
+  are in Python `OPS`, the facade, the typed contract and `/health`.
+  `CONTRACT` stays `okf-ops/1`; nothing existing changed shape.
+- **New error codes.** `REVISION_CONFLICT`, `UNKNOWN_CONVERSATION`,
+  `UNKNOWN_ENTRY`, `UNKNOWN_BLOB` and `UNKNOWN_RUN`. Clients with an exhaustive
+  match on codes need the new arms; unknown codes still normalize to
+  `INTERNAL`. Plan conflicts are data (`outcome: "conflict"`), not errors.
+- **Periodic checkpoints.** Session writes trigger a Ladybug `CHECKPOINT`
+  every 1,000 writes, so an owner doing heavy session traffic sees an
+  occasional 150–250 ms write instead of a multi-second stall.
 
 ## From 0.18 to 0.19
 

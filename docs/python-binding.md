@@ -1,4 +1,4 @@
-# Python binding guide (0.19.0)
+# Python binding guide (0.20.0)
 
 The Python package is a facade over the native Rust core. It deliberately
 supports only the documented public surface. For commands, ops and environment
@@ -24,8 +24,10 @@ from okfgraph import (
 
 Also available:
 
-- `okfgraph.client.OPS` (48 ops, including the 0.19 `provenance_*`,
-  `annotations_*` and `code_entities_*` ops), `OKFClient(url, timeout=600.0, token=None)`,
+- `okfgraph.client.OPS` (85 ops, including the 0.19 `provenance_*`,
+  `annotations_*` and `code_entities_*` ops and the 0.20 session ops:
+  `blob_*`, `transcript_*`, `plan_*`/`task_*`/`goal_revise`, `history_*`,
+  `session_*`, each also a router facade method), `OKFClient(url, timeout=600.0, token=None)`,
   `discover`, `serve_file_for`, `token_for(db_path)` and `connect(db_path)`
   (0.18: the owner's bearer token; `OKFClient` falls back to
   `$OKFGRAPH_TOKEN`)

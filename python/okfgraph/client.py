@@ -53,6 +53,10 @@ OPS = (
     "history_recall", "session_stats", "session_export", "session_import",
 )
 
+#: Session-mode control ops (0.21): accepted on a session owner beside the
+#: 37 session ops, not part of the 85 graph `OPS`.
+CONTROL_OPS = ("ping", "status")
+
 
 def serve_file_for(db_path: str | os.PathLike) -> Path:
     """The discovery file a running ``okf serve`` writes next to the db."""
@@ -213,7 +217,7 @@ class OKFClient:
         return self._unwrap(self._request("GET", "/health"))
 
     def call(self, op: str, **kwargs: Any) -> Any:
-        if op not in OPS:
+        if op not in OPS and op not in CONTROL_OPS:
             raise OKFError("BAD_VALUE", f"unknown op {op!r}", fields={"op": op})
         return self._unwrap(self._request("POST", f"/ops/{op}", kwargs))
 

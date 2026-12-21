@@ -105,6 +105,14 @@ name = "okf"
 path = "src/bin/okf.rs"
 required-features = ["cli", "server", "mcp"]
 
+# 0.21 (M1b): the lean session-only server. Built with `server` alone
+# (no embed, vision, external or producer-sqlite): `okf serve --mode session`
+# as its default and only mode, sharing the server core.
+[[bin]]
+name = "canette"
+path = "src/bin/canette.rs"
+required-features = ["server"]
+
 [[bin]]
 name = "okf-mcp"
 path = "src/bin/okf-mcp.rs"

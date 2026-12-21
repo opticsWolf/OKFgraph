@@ -205,6 +205,57 @@ pub const JOB_OPS: &[&str] = &[
 /// cancelled. The others can be cancelled only while queued.
 pub const COOPERATIVE_JOB_OPS: &[&str] = &["reembed", "import_files"];
 
+/// The 37 session ops (schema v12) served by `okf serve --mode session` and
+/// by `canette` (0.21, M1b). No model is loaded by any of them.
+pub const SESSION_OPS: &[&str] = &[
+    "transcript_create",
+    "transcript_fork",
+    "transcript_append",
+    "transcript_compact",
+    "transcript_rewind",
+    "transcript_redact",
+    "transcript_head",
+    "transcript_entry",
+    "transcript_path",
+    "transcript_context",
+    "transcript_list",
+    "blob_put",
+    "blob_get",
+    "plan_start",
+    "plan_get",
+    "plan_revisions",
+    "task_add",
+    "task_update",
+    "task_complete",
+    "task_rescope",
+    "goal_revise",
+    "task_claim",
+    "history_run_start",
+    "history_turn_append",
+    "history_run_finish",
+    "history_compact",
+    "history_reap",
+    "history_run",
+    "history_runs",
+    "history_turns",
+    "history_compactions",
+    "history_touched",
+    "history_used",
+    "history_recall",
+    "session_stats",
+    "session_export",
+    "session_import",
+];
+
+/// Control ops accepted beside the session ops in session mode. They are
+/// not graph ops and never appear in [`OP_NAMES`].
+pub const SESSION_CONTROL_OPS: &[&str] = &["ping", "status"];
+
+/// Whether `name` is one of the session ops or a session control op.
+pub fn is_session_op(name: &str) -> bool {
+    SESSION_OPS.contains(&name) || SESSION_CONTROL_OPS.contains(&name)
+}
+
 /// The op contract this build speaks. A client accepts a daemon with the
 /// same major (`okf-ops/<major>`); new ops and new optional fields are minor.
 pub const CONTRACT: &str = "okf-ops/1";
@@ -368,6 +419,21 @@ mod tests {
             json,
             serde_json::json!({"name": "search", "kind": "read", "job": false})
         );
+    }
+
+    #[test]
+    fn the_session_ops_are_37_known_router_ops() {
+        assert_eq!(SESSION_OPS.len(), 37);
+        assert_eq!(SESSION_CONTROL_OPS, &["ping", "status"]);
+        for name in SESSION_OPS {
+            assert!(OP_NAMES.contains(name), "{name} is not in OP_NAMES");
+        }
+        let mut unique: Vec<&str> = SESSION_OPS.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 37);
+        assert!(is_session_op("ping") && is_session_op("status"));
+        assert!(!is_session_op("search"));
     }
 
     #[test]

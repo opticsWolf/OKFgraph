@@ -463,6 +463,12 @@ fn command_specs() -> Vec<Spec> {
                     .value_name("SECONDS")
                     .value_parser(clap::value_parser!(u64))
                     .help("Exit after SECONDS with no lease, no running job and no request"),
+                Arg::new("mode")
+                    .long("mode")
+                    .value_name("MODE")
+                    .value_parser(["full", "session"])
+                    .default_value("full")
+                    .help("Serve every op (full) or only the 37 session ops plus ping and status (session; no model is loaded)"),
             ],
         ),
         (
@@ -640,6 +646,11 @@ fn execute(matches: &ArgMatches, json: bool, argv: &[OsString]) -> Result<(&'sta
                 .cloned()
                 .unwrap_or_else(|| "127.0.0.1:8765".into()),
         };
+        let mode = sub
+            .get_one::<String>("mode")
+            .map(String::as_str)
+            .and_then(crate::server::ServerMode::parse)
+            .unwrap_or(crate::server::ServerMode::Full);
         let options = crate::server::ServeOptions {
             listen,
             auth: !sub.get_flag("no_auth"),
@@ -647,6 +658,7 @@ fn execute(matches: &ArgMatches, json: bool, argv: &[OsString]) -> Result<(&'sta
             idle_exit: sub
                 .get_one::<u64>("idle_exit")
                 .map(|secs| Duration::from_secs(*secs)),
+            mode,
         };
         let discovery = crate::server::serve_with(&settings, &options)?;
         return Ok((

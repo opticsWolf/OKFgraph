@@ -16,7 +16,9 @@ pub use crate::client::token_file;
 
 use crate::error::{Envelope, OkfError, Result};
 use crate::meta::contract::JobProgress;
-use crate::meta::ops::{COOPERATIVE_JOB_OPS, WRITE_OPS};
+use crate::meta::ops::{
+    op_catalog, op_kind, OpInfo, COOPERATIVE_JOB_OPS, SESSION_CONTROL_OPS, SESSION_OPS, WRITE_OPS,
+};
 use crate::ops::{JobControl, Router, OP_NAMES};
 use crate::settings::Settings;
 use axum::body::Bytes;
@@ -38,9 +40,77 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Which ops an owner serves (0.21, M1b).
+///
+/// `Full` is every `okf-ops/1` op; `Session` is the 37 session ops plus the
+/// control ops `ping` and `status`. A session owner still answers `/leases`,
+/// `/admin/shutdown`, `/health` and the `<db>.lock` lifecycle exactly as a
+/// full owner does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServerMode {
+    Full,
+    Session,
+}
+
+impl ServerMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Session => "session",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "full" => Some(Self::Full),
+            "session" => Some(Self::Session),
+            _ => None,
+        }
+    }
+
+    /// Whether `op` is accepted on `/ops/<op>` and `/jobs/<op>` in this mode.
+    pub fn accepts(self, op: &str) -> bool {
+        match self {
+            Self::Full => OP_NAMES.contains(&op),
+            Self::Session => SESSION_OPS.contains(&op) || SESSION_CONTROL_OPS.contains(&op),
+        }
+    }
+
+    /// The op names `/ops` and `/health` announce.
+    pub fn ops(self) -> Vec<&'static str> {
+        match self {
+            Self::Full => OP_NAMES.to_vec(),
+            Self::Session => SESSION_OPS
+                .iter()
+                .chain(SESSION_CONTROL_OPS)
+                .copied()
+                .collect(),
+        }
+    }
+
+    /// The catalog `/health` announces: the full catalog in full mode, the
+    /// session subset plus the control ops in session mode.
+    pub fn catalog(self) -> Vec<OpInfo> {
+        match self {
+            Self::Full => op_catalog(),
+            Self::Session => SESSION_OPS
+                .iter()
+                .chain(SESSION_CONTROL_OPS)
+                .map(|name| OpInfo {
+                    name: (*name).to_string(),
+                    kind: op_kind(name).unwrap_or(crate::meta::ops::OpKind::Read),
+                    job: false,
+                })
+                .collect(),
+        }
+    }
+}
+
 struct AppState {
     router: Arc<Router>,
     settings: Settings,
+    mode: ServerMode,
     jobs: JobManager,
     /// One lock per owner: Ladybug connections are not concurrent. Python's
     /// `LockedRouter` serialises every op; HTTP jobs take the same lock.
@@ -627,11 +697,31 @@ fn unknown_op(op: &str) -> (StatusCode, Json<Value>) {
     envelope_json_status(op, Err(err), StatusCode::NOT_FOUND)
 }
 
+/// A known op this server's mode does not serve (0.21). Structured on the
+/// same `okf-ops/1` envelope, naming the mode.
+fn mode_refused(op: &str, mode: ServerMode) -> (StatusCode, Json<Value>) {
+    let err = OkfError::new(
+        "FEATURE_DISABLED",
+        format!(
+            "op '{op}' is not available in {} mode: this server serves the session ops only",
+            mode.as_str()
+        ),
+    )
+    .op(op)
+    .field("mode", json!(mode.as_str()))
+    .field("ops", json!(mode.ops()))
+    .remedy("use okf serve --mode full (the default) or connect to a full owner for graph ops");
+    envelope_json_status(op, Err(err), StatusCode::FORBIDDEN)
+}
+
 fn submit_result(
     state: &Arc<AppState>,
     op: &str,
     mut params: Map<String, Value>,
 ) -> (StatusCode, Json<Value>) {
+    if state.mode == ServerMode::Session {
+        return mode_refused(op, state.mode);
+    }
     // The transport-level switch is not an op argument stored on the record.
     params.remove("mode");
     match state.jobs.submit(
@@ -659,20 +749,20 @@ fn submit_result(
     }
 }
 
-async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
+fn health_data(state: &Arc<AppState>) -> Value {
     let db_path = std::path::absolute(&state.settings.db_path)
         .unwrap_or_else(|_| PathBuf::from(&state.settings.db_path));
-    let data = json!({
+    let mut data = json!({
         "db_path": db_path.to_string_lossy(),
         "created": state.router.db_created(),
         "pid": std::process::id(),
-        "ops": OP_NAMES,
+        "ops": state.mode.ops(),
         "lanes": state.router.lanes().unwrap_or(Value::Null),
         // OKF-3: what a client checks before it calls anything.
         "contract": crate::meta::ops::CONTRACT,
         "version": env!("CARGO_PKG_VERSION"),
         "features": crate::meta::ops::build_features(),
-        "op_catalog": crate::meta::ops::op_catalog(),
+        "op_catalog": state.mode.catalog(),
         // OKF-8: the graph's pin next to the engine's, per lane.
         "pins": state.router.pin_report().unwrap_or(Value::Null),
         // OKF-6/7: what a daemon manager checks before it stops anything.
@@ -681,7 +771,28 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "jobs": state.jobs.active_count(),
         "idle_exit": state.idle_exit.map(|d| d.as_secs_f64()),
     });
-    Json(serde_json::to_value(Envelope::success("health", data)).expect("envelope"))
+    // Full mode keeps the exact 0.20 record; session mode names itself.
+    if state.mode == ServerMode::Session {
+        if let Some(object) = data.as_object_mut() {
+            object.insert("mode".into(), json!(state.mode.as_str()));
+        }
+    }
+    data
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(serde_json::to_value(Envelope::success("health", health_data(&state))).expect("envelope"))
+}
+
+/// `POST /ops/ping` and `POST /ops/status` in session mode: the lightweight
+/// liveness and status control ops of the session subset.
+fn session_control_op(state: &Arc<AppState>, op: &str) -> (StatusCode, Json<Value>) {
+    let data = match op {
+        "ping" => json!({"pong": true, "mode": state.mode.as_str()}),
+        "status" => health_data(state),
+        _ => unreachable!("only ping and status are control ops"),
+    };
+    envelope_json(op, Ok(data))
 }
 
 #[cfg(feature = "mcp")]
@@ -689,8 +800,8 @@ async fn mcp_http(State(state): State<Arc<AppState>>, request: Request) -> Respo
     state.mcp.handle(request).await
 }
 
-async fn list_ops() -> Json<Value> {
-    Json(json!(OP_NAMES))
+async fn list_ops(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!(state.mode.ops()))
 }
 
 async fn list_jobs(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -724,6 +835,9 @@ async fn submit_job_op(
     body: Bytes,
 ) -> (StatusCode, Json<Value>) {
     let op = id;
+    if state.mode == ServerMode::Session {
+        return mode_refused(&op, state.mode);
+    }
     if !JOB_OPS.contains(&op.as_str()) {
         let err = OkfError::new("BAD_VALUE", format!("'{op}' cannot run as a job"))
             .op("jobs")
@@ -758,26 +872,31 @@ async fn submit_job_body(
             }
         }
     };
-    let op = match request.get("op").and_then(Value::as_str) {
-        Some(op) if JOB_OPS.contains(&op) => op.to_string(),
-        Some(op) if OP_NAMES.contains(&op) => {
-            let err = OkfError::new("BAD_VALUE", format!("'{op}' cannot run as a job"))
-                .op("jobs")
-                .field("job_ops", json!(JOB_OPS));
-            return envelope_json_status("job", Err(err), StatusCode::BAD_REQUEST);
-        }
-        Some(op) => {
-            let err = OkfError::new("BAD_VALUE", format!("unknown op '{op}'"))
-                .field("op", json!(op))
-                .field("ops", json!(OP_NAMES));
-            return envelope_json_status("job", Err(err), StatusCode::NOT_FOUND);
-        }
-        None => {
-            return envelope_json(
-                "job",
-                Err(OkfError::new("MISSING_PARAM", "job submission needs op")
-                    .field("op", Value::Null)),
-            )
+    let op = if state.mode == ServerMode::Session {
+        let op = request.get("op").and_then(Value::as_str).unwrap_or("job");
+        return mode_refused(op, state.mode);
+    } else {
+        match request.get("op").and_then(Value::as_str) {
+            Some(op) if JOB_OPS.contains(&op) => op.to_string(),
+            Some(op) if OP_NAMES.contains(&op) => {
+                let err = OkfError::new("BAD_VALUE", format!("'{op}' cannot run as a job"))
+                    .op("jobs")
+                    .field("job_ops", json!(JOB_OPS));
+                return envelope_json_status("job", Err(err), StatusCode::BAD_REQUEST);
+            }
+            Some(op) => {
+                let err = OkfError::new("BAD_VALUE", format!("unknown op '{op}'"))
+                    .field("op", json!(op))
+                    .field("ops", json!(OP_NAMES));
+                return envelope_json_status("job", Err(err), StatusCode::NOT_FOUND);
+            }
+            None => {
+                return envelope_json(
+                    "job",
+                    Err(OkfError::new("MISSING_PARAM", "job submission needs op")
+                        .field("op", Value::Null)),
+                )
+            }
         }
     };
     let mut params = request
@@ -824,7 +943,13 @@ async fn call_op(
     Path(op): Path<String>,
     body: Bytes,
 ) -> (StatusCode, Json<Value>) {
-    if !OP_NAMES.contains(&op.as_str()) {
+    if state.mode == ServerMode::Session && matches!(op.as_str(), "ping" | "status") {
+        return session_control_op(&state, &op);
+    }
+    if !state.mode.accepts(&op) {
+        if state.mode == ServerMode::Session {
+            return mode_refused(&op, state.mode);
+        }
         return unknown_op(&op);
     }
     let mut params = match parse_params(&body, &op) {
@@ -1071,7 +1196,16 @@ async fn guard(State(state): State<Arc<AppState>>, request: Request, next: Next)
 /// The app with no token and the loopback `Host` check, for embedding and
 /// tests. `okf serve` builds its own with a token.
 pub fn http_router(router: Arc<Router>, settings: Settings) -> AxumRouter {
-    build_app(router, settings, Access::default(), None).0
+    http_router_with_mode(router, settings, ServerMode::Full)
+}
+
+/// [`http_router`] with an explicit [`ServerMode`].
+pub fn http_router_with_mode(
+    router: Arc<Router>,
+    settings: Settings,
+    mode: ServerMode,
+) -> AxumRouter {
+    build_app(router, settings, Access::default(), None, mode).0
 }
 
 /// The axum app and its state, so shutdown can cancel jobs and the idle
@@ -1081,6 +1215,7 @@ fn build_app(
     settings: Settings,
     access: Access,
     idle_exit: Option<Duration>,
+    mode: ServerMode,
 ) -> (AxumRouter, Arc<AppState>) {
     let jobs = JobManager::default();
     let op_lock = Arc::new(Mutex::new(()));
@@ -1093,6 +1228,7 @@ fn build_app(
     let state = Arc::new(AppState {
         router,
         settings,
+        mode,
         jobs,
         op_lock,
         access,
@@ -1194,7 +1330,7 @@ fn discovery_record(url: &str, db_path: &str, token_file: Option<&std::path::Pat
     })
 }
 
-/// How `okf serve` runs (0.18: OKF-6 and OKF-7).
+/// How `okf serve` runs (0.18: OKF-6 and OKF-7; 0.21: mode).
 #[derive(Debug, Clone)]
 pub struct ServeOptions {
     /// `host:port` or `unix:///path`.
@@ -1205,6 +1341,9 @@ pub struct ServeOptions {
     pub allow_remote: bool,
     /// `--idle-exit`: exit once no lease, job or request was live this long.
     pub idle_exit: Option<Duration>,
+    /// `--mode full` (default) or `--mode session`. `canette` always uses
+    /// [`ServerMode::Session`].
+    pub mode: ServerMode,
 }
 
 impl Default for ServeOptions {
@@ -1214,6 +1353,7 @@ impl Default for ServeOptions {
             auth: true,
             allow_remote: false,
             idle_exit: None,
+            mode: ServerMode::Full,
         }
     }
 }
@@ -1513,7 +1653,13 @@ where
         allow_remote: options.allow_remote,
     };
     let auth = access.token.is_some();
-    let (app, state) = build_app(router, settings.clone(), access, options.idle_exit);
+    let (app, state) = build_app(
+        router,
+        settings.clone(),
+        access,
+        options.idle_exit,
+        options.mode,
+    );
     let discovery = discovery_file(&settings.db_path);
     let record = discovery_record(&url, &settings.db_path, auth.then_some(&*token_path));
     write_atomic(
@@ -2414,7 +2560,7 @@ mod tests {
     ) -> (String, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let (app, _) = build_app(router, settings, access, None);
+        let (app, _) = build_app(router, settings, access, None, ServerMode::Full);
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });

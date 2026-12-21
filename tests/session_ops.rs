@@ -898,3 +898,292 @@ fn append_latency_bench() {
     );
     assert!(q(0.95) < 5.0, "p95 {:.2} ms is over the 5 ms bar", q(0.95));
 }
+
+/// 0.21 (M1b): the same session surface against the lean `canette` binary,
+/// plus the session-mode refusals and lifecycle. Built only when the server
+/// feature (and the `canette` bin it requires) is on.
+#[cfg(feature = "server")]
+mod canette_acceptance {
+    use super::*;
+    use okfgraph::client::blocking::OpHttpClient;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    struct Canette {
+        child: Child,
+        url: String,
+    }
+
+    impl Canette {
+        fn client(&self) -> OpHttpClient {
+            OpHttpClient::new(&self.url).expect("client")
+        }
+    }
+
+    impl Drop for Canette {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn start(bin: &str, db: &Path, args: &[&str], extra: &[&str]) -> Canette {
+        let mut child = Command::new(bin)
+            .args(args)
+            .args(["--db-path", db.to_str().unwrap()])
+            .args(extra)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|err| panic!("spawn {bin}: {err}"));
+        let record = PathBuf::from(format!("{}.serve.json", db.to_string_lossy()));
+        let began = Instant::now();
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&record) {
+                if let Ok(value) = serde_json::from_str::<Json>(&text) {
+                    if value["pid"].as_u64() == Some(u64::from(child.id())) {
+                        let url = value["url"].as_str().expect("url").to_string();
+                        return Canette { child, url };
+                    }
+                }
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("canette exited before writing its record: {status}");
+            }
+            assert!(began.elapsed() < Duration::from_secs(60), "no record");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn call(client: &OpHttpClient, op: &str, params: Json) -> Result<Json> {
+        client.request("POST", &format!("/ops/{op}"), Some(params))
+    }
+
+    fn okc(client: &OpHttpClient, op: &str, params: Json) -> Json {
+        call(client, op, params).unwrap_or_else(|err| panic!("{op}: {err:?}"))
+    }
+
+    fn canette(db: &Path, extra: &[&str]) -> Canette {
+        start(
+            env!("CARGO_BIN_EXE_canette"),
+            db,
+            &["--port", "0", "--no-auth"],
+            extra,
+        )
+    }
+
+    #[test]
+    fn canette_serves_session_ops_and_refuses_graph_ops() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("session.db");
+        let owner = canette(&db, &["--idle-exit", "60"]);
+        let client = owner.client();
+
+        let health = client.health().expect("health");
+        assert_eq!(health["contract"], "okf-ops/1");
+        assert_eq!(health["mode"], "session");
+        let ops: Vec<&str> = health["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(ops.len(), 39, "{ops:?}");
+        assert!(ops.contains(&"transcript_append"));
+        assert!(ops.contains(&"session_import"));
+        assert!(ops.contains(&"ping") && ops.contains(&"status"));
+        assert!(!ops.contains(&"search"));
+        let catalog = health["op_catalog"].as_array().unwrap();
+        assert_eq!(catalog.len(), 39);
+        assert!(catalog.iter().all(|entry| entry["job"] == false));
+
+        // ping and status are the session control ops.
+        assert_eq!(
+            okc(&client, "ping", json!({})),
+            json!({"pong": true, "mode": "session"})
+        );
+        let status = okc(&client, "status", json!({}));
+        assert_eq!(status["mode"], "session");
+        assert_eq!(status["ops"].as_array().unwrap().len(), 39);
+
+        // Transcript + blob policy is the shared server core.
+        let big = "y".repeat(5000);
+        let appended = okc(
+            &client,
+            "transcript_append",
+            json!({"conv_id": "c1", "message": {"role": "user", "content": big}}),
+        );
+        assert_eq!(appended["ids"], json!(["msg:c1:1"]));
+        assert_eq!(appended["head"]["seq"], 1);
+        let path = okc(&client, "transcript_path", json!({"conv_id": "c1"}));
+        let hash = path["entries"][0]["content_blob"]
+            .as_str()
+            .expect("offloaded blob")
+            .to_string();
+        let blob = okc(&client, "blob_get", json!({"hash": hash}));
+        assert_eq!(blob["size"], 5000);
+        let stale = call(
+            &client,
+            "transcript_append",
+            json!({"conv_id": "c1", "expected_seq": 0,
+            "message": {"role": "user", "content": "late"}}),
+        )
+        .unwrap_err();
+        assert_eq!(stale.code, "REVISION_CONFLICT");
+
+        // Plans and history.
+        let started = okc(
+            &client,
+            "plan_start",
+            json!({"goal": "g", "actor": "lead", "tasks": ["ship"]}),
+        );
+        assert_eq!(started["status"], "applied");
+        let claimed = okc(
+            &client,
+            "task_claim",
+            json!({"task_id": "t1", "actor": "w", "run_id": "r1"}),
+        );
+        assert_eq!(claimed["plan"]["tasks"][0]["claimed_by"], "w");
+        okc(
+            &client,
+            "history_run_start",
+            json!({"run_id": "r1", "owner": "proc"}),
+        );
+        okc(
+            &client,
+            "history_turn_append",
+            json!({"run_id": "r1", "index": 0, "role": "user", "text": "find the lexer"}),
+        );
+        let hits = okc(&client, "history_recall", json!({"query": "lexer"}));
+        assert!(hits.as_array().unwrap().iter().any(|h| h["kind"] == "turn"));
+        let exported = okc(&client, "session_export", json!({}));
+        assert_eq!(exported["format"], "okfgraph.session.v1");
+        assert_eq!(
+            okc(&client, "session_stats", json!({}))["counts"]["Entry"],
+            1
+        );
+
+        // A graph op is refused with the session-mode error on okf-ops/1.
+        for op in ["search", "get_by_id", "reembed", "import_files"] {
+            let err = call(&client, op, json!({})).unwrap_err();
+            assert_eq!(err.code, "FEATURE_DISABLED", "{op}: {err:?}");
+            assert_eq!(err.fields["mode"], "session", "{op}: {err:?}");
+            assert!(
+                err.message.contains("session mode"),
+                "{op}: {}",
+                err.message
+            );
+            assert!(
+                err.remedy.as_deref().unwrap_or("").contains("--mode full"),
+                "{op}: {err:?}"
+            );
+        }
+        let job = client
+            .request("POST", "/jobs/reembed", Some(json!({})))
+            .unwrap_err();
+        assert_eq!(job.code, "FEATURE_DISABLED");
+        assert!(job.message.contains("session mode"));
+        let body_job = client
+            .request("POST", "/jobs", Some(json!({"op": "search"})))
+            .unwrap_err();
+        assert_eq!(body_job.code, "FEATURE_DISABLED");
+        let unknown = call(&client, "nope", json!({})).unwrap_err();
+        assert!(unknown.message.contains("session mode"));
+
+        // Lease endpoints work in session mode.
+        let lease = client
+            .request(
+                "POST",
+                "/leases",
+                Some(json!({"client": "test", "pid": std::process::id()})),
+            )
+            .unwrap();
+        let lease_id = lease["lease_id"].as_str().unwrap().to_string();
+        let renewed = client
+            .request("POST", &format!("/leases/{lease_id}/renew"), None)
+            .unwrap();
+        assert_eq!(renewed["lease_id"], lease_id);
+        let released = client
+            .request("DELETE", &format!("/leases/{lease_id}"), None)
+            .unwrap();
+        assert_eq!(released["released"], true);
+    }
+
+    #[test]
+    fn canette_refuses_a_second_owner_and_exits_when_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("locked.db");
+        let owner = canette(&db, &[]);
+        let second = Command::new(env!("CARGO_BIN_EXE_canette"))
+            .args([
+                "--db-path",
+                db.to_str().unwrap(),
+                "--port",
+                "0",
+                "--no-auth",
+            ])
+            .output()
+            .expect("second canette");
+        assert_eq!(
+            second.status.code(),
+            Some(okfgraph::server::LOCKED_EXIT_CODE)
+        );
+        let stderr = String::from_utf8_lossy(&second.stderr);
+        let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 1, "{stderr}");
+        let line: Json = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(line["kind"], "locked");
+        assert_eq!(
+            line["holder_pid"].as_u64(),
+            Some(u64::from(owner.child.id()))
+        );
+        drop(owner);
+
+        // A fresh canette with --idle-exit exits on its own and clears its record.
+        let idle_db = dir.path().join("idle.db");
+        let mut idle = canette(&idle_db, &["--idle-exit", "1"]);
+        let started = Instant::now();
+        loop {
+            if let Some(status) = idle.child.try_wait().unwrap() {
+                assert!(status.success(), "{status}");
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "canette --idle-exit did not stop"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let idle_record = PathBuf::from(format!("{}.serve.json", idle_db.to_string_lossy()));
+        assert!(!idle_record.exists(), "the idle owner removes its record");
+    }
+
+    #[cfg(all(feature = "cli", feature = "mcp"))]
+    #[test]
+    fn okf_serve_mode_session_uses_the_same_subset() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("okf-session.db");
+        let owner = start(
+            env!("CARGO_BIN_EXE_okf"),
+            &db,
+            &["serve", "--port", "0", "--no-auth", "--mode", "session"],
+            &[],
+        );
+        let client = owner.client();
+        let health = client.health().expect("health");
+        assert_eq!(health["mode"], "session");
+        assert_eq!(health["ops"].as_array().unwrap().len(), 39);
+        okc(
+            &client,
+            "transcript_append",
+            json!({"conv_id": "c", "message": {"role": "user", "content": "hi"}}),
+        );
+        assert_eq!(okc(&client, "ping", json!({}))["pong"], true);
+        let err = call(&client, "search", json!({"query": "x"})).unwrap_err();
+        assert_eq!(err.code, "FEATURE_DISABLED");
+        assert_eq!(err.fields["mode"], "session");
+        assert!(err.message.contains("session mode"));
+    }
+}

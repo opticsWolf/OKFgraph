@@ -14,7 +14,7 @@ pub mod blocking;
 use crate::error::{OkfError, Result};
 use crate::meta::contract::{Health, JobId, JobOp, JobStatus, JobTicket, Op};
 pub use crate::meta::contract::{JobEvent, Lease};
-use crate::meta::ops::{contract_compatible, is_op, CONTRACT};
+use crate::meta::ops::{contract_compatible, is_op, is_session_op, CONTRACT};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -109,7 +109,9 @@ fn serves(health: &Value, db_path: &str) -> bool {
 
 /// Refuse an op name the server cannot know, before a round trip.
 fn check_op(op: &str) -> Result<()> {
-    if is_op(op) {
+    // Ping and status are session-mode control ops (0.21), not graph ops:
+    // they never appear in `is_op`, but a session owner serves them.
+    if is_op(op) || is_session_op(op) {
         return Ok(());
     }
     Err(OkfError::new("BAD_VALUE", format!("unknown op {op:?}"))

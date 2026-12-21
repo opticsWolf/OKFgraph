@@ -10,6 +10,10 @@
 #[cfg(feature = "external")]
 pub mod external;
 
+/// Per-graph selection of the HTTP embedding backend (feature `http-embed`).
+#[cfg(feature = "http-embed")]
+pub mod http;
+
 use crate::error::{OkfError, Result};
 use crate::settings::Settings;
 #[cfg(feature = "embed")]

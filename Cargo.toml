@@ -81,6 +81,11 @@ store = ["meta", "dep:lbug", "dep:fd-lock", "dep:self_cell", "dep:pulldown-cmark
 producer-sqlite = ["store", "dep:rusqlite"]
 embed = ["meta", "embroider/runtime", "dep:ort"]
 external = ["meta", "dep:reqwest", "reqwest/blocking"]
+# The HTTP embedding backend for hosts that must not link ONNX Runtime
+# (Brocart, D12): text, image and rerank lanes over an `embroider` host's
+# OpenAI-shaped HTTP wire, plus the typed per-graph selection API in
+# `embed::http`. Implies `external`; no `embed`, `vision` or `ort`.
+http-embed = ["external"]
 vision = ["embed", "dep:image"]
 cli = ["store", "client-blocking", "dep:clap", "dep:tokio"]
 server = ["store", "client-blocking", "dep:axum", "dep:tokio", "dep:futures-util"]

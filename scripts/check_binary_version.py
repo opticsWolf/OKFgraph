@@ -6,12 +6,15 @@ asset can run it too::
 
     python scripts/check_binary_version.py okf
     python scripts/check_binary_version.py okf --expect-version 0.20.0
+    python scripts/check_binary_version.py canette --expect-version 0.20.0 --canette
 
 It checks the five keys Silk reads before it uses a binary it found on `PATH`:
 `version`, `contract`, `features`, `ort`, `lbug`. `--expect-version` adds the
 release gate: the binary must name the version this run is publishing, which on
 a tag push is the tag without its `v` (`.github/workflows/release.yml` checks
-that tag/version pair in its guard job before anything builds).
+that tag/version pair in its guard job before anything builds). `--canette`
+checks the lean session-only build: no `embed`, `vision`, `external`, `pdf` or
+`producer-sqlite`, so `ort` is null.
 """
 
 from __future__ import annotations
@@ -26,6 +29,8 @@ KEYS = ["version", "contract", "features", "ort", "lbug"]
 CONTRACT = "okf-ops/1"
 # What the release asset is built with (`.github/workflows/release.yml`).
 REQUIRED_FEATURES = {"embed", "external", "vision", "pdf", "producer-sqlite"}
+# `canette` is built with `--no-default-features --features server` only.
+BANNED_CANETTE_FEATURES = REQUIRED_FEATURES
 
 
 def binary(argument: str) -> Path:
@@ -46,6 +51,11 @@ def parse(argv: list[str]) -> argparse.Namespace:
         "--expect-version",
         metavar="VERSION",
         help="assert the binary was built from this version",
+    )
+    parser.add_argument(
+        "--canette",
+        action="store_true",
+        help="check the lean session-only build (no embed/vision/external/pdf/producer-sqlite)",
     )
     return parser.parse_args(argv[1:])
 
@@ -68,10 +78,16 @@ def main(argv: list[str]) -> int:
             f"version {report['version']} != expected {args.expect_version}"
         )
     assert isinstance(report["features"], list), f"features {report['features']}"
-    missing = REQUIRED_FEATURES - set(report["features"])
-    assert not missing, f"features missing {sorted(missing)}"
-    assert isinstance(report["ort"], str), f"ort {report['ort']} (no `embed` in this build?)"
-    assert isinstance(report["lbug"], str), f"lbug {report['lbug']} (no `store` in this build?)"
+    if args.canette:
+        present = sorted(BANNED_CANETTE_FEATURES & set(report["features"]))
+        assert not present, f"canette build has features {present}"
+        assert report["ort"] is None, f"canette must not link ONNX Runtime, got {report['ort']!r}"
+        assert isinstance(report["lbug"], str), "canette keeps the graph database (store)"
+    else:
+        missing = REQUIRED_FEATURES - set(report["features"])
+        assert not missing, f"features missing {sorted(missing)}"
+        assert isinstance(report["ort"], str), f"ort {report['ort']} (no `embed` in this build?)"
+        assert isinstance(report["lbug"], str), f"lbug {report['lbug']} (no `store` in this build?)"
     print(
         f"ok  {path}: okfgraph {report['version']} {report['contract']} "
         f"features={','.join(report['features'])} "

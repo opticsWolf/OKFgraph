@@ -7,6 +7,7 @@ on:
     branches: [main, rust-core]
   pull_request:
     branches: [main, rust-core]
+  workflow_dispatch:
 
 jobs:
   check:
@@ -60,6 +61,12 @@ jobs:
         run: |
           cargo clippy -p okfgraph --no-default-features --features store,producer-sqlite --all-targets -- -D warnings
           cargo clippy -p okfgraph --no-default-features --features server --all-targets -- -D warnings
+      - name: Session server (canette)
+        shell: bash
+        run: |
+          cargo build -p okfgraph --no-default-features --features server --bin canette
+          python scripts/check_canette_tree.py
+          cargo test -p okfgraph --no-default-features --features server --test session_ops
       - name: Check workspace
         run: cargo check --workspace --no-default-features
       - name: Rust tests and fuzz properties

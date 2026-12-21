@@ -124,10 +124,12 @@ jobs:
           path: target/wheels/okfgraph-*.whl
           if-no-files-found: error
 
-  # OKF-10: the `okf` + `okf-mcp` pair Weave's installer ships as a sidecar.
-  # One build per platform, ORT loaded dynamically (`load-dynamic`), so a
-  # single asset serves CPU, CUDA and DirectML. Runs on both paths: the tag
-  # push (assets go to the release) and `workflow_dispatch` (artifacts only).
+  # OKF-10: the `okf` + `okf-mcp` pair Weave's installer ships as a sidecar,
+  # plus `canette` (0.21, M1b): the same repository, built lean with only the
+  # `server` feature for a workspace's session database. One build per
+  # platform, ORT loaded dynamically (`load-dynamic`), so a single asset
+  # serves CPU, CUDA and DirectML. Runs on both paths: the tag push (assets
+  # go to the release) and `workflow_dispatch` (artifacts only).
   binaries:
     name: binaries (${{ matrix.target }})
     needs: guard
@@ -204,6 +206,16 @@ jobs:
             --bin okf --bin okf-mcp \
             --features server,cli,mcp,embed,vision,pdf,producer-sqlite
           cargo build --release --locked --target "$TARGET" -p okfgraph-pdf
+      # Canette is the same server core in session mode, with `server` alone:
+      # no embed, vision, external or producer-sqlite (no ONNX Runtime, image
+      # codecs or SQLite in its tree).
+      - name: Build canette (session-only server)
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cargo build --release --locked --no-default-features --features server \
+            --target "$TARGET" --bin canette
       # What Weave's installer reads before it trusts a sidecar: the JSON keys
       # and, because this run is named after a version, that the binary was
       # built from it. `okf-mcp` is a clap app too, so it names the same one.
@@ -215,6 +227,8 @@ jobs:
           set -eu
           built="target/$TARGET/release"
           python scripts/check_binary_version.py "$built/okf" --expect-version "$VERSION"
+          python scripts/check_binary_version.py "$built/canette" \
+            --expect-version "$VERSION" --canette
           mcp="$built/okf-mcp"
           [ -f "$mcp" ] || mcp="$mcp.exe"
           line="$("$mcp" --version)"
@@ -232,7 +246,7 @@ jobs:
           stage="dist/$ASSET"
           mkdir -p "$stage"
           built="target/$TARGET/release"
-          cp "$built/okf" "$built/okf-mcp" "$stage/"
+          cp "$built/okf" "$built/okf-mcp" "$built/canette" "$stage/"
           for lib in okfgraph_pdf.dll libokfgraph_pdf.so libokfgraph_pdf.dylib; do
             if [ -f "$built/$lib" ]; then cp "$built/$lib" "$stage/"; fi
           done
@@ -265,7 +279,7 @@ jobs:
           stage="dist/$ASSET"
           mkdir -p "$stage/lib"
           cp "$prefix/lib/libssl.3.dylib" "$prefix/lib/libcrypto.3.dylib" "$stage/lib/"
-          for lib in "$stage"/okf "$stage"/okf-mcp "$stage"/libokfgraph_pdf.dylib "$stage"/lib/*.dylib; do
+          for lib in "$stage"/okf "$stage"/okf-mcp "$stage"/canette "$stage"/libokfgraph_pdf.dylib "$stage"/lib/*.dylib; do
             [ -f "$lib" ] || continue
             case "$lib" in
               "$stage"/lib/*)
@@ -296,7 +310,7 @@ jobs:
           set -eu
           stage="dist/$ASSET"
           bad=0
-          for file in "$stage/okf" "$stage/okf-mcp" "$stage/libokfgraph_pdf.dylib" "$stage"/lib/*.dylib; do
+          for file in "$stage/okf" "$stage/okf-mcp" "$stage/canette" "$stage/libokfgraph_pdf.dylib" "$stage"/lib/*.dylib; do
             [ -f "$file" ] || continue
             echo "== $file"
             otool -L "$file"
@@ -311,6 +325,8 @@ jobs:
           done
           [ "$bad" -eq 0 ] || exit 1
           python scripts/check_binary_version.py "$stage/okf" --expect-version "$VERSION"
+          python scripts/check_binary_version.py "$stage/canette" \
+            --expect-version "$VERSION" --canette
           line="$("$stage/okf-mcp" --version)"
           echo "$line"
           [ "$line" = "okf-mcp $VERSION" ] || {
@@ -445,10 +461,12 @@ jobs:
             dist/SHA256SUMS
           append_body: true
           body: |
-            **Standalone binaries** (OKF-10): `okf` and `okf-mcp` for Windows
-            x64 (zip), Linux x64 and macOS arm64 (tar.gz), each with the
-            `okfgraph_pdf` plugin, the licence files and a short README.
-            Verify a download with `SHA256SUMS`. They link no ONNX Runtime:
-            the runtime is loaded dynamically and these builds expect
-            **ONNX Runtime 1.31.1** (`ort` in `okf --version --json`); any
-            1.27 or newer loads.
+            **Standalone binaries** (OKF-10): `okf`, `okf-mcp` and `canette`
+            for Windows x64 (zip), Linux x64 and macOS arm64 (tar.gz), each
+            with the `okfgraph_pdf` plugin, the licence files and a short
+            README. `canette` is the lean session-only server (same `okf serve`
+            core with `--mode session` as its only mode, built without ONNX
+            Runtime, vision or SQLite); `okf` and `okf-mcp` link no ONNX
+            Runtime either: the runtime is loaded dynamically and these builds
+            expect **ONNX Runtime 1.31.1** (`ort` in `okf --version --json`);
+            any 1.27 or newer loads. Verify a download with `SHA256SUMS`.

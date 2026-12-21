@@ -1361,8 +1361,13 @@ impl ExternalReranker {
                 Err(err) => {
                     return Err(OkfError::new(
                         "CONFIG_INVALID",
-                        format!("[rerank] can't ask the endpoint who it is ({err}) and no rerank_family is declared: start the host, or declare the family"),
-                    ));
+                        format!(
+                            "[rerank] can't ask the endpoint who it is ({err}) and no rerank_family is declared for rerank model '{}': start the host, or declare the family",
+                            settings.rerank_model_id
+                        ),
+                    )
+                    .field("lane", Json::String("rerank".into()))
+                    .field("model", Json::String(settings.rerank_model_id.clone())));
                 }
             }
         }
@@ -1371,10 +1376,12 @@ impl ExternalReranker {
                 return Err(OkfError::new(
                     "CONFIG_INVALID",
                     format!(
-                        "[rerank] {base} serves a '{}' model ({}), not a reranker",
-                        row.kind, row.id
+                        "[rerank] {base} serves a '{}' model ({}), not a reranker: rerank model '{}' is unavailable; point rerank_endpoint_url at a host serving it",
+                        row.kind, row.id, settings.rerank_model_id
                     ),
-                ));
+                )
+                .field("lane", Json::String("rerank".into()))
+                .field("model", Json::String(settings.rerank_model_id.clone())));
             }
             if row.id != settings.rerank_model_id {
                 return Err(OkfError::new(
@@ -1383,7 +1390,9 @@ impl ExternalReranker {
                         "[rerank] {base} serves {}, but rerank_model_id is {}: point rerank_endpoint_url at a host for {}, or set rerank_model_id to {}",
                         row.id, settings.rerank_model_id, row.id, row.id
                     ),
-                ));
+                )
+                .field("lane", Json::String("rerank".into()))
+                .field("model", Json::String(settings.rerank_model_id.clone())));
             }
             let host_family = if row.family.is_empty() {
                 row.id.rsplit('/').next().unwrap_or_default().to_string()
@@ -1397,7 +1406,9 @@ impl ExternalReranker {
                         "[rerank] rerank_family='{}' but the embroider host at {base} serves family '{host_family}': drop rerank_family or make it agree",
                         settings.rerank_family
                     ),
-                ));
+                )
+                .field("lane", Json::String("rerank".into()))
+                .field("model", Json::String(settings.rerank_model_id.clone())));
             }
             (
                 host_family,
@@ -1409,8 +1420,13 @@ impl ExternalReranker {
             if settings.rerank_family.is_empty() {
                 return Err(OkfError::new(
                     "CONFIG_INVALID",
-                    "[rerank] backend='external' needs rerank_family (the provenance label, e.g. 'bge-v2-m3')",
-                ));
+                    format!(
+                        "[rerank] backend='external' needs rerank_family (the provenance label, e.g. 'bge-v2-m3') for rerank model '{}': no reranker identity was reported",
+                        settings.rerank_model_id
+                    ),
+                )
+                .field("lane", Json::String("rerank".into()))
+                .field("model", Json::String(settings.rerank_model_id.clone())));
             }
             (
                 settings.rerank_family.clone(),
@@ -1780,13 +1796,30 @@ impl ExternalVision {
         let body = match get_json(&client, &url, &headers) {
             Ok(body) => body,
             Err(Refusal(message)) => {
+                let model_note = match &settings.image_model_id {
+                    Some(wanted) => format!(" for image model '{wanted}'"),
+                    None => " for the configured image model".to_string(),
+                };
                 return Err(OkfError::new(
                     "EXTERNAL_UNAVAILABLE",
-                    format!("{url} is unreachable: {message}"),
+                    format!("[image] {url} is unreachable{model_note}: {message}"),
                 )
                 .field("endpoint", Json::String(url))
+                .field("lane", Json::String("image".into()))
+                .field(
+                    "model",
+                    settings
+                        .image_model_id
+                        .clone()
+                        .map(Json::String)
+                        .unwrap_or(Json::Null),
+                )
                 .remedy("start the vision host, or set embedding.image_backend='embroider'"));
             }
+        };
+        let model_note = match &settings.image_model_id {
+            Some(wanted) => format!("; image model '{wanted}' is unavailable"),
+            None => "; no image model is available".to_string(),
         };
         let identity = body
             .get("data")
@@ -1799,52 +1832,78 @@ impl ExternalVision {
             .ok_or_else(|| {
                 OkfError::new(
                     "CONFIG_INVALID",
-                    format!("[embedding] {base} did not describe itself as an embroider host (GET /v1/models): an external image lane needs one, because image vectors are only meaningful against the text model the host names — set image_backend='embroider', or point image_endpoint_url at `python -m embroider.serve --kind vision`"),
+                    format!("[image] {base} did not describe itself as an embroider host (GET /v1/models){model_note}: an external image lane needs one, because image vectors are only meaningful against the text model the host names — set image_backend='embroider', or point image_endpoint_url at `python -m embroider.serve --kind vision`"),
+                )
+                .field("lane", Json::String("image".into()))
+                .field(
+                    "model",
+                    settings
+                        .image_model_id
+                        .clone()
+                        .map(Json::String)
+                        .unwrap_or(Json::Null),
                 )
             })?;
         if identity.kind != "vision" {
             return Err(OkfError::new(
                 "CONFIG_INVALID",
                 format!(
-                    "[embedding] {base} serves a '{}' model ({}), not an image one: image_endpoint_url needs a vision host (embroider.serve --kind vision)",
+                    "[image] {base} serves a '{}' model ({}){model_note}, not an image one: image_endpoint_url needs a vision host (embroider.serve --kind vision)",
                     identity.kind, identity.id
                 ),
+            )
+            .field("lane", Json::String("image".into()))
+            .field(
+                "model",
+                settings
+                    .image_model_id
+                    .clone()
+                    .or_else(|| (!identity.id.is_empty()).then(|| identity.id.clone()))
+                    .map(Json::String)
+                    .unwrap_or(Json::Null),
             ));
         }
         if identity.id.is_empty() {
             return Err(OkfError::new(
                 "CONFIG_INVALID",
-                format!("[embedding] {base} named no model id; a vision host must describe itself (GET /v1/models)"),
-            ));
+                format!("[image] {base} named no model id{model_note}; a vision host must describe itself (GET /v1/models)"),
+            )
+            .field("lane", Json::String("image".into())));
         }
         if let Some(wanted) = &settings.image_model_id {
             if *wanted != identity.id {
                 return Err(OkfError::new(
                     "CONFIG_INVALID",
                     format!(
-                        "[embedding] {base} serves {}, but embedding.image_model_id is {wanted}: point image_endpoint_url at a host for {wanted}, or drop image_model_id to accept the host's model",
+                        "[image] {base} serves {}, but embedding.image_model_id is {wanted}: image model '{wanted}' is unavailable here; point image_endpoint_url at a host for {wanted}, or drop image_model_id to accept the host's model",
                         identity.id
                     ),
-                ));
+                )
+                .field("lane", Json::String("image".into()))
+                .field("model", Json::String(wanted.clone())));
             }
         }
         if identity.dim != settings.embedding_dim as usize {
             return Err(OkfError::new(
                 "CONFIG_INVALID",
                 format!(
-                    "[embedding] {base} serves {}-wide image vectors but the graph is {}-wide: the image route has no dimensions parameter, so open the host at the graph's width",
+                    "[image] {base} serves {}-wide image vectors but the graph is {}-wide: the image route has no dimensions parameter, so open the host at the graph's width",
                     identity.dim, settings.embedding_dim
                 ),
-            ));
+            )
+            .field("lane", Json::String("image".into()))
+            .field("model", Json::String(identity.id.clone())));
         }
         if settings.image_precision != "auto" && identity.precision != settings.image_precision {
             return Err(OkfError::new(
                 "CONFIG_INVALID",
                 format!(
-                    "[embedding] image_precision={} but the vision host at {base} landed {}: set image_precision='auto' or start the host on the matching device/precision",
+                    "[image] image_precision={} but the vision host at {base} landed {}: set image_precision='auto' or start the host on the matching device/precision",
                     settings.image_precision, identity.precision
                 ),
-            ));
+            )
+            .field("lane", Json::String("image".into()))
+            .field("model", Json::String(identity.id.clone())));
         }
         let text_partner = identity.text_partner.clone().ok_or_else(|| {
             OkfError::new(

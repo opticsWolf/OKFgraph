@@ -1217,7 +1217,13 @@ pub fn ingest_concept_images(
         } else {
             match pools.vision.get(settings) {
                 Ok(vision) => pin_image_graph(store, settings, engine, vision.as_ref())?,
-                Err(err) if is_lane_outage(&err) => return Err(err),
+                // An external host that cannot be used (down, no image model,
+                // wrong model) is an error the caller must see, not a silent
+                // caption fallback. The native runtime keeps the per-image
+                // caption fallback described below.
+                Err(err) if settings.image_backend == "external" || is_lane_outage(&err) => {
+                    return Err(err);
+                }
                 Err(err) => {
                     // Missing/incompatible vision runtime is a per-image
                     // problem in Python 0.15: the concept survives on captions.

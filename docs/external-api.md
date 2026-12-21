@@ -43,6 +43,12 @@ Each lane's endpoint must point at a host (or embroider scoped
 `/views/<handle>/v1` view) that serves that lane's model: `GET /v1/models` is
 read for the first `engine: "embroider"` row, so use separate hosts or scoped
 views when one embroider process serves text, vision and rerank models.
+Opening the graph does not open the image or rerank lane: each is resolved
+lazily on first use. If the host there has no image model or reranker, that
+call fails with `CONFIG_INVALID` naming the lane and configured model (also in
+the error's `lane` and `model` fields) instead of failing `Router::open`, and
+no embedding or rerank request is sent; the text lane keeps its space-pin
+check as before.
 
 Batching and base64 vectors: text and image embedding requests ask for
 `encoding_format: "base64"` (little-endian f32 bytes); a host that answers

@@ -239,6 +239,8 @@ struct Seen {
     text_posts: Vec<Value>,
     image_posts: Vec<Value>,
     rerank_posts: Vec<Value>,
+    image_model_requests: Vec<String>,
+    rerank_model_requests: Vec<String>,
 }
 
 fn input_texts(body: &Value) -> Vec<String> {
@@ -772,4 +774,193 @@ fn router_search_refuses_a_space_pin_mismatch_before_any_http_embedding() {
         0,
         "no embedding request may reach the host before the pin check"
     );
+}
+
+#[test]
+fn router_opens_with_only_a_text_model_and_errors_per_call_for_image_and_rerank() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let handler_seen = Arc::clone(&seen);
+    let host =
+        StubServer::start(
+            move |request| match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/text/v1/models") => text_models(TEXT_SPACE),
+                ("POST", "/text/v1/embeddings") => {
+                    handler_seen
+                        .lock()
+                        .unwrap()
+                        .text_posts
+                        .push(request.body.clone());
+                    text_embeddings(&request.body)
+                }
+                ("POST", "/text/tokenize") => tokenize_reply(&request.body),
+                // The host serves only the text row on every lane endpoint:
+                // it has no image or rerank model loaded.
+                ("GET", "/vision/v1/models") => {
+                    handler_seen
+                        .lock()
+                        .unwrap()
+                        .image_model_requests
+                        .push(request.path.clone());
+                    text_models(TEXT_SPACE)
+                }
+                ("GET", "/rr/v1/models") => {
+                    handler_seen
+                        .lock()
+                        .unwrap()
+                        .rerank_model_requests
+                        .push(request.path.clone());
+                    text_models(TEXT_SPACE)
+                }
+                ("POST", "/vision/v1/images/embeddings") => {
+                    handler_seen
+                        .lock()
+                        .unwrap()
+                        .image_posts
+                        .push(request.body.clone());
+                    StubReply::json(500, json!({"error": "image lane must not be called"}))
+                }
+                ("POST", "/rr/v1/rerank") => {
+                    handler_seen
+                        .lock()
+                        .unwrap()
+                        .rerank_posts
+                        .push(request.body.clone());
+                    StubReply::json(500, json!({"error": "rerank lane must not be called"}))
+                }
+                _ => StubReply::json(404, json!({})),
+            },
+        );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let bundle = dir.path().join("bundle");
+    std::fs::create_dir_all(&bundle).expect("bundle");
+    let mut base = base_settings(dir.path(), &bundle);
+    base.mode = "omni".into();
+    base.image_model_id = Some(VISION_MODEL.into());
+    let settings = HttpBackend::new(HttpEndpoint::new(format!("{}/text", host.url)))
+        .with_image(HttpEndpoint::new(format!("{}/vision", host.url)))
+        .with_rerank(HttpEndpoint::new(format!("{}/rr", host.url)))
+        .apply(&base)
+        .expect("apply http backend");
+    let router = Router::open(&settings).expect("open router with no image or rerank model");
+    {
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.image_model_requests.is_empty() && seen.rerank_model_requests.is_empty(),
+            "opening the graph must not probe the image or rerank lane"
+        );
+    }
+
+    // The text lane works against the same graph.
+    let alpha = write_markdown(
+        &bundle,
+        "alpha.md",
+        "# Alpha\n\nalpha notes about vector spaces and graph search.\n",
+    );
+    ingest_markdown(&router, &alpha);
+    let rows = router
+        .call(
+            "search",
+            &params([
+                ("query", json!("alpha")),
+                ("target", json!("concepts")),
+                ("limit", json!(5)),
+            ]),
+        )
+        .expect("text search works");
+    assert!(rows.as_array().is_some_and(|rows| !rows.is_empty()));
+
+    // Image embedding opens the image lane on first use and reports its own
+    // clear error rather than failing the graph open.
+    std::fs::write(
+        bundle.join("chart.png"),
+        [0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3],
+    )
+    .expect("write png");
+    let chart = write_markdown(
+        &bundle,
+        "chart.md",
+        "# Chart\n\n![sales chart](chart.png)\n\nquarterly sales figures.\n",
+    );
+    let err = router
+        .call(
+            "ingest",
+            &params([("kind", json!("md")), ("md_path", json!(chart))]),
+        )
+        .expect_err("image embedding must fail when the host has no image model");
+    assert_eq!(err.code, "CONFIG_INVALID");
+    assert!(
+        err.message.contains("[image]") && err.message.contains(VISION_MODEL),
+        "the per-call error names the image lane and model: {}",
+        err.message
+    );
+    assert!(
+        err.message.contains("not an image one"),
+        "the per-call error explains the host serves no image model: {}",
+        err.message
+    );
+    assert_eq!(err.fields.get("lane"), Some(&json!("image")));
+    assert_eq!(err.fields.get("model"), Some(&json!(VISION_MODEL)));
+
+    // Cross-rerank opens the rerank lane on first use and reports its own
+    // clear error too.
+    let err = router
+        .call(
+            "search",
+            &params([
+                ("query", json!("alpha")),
+                ("target", json!("concepts")),
+                ("rank", json!("cross")),
+                ("limit", json!(5)),
+            ]),
+        )
+        .expect_err("rerank must fail when the host has no rerank model");
+    assert_eq!(err.code, "CONFIG_INVALID");
+    assert!(
+        err.message.contains("[rerank]") && err.message.contains(RERANK_MODEL),
+        "the per-call error names the rerank lane and model: {}",
+        err.message
+    );
+    assert!(
+        err.message.contains("not a reranker"),
+        "the per-call error explains the host serves no reranker: {}",
+        err.message
+    );
+    assert_eq!(err.fields.get("lane"), Some(&json!("rerank")));
+    assert_eq!(err.fields.get("model"), Some(&json!(RERANK_MODEL)));
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.image_model_requests,
+        vec!["/vision/v1/models".to_string()],
+        "the image lane was resolved once, on its first use"
+    );
+    assert_eq!(
+        seen.rerank_model_requests,
+        vec!["/rr/v1/models".to_string()],
+        "the rerank lane was resolved once, on its first use"
+    );
+    assert!(
+        seen.image_posts.is_empty(),
+        "no image embedding request reached the host: {:?}",
+        seen.image_posts
+    );
+    assert!(
+        seen.rerank_posts.is_empty(),
+        "no rerank request reached the host: {:?}",
+        seen.rerank_posts
+    );
+    drop(seen);
+
+    // The failed lanes leave the graph open and its text lane usable.
+    let rows = router
+        .call(
+            "search",
+            &params([
+                ("query", json!("alpha")),
+                ("target", json!("concepts")),
+                ("limit", json!(5)),
+            ]),
+        )
+        .expect("text search still works after the per-call lane errors");
+    assert!(rows.as_array().is_some_and(|rows| !rows.is_empty()));
 }

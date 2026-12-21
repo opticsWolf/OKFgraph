@@ -1,4 +1,4 @@
-# Quick reference — OKFgraph 0.21.0
+# Quick reference — OKFgraph 0.21.1
 
 One-page reference for the Rust-backed release. For explanation, see
 [`docs/rust-architecture.md`](rust-architecture.md) and
@@ -16,6 +16,10 @@ pip install "okfgraph[gpu,pdf]"          # PDF/Office is bundled
 Use one of `cpu` or `gpu`, never both. Supported: Windows x64, Linux x86_64,
 macOS arm64; Python 3.12–3.14. One wheel carries the facade, the Rust core and
 the native PDF/Office plugin; `pdf` remains an accepted alias.
+
+**Upgrading from 0.21.0 to 0.21.1:** patch release; no schema, op, API or
+server change. `mordant` moves from `=0.12.0` to `=0.13.0` (additive Rust APIs
+only); no reindex or re-embed needed.
 
 **Upgrading from 0.20 to 0.21:** no schema, op-contract or default-server
 change (`okf serve --mode full` is unchanged; schema stays v12 and the 85-op
@@ -86,8 +90,8 @@ usage, `1` state/outcome error.
 `producer-sqlite` among them), `ort` is the ONNX Runtime release the build
 expects (`1.31.1`; the runtime is loaded dynamically) and `lbug` the ladybug
 crate version. `null` means the engine is not compiled in. Plain
-`okf --version` still prints `okf 0.21.0` on one line,
-`canette --version` prints `canette 0.21.0`, and `--version --json` is the
+`okf --version` still prints `okf 0.21.1` on one line,
+`canette --version` prints `canette 0.21.1`, and `--version --json` is the
 form a program parses.
 
 `okf ingest --kind pdf --pdf-path` takes one or more files, folders, or

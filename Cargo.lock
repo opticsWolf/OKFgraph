@@ -3052,9 +3052,9 @@ dependencies = [
 
 [[package]]
 name = "mordant"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9c32f10d0f7fefbbc27db0d54441eb7937aad599e6a9de860b0344707485e65"
+checksum = "f1548404d2dd469fad0c1f54c85b8afb08f73a8899aac8bfb6ed853063a60e28"
 dependencies = [
  "bitflags",
  "emojis",
@@ -3382,7 +3382,7 @@ dependencies = [
 
 [[package]]
 name = "okfgraph"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "assert_cmd",
  "axum",
@@ -3422,7 +3422,7 @@ dependencies = [
 
 [[package]]
 name = "okfgraph-pdf"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "bobine",
  "serde_json",
@@ -3430,7 +3430,7 @@ dependencies = [
 
 [[package]]
 name = "okfgraph-py"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "okfgraph",
  "pyo3",

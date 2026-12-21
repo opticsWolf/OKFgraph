@@ -1,7 +1,16 @@
-# Migration guide — Python 0.15 and 0.16 to 0.17.0, 0.17 to 0.18.0, 0.18 to 0.19.0, 0.19 to 0.20.0, and 0.20 to 0.21.0
+# Migration guide — Python 0.15 and 0.16 to 0.17.0, 0.17 to 0.18.0, 0.18 to 0.19.0, 0.19 to 0.20.0, and 0.20 to 0.21.0, and 0.21.0 to 0.21.1
 
 See [`docs/README.md`](README.md) for the documentation map and
 [`quickref.md`](quickref.md) for the new command/op surface.
+
+## From 0.21.0 to 0.21.1
+
+- **Patch release.** No schema, op-contract, Python API, CLI, MCP tool,
+  setting or server behavior change; schema stays v12 and `okf-ops/1` stays at
+  the same 85 graph ops plus session mode from 0.21.0.
+- **mordant 0.13.0.** The pin moves from `=0.12.0` to `=0.13.0` for additive
+  Rust APIs and panic-safe Mermaid SVG fallback. OKFgraph's chunker, linter and
+  parser paths are unchanged, so no reindex or re-embed is needed.
 
 ## From 0.20 to 0.21
 

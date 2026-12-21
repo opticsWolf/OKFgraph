@@ -13,7 +13,7 @@ esaxx-rs = { path = "vendor/esaxx-rs" }
 
 [package]
 name = "okfgraph"
-version = "0.21.0"
+version = "0.21.1"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0 OR MIT"
@@ -52,7 +52,7 @@ ort = { version = "=2.0.0-rc.13", optional = true, default-features = false }
 embroider = { version = "=0.17.1", optional = true, default-features = false, features = ["registry"] }
 image = { version = "=0.25.10", optional = true, default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 # 0.11 enables every engine by default; keep the 0.16 engine set explicitly.
-mordant = { version = "=0.12.0", default-features = false, features = ["std", "html-entities", "chunker", "linter", "meta", "math", "footnotes", "emoji"] }
+mordant = { version = "=0.13.0", default-features = false, features = ["std", "html-entities", "chunker", "linter", "meta", "math", "footnotes", "emoji"] }
 # 0.13 renamed the TLS feature (`rustls-tls` → `rustls`) and made `query`
 # and `form` opt-in; the client builds its URLs itself, so neither is here.
 reqwest = { version = "0.13", optional = true, default-features = false, features = ["json", "rustls"] }

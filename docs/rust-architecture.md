@@ -1,4 +1,4 @@
-# Rust architecture (0.21.0)
+# Rust architecture (0.21.1)
 
 This is the architecture of the shipped implementation. The older
 `docs/architecture.md` is retained as historical Python 0.15 design evidence.
@@ -130,12 +130,13 @@ features and the op catalog, and `OkfClient::connect` refuses another major
 (`CONTRACT_MISMATCH`). The recorded fixtures in `tests/contract/okf-ops-1/`
 cannot change without a new major (`scripts/check_contract_fixtures.py`).
 
-The 0.21.0 catalog has **85 router ops**. 0.21 adds no graph op: it adds
+The 0.21.1 catalog has **85 router ops**. 0.21 added no graph op: it added
 session mode and the session-only control ops `ping` and `status`
 (`SESSION_CONTROL_OPS`, accepted by the server and client in session mode but
-not part of `OP_NAMES` or Python `OPS`). 0.20 added 37 session ops (module
-`session`: `blob`, `transcript`, `plan`, `history`, `export`) over the schema
-v12 tables; they write through `session::write`, which wraps
+not part of `OP_NAMES` or Python `OPS`). 0.21.1 is a dependency-pin patch
+(`mordant =0.13.0`) with no op or schema change. 0.20 added 37 session ops
+(module `session`: `blob`, `transcript`, `plan`, `history`, `export`) over the
+schema v12 tables; they write through `session::write`, which wraps
 `Store::with_write_tx` and runs a Ladybug `CHECKPOINT` every 1,000 session
 writes, because updated rows (the transcript head) otherwise accumulate
 versions and slow every later write. Before that, 0.19 had **48 ops**: the

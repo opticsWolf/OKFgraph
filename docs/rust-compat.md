@@ -4,7 +4,7 @@ This is the executable form of §5 of `docs/plan-rust-core.md`. Every unchecked
 item is a release blocker for its stage. Status values: `open`, `wip`,
 `covered`, `waived` (waivers require the parity report).
 
-**Status note (0.21.0):** sections A–D keep their M0–M3 planning granularity;
+**Status note (0.21.1):** sections A–D keep their M0–M3 planning granularity;
 they are exercised end-to-end by the differential matrix, semantic DB dumps
 and fuzz properties rather than by ticking each box. Sections E–J record the
 binding contract for the shipped release.
@@ -137,7 +137,7 @@ Command and environment lookup: [`docs/quickref.md`](quickref.md).
 - [x] `lbug = "=0.23.1"` (prebuilt core `LBUG_VERSION=0.23.1`, storage 53)
 - [x] `embroider = "=0.17.1"` (`registry` for `meta`, `runtime` for `embed`)
 - [x] `bobine = "=0.13.0"` (separate `okfgraph-pdf` plugin)
-- [x] `mordant = "=0.12.0"` (explicit 0.16 engine set)
+- [x] `mordant = "=0.13.0"` (explicit 0.16 engine set)
 
 ## I. M6 security hardening (Stage C)
 

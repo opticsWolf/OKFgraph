@@ -4,6 +4,26 @@ All notable changes to OKFgraph are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com); entries are grouped from
 commit history, newest first.
 
+## [0.21.1] — 2026-12-21
+
+Patch release. No public API, router op, CLI verb, MCP tool, setting, schema or
+server behavior change.
+
+### Changed
+
+- **Version and docs.** Crate, Python binding and PDF addon are `0.21.1`;
+  README, quick reference, Rust architecture, migration guide, release notes
+  and the website carry the patch release and the mordant pin.
+
+### Pins
+
+- `mordant =0.13.0` — was `=0.12.0`. Additive Rust APIs
+  (`highlighter::register_syntect_theme`, `diagram::render_mermaid_svg`) and
+  panic-safe Mermaid SVG fallback; existing signatures and behavior unchanged.
+  OKFgraph's chunker, linter and parser paths are unchanged.
+
+See `docs/release-notes-0.21.1.md`.
+
 ## [0.21.0] — 2026-12-21
 
 ### Added

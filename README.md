@@ -1,4 +1,4 @@
-# OKFgraph 0.21.0
+# OKFgraph 0.21.1
 
 [![PyPI](https://img.shields.io/badge/pypi-okfgraph-blue)](https://pypi.org/project/okfgraph/)
 [![crates.io](https://img.shields.io/crates/v/okfgraph.svg)](https://crates.io/crates/okfgraph)
@@ -34,6 +34,12 @@ with Server-Sent Event progress, adds client leases, `--idle-exit` and
 a llama.cpp host by the GGUF file it serves. `okf serve` also binds loopback
 only and refuses a non-loopback `Host` unless you pass `--allow-remote`. See
 [`docs/release-notes-0.18.0.md`](docs/release-notes-0.18.0.md).
+
+0.21.1 is a patch release: no public API, router op, CLI verb, MCP tool,
+setting, schema or server change. It moves the `mordant` pin to `=0.13.0`
+(additive Rust APIs only; chunking, linting and parsing behavior are unchanged)
+and refreshes the version and documentation. See
+[`docs/release-notes-0.21.1.md`](docs/release-notes-0.21.1.md).
 
 0.21.0 adds **Canette**, the lean session-only server, and `okf serve --mode
 session`. Session mode serves the 37 session ops plus `ping`, `status` and the
@@ -241,9 +247,9 @@ one build serves CPU, CUDA and DirectML. These builds expect **ONNX Runtime
 
 ```bash
 okf --version --json    # {version, contract, features, ort, lbug}
-okf --version           # okf 0.21.0
+okf --version           # okf 0.21.1
 canette --version --json  # same five keys; features [], ort null
-canette --version       # canette 0.21.0
+canette --version       # canette 0.21.1
 ```
 
 `contract` is the op contract (`okf-ops/1`), `features` is the same list

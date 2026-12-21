@@ -929,13 +929,15 @@ mod canette_acceptance {
     }
 
     fn start(bin: &str, db: &Path, args: &[&str], extra: &[&str]) -> Canette {
+        let stderr_path = db.with_extension("stderr.log");
+        let stderr = std::fs::File::create(&stderr_path).expect("stderr log");
         let mut child = Command::new(bin)
             .args(args)
             .args(["--db-path", db.to_str().unwrap()])
             .args(extra)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(stderr))
             .spawn()
             .unwrap_or_else(|err| panic!("spawn {bin}: {err}"));
         let record = PathBuf::from(format!("{}.serve.json", db.to_string_lossy()));
@@ -950,11 +952,20 @@ mod canette_acceptance {
                 }
             }
             if let Some(status) = child.try_wait().unwrap() {
-                panic!("canette exited before writing its record: {status}");
+                let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                panic!("canette exited before writing its record: {status}: {log}");
             }
             assert!(began.elapsed() < Duration::from_secs(60), "no record");
             std::thread::sleep(Duration::from_millis(25));
         }
+    }
+
+    /// Touch the Ladybug extension cache in this process first: two fresh
+    /// canette processes on a cold CI cache would race INSTALL vector/fts
+    /// (the in-process mutex does not span processes).
+    fn warm_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(router(&dir, "warm.db"));
     }
 
     fn call(client: &OpHttpClient, op: &str, params: Json) -> Result<Json> {
@@ -976,6 +987,7 @@ mod canette_acceptance {
 
     #[test]
     fn canette_serves_session_ops_and_refuses_graph_ops() {
+        warm_extensions();
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("session.db");
         let owner = canette(&db, &["--idle-exit", "60"]);
@@ -1113,6 +1125,7 @@ mod canette_acceptance {
 
     #[test]
     fn canette_refuses_a_second_owner_and_exits_when_idle() {
+        warm_extensions();
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("locked.db");
         let owner = canette(&db, &[]);
@@ -1163,6 +1176,7 @@ mod canette_acceptance {
     #[cfg(all(feature = "cli", feature = "mcp"))]
     #[test]
     fn okf_serve_mode_session_uses_the_same_subset() {
+        warm_extensions();
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("okf-session.db");
         let owner = start(

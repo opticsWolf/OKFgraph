@@ -3382,7 +3382,7 @@ dependencies = [
 
 [[package]]
 name = "okfgraph"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "assert_cmd",
  "axum",
@@ -3422,7 +3422,7 @@ dependencies = [
 
 [[package]]
 name = "okfgraph-pdf"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "bobine",
  "serde_json",
@@ -3430,7 +3430,7 @@ dependencies = [
 
 [[package]]
 name = "okfgraph-py"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "okfgraph",
  "pyo3",

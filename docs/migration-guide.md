@@ -1,7 +1,26 @@
-# Migration guide — Python 0.15 and 0.16 to 0.17.0, 0.17 to 0.18.0, 0.18 to 0.19.0, and 0.19 to 0.20.0
+# Migration guide — Python 0.15 and 0.16 to 0.17.0, 0.17 to 0.18.0, 0.18 to 0.19.0, 0.19 to 0.20.0, and 0.20 to 0.21.0
 
 See [`docs/README.md`](README.md) for the documentation map and
 [`quickref.md`](quickref.md) for the new command/op surface.
+
+## From 0.20 to 0.21
+
+- **No schema or op-contract change.** Schema stays v12 and `okf-ops/1` keeps
+  the same 85 graph ops; no existing op or setting changed shape.
+- **Session mode is additive.** `okf serve --mode session` (default remains
+  `--mode full`) serves only the 37 session ops plus `ping`/`status` and the
+  lease/shutdown routes. Graph ops and job submissions are refused with HTTP
+  403 `FEATURE_DISABLED` naming session mode (`fields.mode = "session"`,
+  remedy naming `--mode full`); no model is loaded. The lean `canette` binary
+  runs the same server core with session mode as its only mode.
+- **Lean server build and release assets.** `cargo build --release
+  --no-default-features --features server --bin canette` produces a binary
+  whose tree has no `ort`, `image` or `rusqlite`. Release archives now carry
+  `canette` next to `okf` and `okf-mcp`.
+- **Client control ops.** `ping` and `status` are session control ops on the
+  `okf-ops/1` envelope (`okfgraph.client.CONTROL_OPS` in Python, accepted by
+  `OkfClient::call_raw`/`OpHttpClient::request`); the 85 graph `OPS` are
+  unchanged.
 
 ## From 0.19 to 0.20
 

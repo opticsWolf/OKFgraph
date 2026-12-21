@@ -1,4 +1,4 @@
-# Manual release gate — OKFgraph 0.20.0
+# Manual release gate — OKFgraph 0.21.0
 
 Documentation for the release is indexed in [`docs/README.md`](README.md);
 operators should use [`docs/quickref.md`](quickref.md) during sign-off.
@@ -11,7 +11,7 @@ CUDA/ORT environment required by the full differential matrix.
 The full GPU-dependent parity suite is a **manual release gate** run on the
 maintainer's CUDA workstation before publishing a stable release. It must be
 recorded in the release evidence. No self-hosted GitHub runner is required for
-0.20.0.
+0.21.0.
 
 ## Pins announced in the CHANGELOG
 
@@ -158,7 +158,7 @@ Store a short release note beside the parity output, for example
 `parity/out/release-gate.md`, containing:
 
 ```text
-release: 0.20.0
+release: 0.21.0
 python-core-in-tree: false
 commit: <sha>
 oracle: python-oracle-0.15.0 via parity/tools/oracle.py
@@ -173,12 +173,16 @@ date: <UTC date>
 
 ## Release condition
 
-A stable 0.20.0 may be published only when:
+A stable 0.21.0 may be published only when:
 
-- hosted CI is green on Windows x64, Linux x86_64 and macOS arm64;
+- hosted CI is green on Windows x64, Linux x86_64 and macOS arm64 (including
+  the `server`-only build, `check_canette_tree.py` and the session tests);
 - the manual GPU matrix above is green and recorded;
 - the paired benchmark meets the parity gate in `docs/performance-findings.md`;
 - coverage and all surface gates are green;
 - the wheel contains the thin facade, the native extension and the bundled
   `okfgraph/_plugin` converter, with no Python core implementation;
+- the release workflow builds and smokes `okf`, `okf-mcp` and the lean
+  `canette` (no `ort`, `image` or `rusqlite`) and attaches all three to the
+  release archive with `SHA256SUMS`;
 - one tag publishes one PyPI project.

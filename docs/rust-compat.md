@@ -4,7 +4,7 @@ This is the executable form of §5 of `docs/plan-rust-core.md`. Every unchecked
 item is a release blocker for its stage. Status values: `open`, `wip`,
 `covered`, `waived` (waivers require the parity report).
 
-**Status note (0.20.0):** sections A–D keep their M0–M3 planning granularity;
+**Status note (0.21.0):** sections A–D keep their M0–M3 planning granularity;
 they are exercised end-to-end by the differential matrix, semantic DB dumps
 and fuzz properties rather than by ticking each box. Sections E–J record the
 binding contract for the shipped release.
@@ -86,6 +86,13 @@ Command and environment lookup: [`docs/quickref.md`](quickref.md).
       `OKFGRAPH_NO_SERVER=1` opts out (`check_client.py`).
 - [x] UDS client smoke: `check_uds.py` runs in the Linux/macOS wheel jobs and
       exercises the public `OKFClient` over a real Unix socket.
+- [x] 0.21: `okf serve --mode session` and the lean `canette` binary accept
+      the 37 session ops plus `ping`/`status` and the lease/shutdown routes;
+      graph ops and jobs answer 403 `FEATURE_DISABLED` naming session mode
+      (`fields.mode = "session"`), `/health` reports `mode: "session"` and 39
+      accepted ops, no model is loaded, and `--mode full` (the default) keeps
+      the 85-op surface unchanged. `check_canette_tree.py` keeps `canette`'s
+      `server`-only tree free of `ort`, `image` and `rusqlite`.
 
 ## E1. External lanes (BUG-013)
 
@@ -103,7 +110,8 @@ Command and environment lookup: [`docs/quickref.md`](quickref.md).
 - [x] `from okfgraph import OKFRouter` and `OKFClient` (`check_facade.py`)
 - [x] `okfgraph.errors`: classes, codes, `envelope()`
 - [x] `okfgraph.models`: `ConceptModel`, `ChunkModel`, `ImageAssetModel`
-- [x] `okfgraph.client`: `OKFClient`, `OPS`, `discover`, `serve_file_for`,
+- [x] `okfgraph.client`: `OKFClient`, `OPS`, `CONTROL_OPS` (0.21:
+      `ping`/`status`), `discover`, `serve_file_for`,
       `token_for`, `connect` (0.18), including `reembed_job()` through the HTTP
       job lane (`check_client.py`, `check_jobs.py`).
 - [x] `okfgraph.settings` constants and 52-row table view (`check_facade.py`)

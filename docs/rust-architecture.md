@@ -1,4 +1,4 @@
-# Rust architecture (0.20.0)
+# Rust architecture (0.21.0)
 
 This is the architecture of the shipped implementation. The older
 `docs/architecture.md` is retained as historical Python 0.15 design evidence.
@@ -10,7 +10,9 @@ See [`docs/README.md`](README.md) for the full documentation map and
 One `Router` owns one database. The HTTP server `okf serve`, the stdio MCP
 server, the CLI and the Python facade either create that owner or borrow a
 live one through the discovery file `<db>.serve.json`. A stale discovery file
-is verified against `GET /health` before use.
+is verified against `GET /health` before use. Since 0.21 the same server core
+also runs as `canette`, the lean session-only binary (`--mode session` as its
+default and only mode; see below).
 
 All ops run through `Router::call`. The server serializes them with one
 per-owner `op_lock`; writes additionally take a 300 s inter-process
@@ -70,6 +72,33 @@ the discovery record, the token and a Unix socket. `/health` reports `auth`,
 while they borrow an owner; the blocking client's `OpHttpClient::lease`
 renews it on a thread until its guard drops.
 
+## Session mode and Canette (0.21, M1b)
+
+`ServerMode` (`full`, the default, or `session`) travels in `ServeOptions`
+into `AppState`. In `session` mode `/ops/<op>` accepts the 37 `SESSION_OPS`
+(schema v12 transcript, blob, plan, history and session ops) plus the control
+ops `ping` and `status`; `/leases`, `/admin/shutdown`, `/health`, the discovery
+record, `<db>.lock`, the BLAKE3 blob store and the 1,000-write checkpoint
+policy are the same code as a full owner. Any other op (or any job submission)
+is refused with HTTP 403 `FEATURE_DISABLED` on the normal `okf-ops/1`
+envelope: the message names session mode, `fields.mode = "session"`, the
+remedy names `--mode full`, and there is no new contract name. `/health` adds
+`mode: "session"` and advertises the 39 accepted ops (`37 + ping + status`);
+`/ops` returns the same subset. No model is ever loaded in session mode:
+the embedder, vision and reranker pools stay lazy and `/health.pins` reports
+`engine_loaded: false`. In `full` mode the `/health` payload and every
+existing op are unchanged.
+
+`canette` is a root-package `[[bin]]` (`src/bin/canette.rs`, `required-features
+= ["server"]`) that parses the same settings sources and serve flags and calls
+`server::serve_with` with `mode: ServerMode::Session`. Built with
+`--no-default-features --features server`, its dependency tree has no `ort`,
+`image`, `rusqlite`, `libsqlite3-sys` or `bobine` (`scripts/check_canette_tree.py`,
+run in CI with the session test); the graph database stays because the session
+tables are schema v12. The release workflow builds, smokes (`--version --json`
+with `--canette`), stages and attaches `canette` next to `okf` and `okf-mcp`.
+Size and cold-start measurements are in `CHANGELOG.md` under 0.21.0.
+
 ## Features and the client build
 
 The crate is split by feature so a program that only talks to an owner links
@@ -87,7 +116,9 @@ none of the engines:
 The defaults are `store`, `producer-sqlite`, `embed`, `external` and
 `vision`. An op whose feature is missing answers `FEATURE_DISABLED`.
 `scripts/check_client_tree.py` keeps `client` free of lbug, SQLite, ORT,
-tokenizers, hf-hub, ndarray, bobine, image and axum.
+tokenizers, hf-hub, ndarray, bobine, image and axum; `server` alone is enough
+to build the `canette` binary (no `embed`, `vision`, `external` or
+`producer-sqlite`), and `scripts/check_canette_tree.py` enforces its tree.
 
 ## Op contract
 
@@ -99,7 +130,10 @@ features and the op catalog, and `OkfClient::connect` refuses another major
 (`CONTRACT_MISMATCH`). The recorded fixtures in `tests/contract/okf-ops-1/`
 cannot change without a new major (`scripts/check_contract_fixtures.py`).
 
-The 0.20.0 catalog has **85 router ops**. 0.20 added 37 session ops (module
+The 0.21.0 catalog has **85 router ops**. 0.21 adds no graph op: it adds
+session mode and the session-only control ops `ping` and `status`
+(`SESSION_CONTROL_OPS`, accepted by the server and client in session mode but
+not part of `OP_NAMES` or Python `OPS`). 0.20 added 37 session ops (module
 `session`: `blob`, `transcript`, `plan`, `history`, `export`) over the schema
 v12 tables; they write through `session::write`, which wraps
 `Store::with_write_tx` and runs a Ladybug `CHECKPOINT` every 1,000 session
@@ -122,8 +156,9 @@ facade delegates each one without adding Python-side logic.
 finds the owner and its token, `with_token` pins one by hand, `job_events`
 returns a `JobEvents` whose `next` yields one event, and `take_lease`,
 `renew_lease`, `release_lease` and `shutdown` cover the owner's lifetime.
-The 0.19 and 0.20 additions use the same typed `Op` path and HTTP
-`/ops/<op>` route.
+The 0.19, 0.20 and 0.21 additions use the same typed `Op` path and HTTP
+`/ops/<op>` route (0.21's `ping`/`status` are server-handled session control
+ops on the same envelope).
 
 ## Vector spaces and pins
 

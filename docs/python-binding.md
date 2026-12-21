@@ -1,4 +1,4 @@
-# Python binding guide (0.20.0)
+# Python binding guide (0.21.0)
 
 The Python package is a facade over the native Rust core. It deliberately
 supports only the documented public surface. For commands, ops and environment
@@ -30,7 +30,9 @@ Also available:
   `session_*`, each also a router facade method), `OKFClient(url, timeout=600.0, token=None)`,
   `discover`, `serve_file_for`, `token_for(db_path)` and `connect(db_path)`
   (0.18: the owner's bearer token; `OKFClient` falls back to
-  `$OKFGRAPH_TOKEN`)
+  `$OKFGRAPH_TOKEN`). `okfgraph.client.CONTROL_OPS = ("ping", "status")` are
+  the session-mode control ops accepted by `OKFClient.call` on a session
+  owner; they are not in the 85 `OPS` and have no `OKFRouter` method.
 - `okfgraph.errors` exception classes and `envelope()`
 - `okfgraph.models` Pydantic models
 - `okfgraph.settings` constants and a read-only settings view

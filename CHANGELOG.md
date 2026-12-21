@@ -4,7 +4,7 @@ All notable changes to OKFgraph are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com); entries are grouped from
 commit history, newest first.
 
-## [0.21.0] — unreleased
+## [0.21.0] — 2026-12-21
 
 ### Added
 
@@ -34,8 +34,9 @@ commit history, newest first.
 - **Release assets.** `release.yml` builds `canette` per platform with
   `--no-default-features --features server`, smokes it with
   `scripts/check_binary_version.py --canette`, and stages/attaches it next to
-  `okf` and `okf-mcp` (not released here). `docs/binaries-README.txt`, README
-  and `docs/quickref.md` document Canette and session mode.
+  `okf` and `okf-mcp` on release. `docs/binaries-README.txt`, README,
+  `docs/quickref.md`, `docs/rust-architecture.md`, `docs/release-notes-0.21.0.md`
+  and the website document Canette and session mode.
 - **Measured release numbers** (Windows x64, 2026-12-21, release profile with
   `strip = true`, `lto = "thin"`, `codegen-units = 1`):
   - binary size: `okf` 46,862,336 bytes (44.69 MiB) vs `canette` 24,941,568
@@ -45,6 +46,12 @@ commit history, newest first.
     (about 1%)**, as opening LadybugDB dominates both;
   - `--version` process time (median of 15 runs): `okf` 13.5 ms vs `canette`
     9.8 ms — **3.7 ms faster (about 27%)**.
+
+### Changed
+
+- **Version and docs.** Crate, Python binding and PDF addon are `0.21.0`;
+  README, quick reference, Rust architecture, migration guide, release notes
+  and the website describe Canette, `--mode session` and the lean build.
 
 ### Pins
 

@@ -1,4 +1,4 @@
-# OKFgraph 0.20.0
+# OKFgraph 0.21.0
 
 [![PyPI](https://img.shields.io/badge/pypi-okfgraph-blue)](https://pypi.org/project/okfgraph/)
 [![crates.io](https://img.shields.io/crates/v/okfgraph.svg)](https://crates.io/crates/okfgraph)
@@ -34,6 +34,15 @@ with Server-Sent Event progress, adds client leases, `--idle-exit` and
 a llama.cpp host by the GGUF file it serves. `okf serve` also binds loopback
 only and refuses a non-loopback `Host` unless you pass `--allow-remote`. See
 [`docs/release-notes-0.18.0.md`](docs/release-notes-0.18.0.md).
+
+0.21.0 adds **Canette**, the lean session-only server, and `okf serve --mode
+session`. Session mode serves the 37 session ops plus `ping`, `status` and the
+lease/shutdown routes with no model ever loaded; any graph op is refused with
+a structured error naming the mode on the same `okf-ops/1` contract. `canette`
+is the same server core in that mode as its only mode, built from this
+repository with the `server` feature alone (no ONNX Runtime, vision codecs or
+SQLite in its tree) and shipped next to `okf` and `okf-mcp` in the release
+archives. See [`docs/release-notes-0.21.0.md`](docs/release-notes-0.21.0.md).
 
 0.20.0 adds schema v12 agent session state: append-only transcripts with
 forks, compactions and content blobs; revisioned plans whose conflicts come
@@ -198,8 +207,8 @@ with embroider's, in either direction. The known families are `embeddinggemma-2`
 ### Rust crate
 
 ```toml
-okfgraph = "0.20"                                   # everything, as the wheel
-okfgraph = { version = "0.20", default-features = false, features = ["client"] }
+okfgraph = "0.21"                                   # everything, as the wheel
+okfgraph = { version = "0.21", default-features = false, features = ["client"] }
 ```
 
 The defaults (`store`, `producer-sqlite`, `embed`, `external`, `vision`) build
@@ -232,8 +241,9 @@ one build serves CPU, CUDA and DirectML. These builds expect **ONNX Runtime
 
 ```bash
 okf --version --json    # {version, contract, features, ort, lbug}
-okf --version           # okf 0.20.0, unchanged
+okf --version           # okf 0.21.0
 canette --version --json  # same five keys; features [], ort null
+canette --version       # canette 0.21.0
 ```
 
 `contract` is the op contract (`okf-ops/1`), `features` is the same list

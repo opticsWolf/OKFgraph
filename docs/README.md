@@ -1,6 +1,6 @@
 # Documentation index
 
-OKFgraph 0.20.0 is Rust-first. This index separates current documentation
+OKFgraph 0.21.0 is Rust-first. This index separates current documentation
 from historical design and release records. When a historical document
 conflicts with a current one, the current one wins.
 
@@ -10,9 +10,10 @@ conflicts with a current one, the current one wins.
 | --- | --- |
 | [`../README.md`](../README.md) | Install, quick start, surfaces, architecture overview |
 | [`quickref.md`](quickref.md) | One-page CLI/Python/ops/settings/env/error reference |
-| [`rust-architecture.md`](rust-architecture.md) | Runtime model, server access/jobs/lifetime, store, search, ingest, packaging |
+| [`rust-architecture.md`](rust-architecture.md) | Runtime model, session mode/Canette, server access/jobs/lifetime, store, search, ingest, packaging |
 | [`python-binding.md`](python-binding.md) | Supported Python public API and failure behavior |
-| [`migration-guide.md`](migration-guide.md) | Upgrading from Python 0.15 |
+| [`migration-guide.md`](migration-guide.md) | Upgrading from Python 0.15 through 0.20 to 0.21 |
+| [`release-notes-0.21.0.md`](release-notes-0.21.0.md) | Canette, `okf serve --mode session`, lean server build and release assets |
 | [`release-notes-0.20.0.md`](release-notes-0.20.0.md) | Schema v12 session state: transcripts, plans, run history; 37 session ops; periodic checkpoints |
 | [`release-notes-0.19.0.md`](release-notes-0.19.0.md) | Schema v11 provenance, annotations and code-entity vectors; consumer-owned embedding pins |
 | [`release-notes-0.18.0.md`](release-notes-0.18.0.md) | Bearer token on `okf serve`, jobs and events, leases, idle exit, GGUF pins |

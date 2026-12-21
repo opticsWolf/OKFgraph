@@ -1,4 +1,4 @@
-# Quick reference — OKFgraph 0.20.0
+# Quick reference — OKFgraph 0.21.0
 
 One-page reference for the Rust-backed release. For explanation, see
 [`docs/rust-architecture.md`](rust-architecture.md) and
@@ -17,6 +17,14 @@ Use one of `cpu` or `gpu`, never both. Supported: Windows x64, Linux x86_64,
 macOS arm64; Python 3.12–3.14. One wheel carries the facade, the Rust core and
 the native PDF/Office plugin; `pdf` remains an accepted alias.
 
+**Upgrading from 0.20 to 0.21:** no schema, op-contract or default-server
+change (`okf serve --mode full` is unchanged; schema stays v12 and the 85-op
+`okf-ops/1` vocabulary is unchanged). New: `okf serve --mode session` (and
+the lean `canette` binary) serves the 37 session ops plus `ping`/`status` and
+the lease/shutdown routes, refuses graph ops with `FEATURE_DISABLED` naming
+session mode, and never loads a model. Release archives now carry `canette`
+next to `okf` and `okf-mcp`.
+
 **Upgrading from 0.17 to 0.18:** `okf serve` wants a bearer token on every
 route but `GET /health` (401 `AUTH_REQUIRED`), binds loopback only, and
 refuses a non-loopback `Host` (421 `HOST_REFUSED`). The token is in
@@ -29,8 +37,8 @@ storage (49 → 53, one way). Back up `graph.db` (and `graph.db.wal`) first.
 Rust crate:
 
 ```toml
-okfgraph = "0.20"                      # store, producer-sqlite, embed, external, vision
-okfgraph = { version = "0.20", default-features = false, features = ["client"] }
+okfgraph = "0.21"                      # store, producer-sqlite, embed, external, vision
+okfgraph = { version = "0.21", default-features = false, features = ["client"] }
 ```
 
 Features: `meta` (settings, model metadata, ops, contract), `client` (async
@@ -78,8 +86,9 @@ usage, `1` state/outcome error.
 `producer-sqlite` among them), `ort` is the ONNX Runtime release the build
 expects (`1.31.1`; the runtime is loaded dynamically) and `lbug` the ladybug
 crate version. `null` means the engine is not compiled in. Plain
-`okf --version` still prints `okf 0.20.0` on one line, and
-`okf --version --json` is the form a program parses.
+`okf --version` still prints `okf 0.21.0` on one line,
+`canette --version` prints `canette 0.21.0`, and `--version --json` is the
+form a program parses.
 
 `okf ingest --kind pdf --pdf-path` takes one or more files, folders, or
 `*?` patterns. Multiple matches are deduplicated and sorted; the result is a
@@ -205,7 +214,10 @@ op answers `FEATURE_DISABLED` with `fields.mode = "session"` and a remedy
 naming `--mode full`. The wire contract stays `okf-ops/1`; `/health` adds
 `mode: "session"` and lists the 37 session ops + `ping` + `status` (39). Build
 canette lean with `cargo build --release --no-default-features --features
-server --bin canette` (no `ort`, `image` or `rusqlite`).
+server --bin canette` (no `ort`, `image` or `rusqlite`). `ping` returns
+`{pong: true, mode: "session"}` and `status` returns the same data as
+`/health` inside the `okf-ops/1` envelope; `okfgraph.client.CONTROL_OPS`
+names both for the Python client while the 85 graph `OPS` stay unchanged.
 
 ```python
 from okfgraph import OKFClient, connect, discover, token_for

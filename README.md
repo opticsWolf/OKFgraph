@@ -89,7 +89,7 @@ inside the wheel. What isn't needed isn't installed.
 | **Doctor** | `okf doctor`: 0–100 health score, safe `--fix` that never touches `reviewed: true`, `--strict` CI gate, cache/stale/lock probes |
 | **Export** | OKF round-trip with See Also / Cited By enrichment and index files, or `--flavor obsidian` (`[[Title]]` wikilinks, no index files, edge-lossless re-import) |
 | **Images** | Caption-based (`mode=text`) or image-content (`mode=optional`/`omni`) with content-hash dedup and the `okf-asset://` protocol; standalone `ingest kind="image"` (single file or directory) and image-aware `reembed --images strict\|reembed\|demote`; unsafe asset ids are refused |
-| **Surfaces** | Python (`OKFRouter`, `OKFClient`), 30-command `okf` CLI (29 from 0.15 plus `settings`), 11 MCP tools over stdio or `/mcp`, and one `okf serve` owner over TCP or POSIX UDS serving all 85 router ops |
+| **Surfaces** | Python (`OKFRouter`, `OKFClient`), 30-command `okf` CLI (29 from 0.15 plus `settings`), 11 MCP tools over stdio or `/mcp`, and one `okf serve` owner over TCP or POSIX UDS serving all 85 router ops; `okf serve --mode session` (and the lean `canette` binary built with `server` alone) serves only the 37 session ops plus `ping` and `status`, with no model loaded |
 | **Jobs** | In-memory HTTP job lane; `reembed`, `import_files`, `import_bundle`, `sync`, `produce`, `reindex` and `export_bundle` run as jobs, one at a time, with progress over `GET /jobs/<id>/events` (SSE) and cooperative cancel |
 
 ---
@@ -210,12 +210,19 @@ Runtime, bobine or image codecs (CI checks the tree). Other features: `meta`,
 
 ### Standalone binaries
 
-Every release also attaches `okf` and `okf-mcp` built for Windows x64 (zip),
-Linux x64 and macOS arm64 (tar.gz), named
+Every release also attaches `okf`, `okf-mcp` and `canette` built for Windows
+x64 (zip), Linux x64 and macOS arm64 (tar.gz), named
 `okfgraph-<version>-<target-triple>.<ext>` with a `SHA256SUMS` file and one
-`.sha256` per archive. Each archive carries the two binaries, the
+`.sha256` per archive. Each archive carries the three binaries, the
 `okfgraph_pdf` plugin (`pdf` and Office import loads it from the binary's own
 directory), the licence files and a short README.
+
+Canette is the lean session-only server: the same server core as `okf serve`
+in `--mode session` as its default and only mode, built from this repository
+with `cargo build --release --no-default-features --features server --bin
+canette`. Its dependency tree has no `ort`, `image` or `rusqlite` (the graph
+database stays, because the session tables are schema v12). See
+[Canette and session mode](#canette-and-session-mode).
 
 They do not link ONNX Runtime: it is loaded dynamically (`load-dynamic`), so
 one build serves CPU, CUDA and DirectML. These builds expect **ONNX Runtime
@@ -226,6 +233,7 @@ one build serves CPU, CUDA and DirectML. These builds expect **ONNX Runtime
 ```bash
 okf --version --json    # {version, contract, features, ort, lbug}
 okf --version           # okf 0.20.0, unchanged
+canette --version --json  # same five keys; features [], ort null
 ```
 
 `contract` is the op contract (`okf-ops/1`), `features` is the same list
@@ -380,7 +388,7 @@ in `error.fields.crash_report`.
 | `okf import [FILE...] [--all] [--prune-missing] [--mode text] [--force]` | Delta-aware import; TOML `[[roots]]` or `--root ALIAS=PATH` add named roots; `--bundle-path DIR` pins one tree |
 | `okf produce --from sqlite --source DB --output-dir DIR` | Generate a bundle from SQLite; lint pre-flighted, CLI-only |
 | `okf detach [--bundle-path DIR] [--no-verify] [--force]` | End the mirror: the DB becomes the artifact |
-| `okf serve --listen HOST:PORT\|unix:///PATH` | One owner for HTTP ops, jobs and `/mcp`; writes `<db>.serve.json` |
+| `okf serve --listen HOST:PORT\|unix:///PATH [--mode full\|session]` | One owner for HTTP ops, jobs and `/mcp`; writes `<db>.serve.json`. `--mode session` serves only the 37 session ops plus `ping` and `status` |
 | `okf init`, `okf model-info`, `okf shell`, `okf reindex`, `okf reembed [--dry-run] [--images strict\|reembed\|demote]`, `okf broken-links`, `okf repair-links`, `okf retitle-thoughts`, `okf deleted-*`, `okf delete ID`, `okf update`, `okf supersede`, `okf setup` | Setup, cache inspection, REPL, index rebuild, link/thought/soft-delete maintenance, frontmatter writes, skills and extensions |
 
 Only commands that embed text (`search` except `--rank ppr`, `import`,
@@ -413,6 +421,39 @@ It exposes:
   (Server-Sent Events), cancel
 - `POST /leases`, renew and release; `POST /admin/shutdown`
 - `/mcp` with all 11 annotated MCP tools
+
+### Canette and session mode
+
+A workspace's session database (`<workspace>/.silk/session.okf`) only needs
+the 37 session ops (transcript, blob, plan, history and session
+export/import). Two ways to serve exactly that surface from this repository:
+
+```bash
+okf serve --mode session --db-path .silk/session.okf --port 0 --idle-exit 300
+canette --db-path .silk/session.okf --port 0 --idle-exit 300
+```
+
+- `--mode full` (the default) is unchanged: every `okf-ops/1` op, jobs and
+  `/mcp`. `--mode session` accepts the 37 session ops plus the control ops
+  `ping` and `status`, and the lease/shutdown endpoints; any other op is
+  refused with a structured `FEATURE_DISABLED` error on the same `okf-ops/1`
+  envelope naming session mode (`fields.mode = "session"`). No model is ever
+  loaded in session mode.
+- `canette` is a binary target from this package (`[[bin]]` with
+  `required-features = ["server"]`) that defaults to and only accepts session
+  mode. Build it lean:
+
+```bash
+cargo build --release --no-default-features --features server --bin canette
+cargo tree -p okfgraph --no-default-features --features server   # no ort, image or rusqlite
+```
+
+- It shares the server core: the same `<db>.lock` locking, leases,
+  `--idle-exit`, discovery record (`<db>.serve.json`), HTTP loop, BLAKE3 blob
+  store and checkpoint policy as `okf serve`. `/health` in session mode adds
+  `mode: "session"` and lists the accepted ops (`37 + ping + status`).
+- Size and cold-start numbers against `okf` are recorded in
+  [`CHANGELOG.md`](CHANGELOG.md) under 0.21.0.
 
 Since 0.18 every route but `GET /health` wants the bearer token `okf serve`
 writes to `<db>.serve.token` (readable only by its user; the discovery record

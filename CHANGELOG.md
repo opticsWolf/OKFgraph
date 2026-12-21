@@ -4,7 +4,47 @@ All notable changes to OKFgraph are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com); entries are grouped from
 commit history, newest first.
 
-## [Unreleased]
+## [0.21.0] — unreleased
+
+### Added
+
+- **Canette, the lean session-only server (M1b).** A `canette` binary target
+  (`src/bin/canette.rs`, `[[bin]]` with `required-features = ["server"]`) in
+  this repository runs the same server core as `okf serve` in session mode as
+  its default and only mode. It takes the same settings, `<db>.lock` locking,
+  leases, `--idle-exit`, `<db>.serve.json` discovery record, HTTP loop,
+  BLAKE3 blob store and checkpoint policy; nothing is forked. It uses the
+  session ops (schema v12), `ping`/`status`, the lease and shutdown routes,
+  and refuses every other op with a structured `FEATURE_DISABLED` error on
+  the `okf-ops/1` envelope naming session mode (`fields.mode = "session"`).
+  It can also be called as `canette --version --json` (same five keys;
+  `features` is `[]`, `ort` is `null`).
+- **`okf serve --mode session`** (default `--mode full`, unchanged): serves
+  the 37 session ops plus `ping`, `status` and the lease/shutdown routes; a
+  graph op (or job submission) is refused with HTTP 403 and `FEATURE_DISABLED`
+  naming session mode; `/health` adds `mode: "session"` and lists the 39
+  accepted ops (`/ops` returns the same subset). No model is ever loaded in
+  session mode; the wire contract stays `okf-ops/1`.
+- **Lean build profile.** `cargo build --no-default-features --features server`
+  builds (and builds `canette`); `cargo tree -p okfgraph --no-default-features
+  --features server` has no `ort`, `image` or `rusqlite`
+  (`scripts/check_canette_tree.py`, wired into CI with the session test).
+  The existing `cfg` gates on `embed`/`vision` were sufficient; no default
+  build behaviour changed.
+- **Release assets.** `release.yml` builds `canette` per platform with
+  `--no-default-features --features server`, smokes it with
+  `scripts/check_binary_version.py --canette`, and stages/attaches it next to
+  `okf` and `okf-mcp` (not released here). `docs/binaries-README.txt`, README
+  and `docs/quickref.md` document Canette and session mode.
+- **Measured release numbers** (Windows x64, 2026-12-21, release profile with
+  `strip = true`, `lto = "thin"`, `codegen-units = 1`):
+  - binary size: `okf` 46,862,336 bytes (44.69 MiB) vs `canette` 24,941,568
+    bytes (23.79 MiB) — **20.9 MiB smaller (46.8%)**;
+  - cold start to a `GET /health` answer on a fresh session database (median
+    of 12 runs): `okf serve` 485.7 ms vs `canette` 479.8 ms — **5.9 ms faster
+    (about 1%)**, as opening LadybugDB dominates both;
+  - `--version` process time (median of 15 runs): `okf` 13.5 ms vs `canette`
+    9.8 ms — **3.7 ms faster (about 27%)**.
 
 ### Pins
 

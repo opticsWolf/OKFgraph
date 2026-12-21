@@ -195,7 +195,17 @@ okf serve --listen unix:///tmp/okfgraph.sock     # POSIX UDS
 okf serve --port 0 --idle-exit 600               # exit after 10 idle minutes
 okf serve --no-auth                              # no bearer token (warns)
 okf serve --listen 0.0.0.0:8765 --allow-remote   # non-loopback: opt in
+okf serve --mode session --port 0                # 37 session ops + ping/status, no model
+canette --db-path .silk/session.okf --port 0     # lean session-only binary (same core)
 ```
+
+`--mode session` (and `canette`, whose only mode is session) accepts the 37
+session ops plus `ping` and `status` and the lease/shutdown routes; any other
+op answers `FEATURE_DISABLED` with `fields.mode = "session"` and a remedy
+naming `--mode full`. The wire contract stays `okf-ops/1`; `/health` adds
+`mode: "session"` and lists the 37 session ops + `ping` + `status` (39). Build
+canette lean with `cargo build --release --no-default-features --features
+server --bin canette` (no `ort`, `image` or `rusqlite`).
 
 ```python
 from okfgraph import OKFClient, connect, discover, token_for

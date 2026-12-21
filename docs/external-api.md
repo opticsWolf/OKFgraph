@@ -7,6 +7,31 @@ API and the Cohere/Jina rerank API, so llama-server, TEI, vLLM and
 `python -m embroider.serve` all fit; this page says exactly which parts
 okfgraph reads.
 
+For a host that must not link ONNX Runtime (Brocart, D12), build with the
+opt-in `http-embed` feature instead of `embed`:
+
+```toml
+okfgraph = { ..., default-features = false, features = ["server", "http-embed"] }
+```
+
+`http-embed` implies `external` and links no `ort`. The typed per-graph
+selection API is `okfgraph::embed::http`: `HttpBackend::new(HttpEndpoint::new(url))`
+plus optional `.with_image(...)` / `.with_rerank(...)`, then `.apply(&settings)`
+for that graph (the hosting process supplies the bearer token through the
+environment variable named by `.token_env(...)`). The same selection can be
+written as the flat `Settings` fields above. `Settings.batch_size` (default
+32) is the embedding batch size, and up to 4 batch requests are sent
+concurrently (bounded; configurable through `open_with_options` in Rust).
+
+Batching and base64 vectors: text and image embedding requests ask for
+`encoding_format: "base64"` (little-endian f32 bytes); a host that answers
+plain JSON float arrays is accepted and the client falls back to JSON arrays
+for subsequent batches. `embroider-plugin` 0.1.0 does not implement
+`encoding_format` yet (it ignores the field and returns JSON float arrays);
+the change it needs is to read `encoding_format` on `/v1/embeddings` (and
+`/v1/images/embeddings`) and encode `data[].embedding` as standard base64 of
+little-endian f32 bytes when it equals `"base64"`.
+
 ## Endpoints and auth
 
 `endpoint_url`, `image_endpoint_url` and `rerank_endpoint_url` may be
@@ -63,7 +88,8 @@ adds `text_partner` and `text_partner_space`.
 
 The `space` string is what the graph pins (see `/health` → `pins`). A
 host whose space differs from the graph's is refused with
-`SPACE_PIN_MISMATCH`.
+`SPACE_PIN_MISMATCH` naming both the graph pin and the session's reported
+space, before any embedding request is sent.
 
 A host without an identity row (llama-server, TEI, vLLM) is a *declared*
 host. okfgraph gives it the space `declared/<embed_family>@<model_id>:<dim>`,

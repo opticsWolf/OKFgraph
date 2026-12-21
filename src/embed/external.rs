@@ -40,9 +40,16 @@ impl fmt::Display for Refusal {
 }
 
 fn outage(url: &str, err: &reqwest::Error, remedy: &str) -> OkfError {
+    let mut detail = err.to_string();
+    let mut source = std::error::Error::source(err);
+    while let Some(cause) = source {
+        detail.push_str(": ");
+        detail.push_str(&cause.to_string());
+        source = cause.source();
+    }
     OkfError::new(
         "EXTERNAL_UNAVAILABLE",
-        format!("EXTERNAL_UNAVAILABLE|{url} is unreachable: {err}"),
+        format!("EXTERNAL_UNAVAILABLE|{url} is unreachable: {detail}"),
     )
     .field("endpoint", Json::String(url.into()))
     .remedy(remedy)
@@ -350,6 +357,19 @@ fn http_client(timeout: Duration) -> Result<Client> {
 /// Decode one `data[]` row: a JSON float array (the fallback every OpenAI
 /// host answers) or a base64 string of little-endian f32 bytes, which is what
 /// `encoding_format: "base64"` asks for. The bool says which shape arrived.
+/// Whether a refusal means the endpoint did not accept the `encoding_format`
+/// field, so the JSON-array fallback should be tried without it.
+fn base64_field_refused(message: &str) -> bool {
+    [
+        " refused 400",
+        " refused 415",
+        " refused 422",
+        " refused 501",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
 fn decode_embedding(row: &Json, url: &str) -> std::result::Result<(Vec<f32>, bool), Refusal> {
     let value = row
         .get("embedding")
@@ -378,8 +398,10 @@ fn decode_embedding(row: &Json, url: &str) -> std::result::Result<(Vec<f32>, boo
                 )));
             }
             let values = bytes
-                .chunks_exact(4)
-                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
                 .collect();
             Ok((values, true))
         }
@@ -959,14 +981,28 @@ impl ExternalEmbedder {
             payload.insert("encoding_format".into(), Json::String("base64".into()));
         }
         let url = format!("{}/embeddings", self.base);
-        let body = post_json(
-            &self.client,
-            &url,
-            &Json::Object(payload),
-            &self.headers,
-            &self.remedy(),
-        )
-        .map_err(|Refusal(message)| external_error(message))?;
+        let mut payload = Json::Object(payload);
+        let body = match post_json(&self.client, &url, &payload, &self.headers, &self.remedy()) {
+            Ok(body) => body,
+            Err(Refusal(message)) if send_base64 && base64_field_refused(&message) => {
+                if let Some(object) = payload.as_object_mut() {
+                    object.remove("encoding_format");
+                }
+                let body = post_json(&self.client, &url, &payload, &self.headers, &self.remedy())
+                    .map_err(|Refusal(message)| external_error(message))?;
+                if let Ok(mut state) = self.state.lock() {
+                    if !matches!(state.base64, Some(true)) {
+                        state.base64 = Some(false);
+                        tracing::debug!(
+                            "[embedding] {} refused encoding_format=base64; using JSON arrays",
+                            self.base
+                        );
+                    }
+                }
+                body
+            }
+            Err(Refusal(message)) => return Err(external_error(message)),
+        };
         let rows = body
             .get("data")
             .and_then(Json::as_array)
@@ -1921,14 +1957,38 @@ impl ExternalVision {
             payload.insert("encoding_format".into(), Json::String("base64".into()));
         }
         let url = format!("{}/images/embeddings", self.base);
-        let body = match post_json(
-            &self.client,
-            &url,
-            &Json::Object(payload),
-            &self.headers,
-            &self.remedy(),
-        ) {
+        let mut payload = Json::Object(payload);
+        let first = post_json(&self.client, &url, &payload, &self.headers, &self.remedy());
+        let body = match first {
             Ok(body) => body,
+            Err(Refusal(message)) if send_base64 && base64_field_refused(&message) => {
+                if let Some(object) = payload.as_object_mut() {
+                    object.remove("encoding_format");
+                }
+                let body =
+                    match post_json(&self.client, &url, &payload, &self.headers, &self.remedy()) {
+                        Ok(body) => body,
+                        Err(Refusal(message)) => {
+                            if message.contains("is unreachable")
+                                || message.contains("EXTERNAL_UNAVAILABLE")
+                            {
+                                *self.broken.lock().expect("vision state mutex") =
+                                    Some(message.clone());
+                            }
+                            return Err(external_error(message));
+                        }
+                    };
+                if let Ok(mut state) = self.base64.lock() {
+                    if !matches!(*state, Some(true)) {
+                        *state = Some(false);
+                        tracing::debug!(
+                            "[embedding] {} refused encoding_format=base64; using JSON arrays",
+                            self.base
+                        );
+                    }
+                }
+                body
+            }
             Err(Refusal(message)) => {
                 if message.contains("is unreachable") || message.contains("EXTERNAL_UNAVAILABLE") {
                     *self.broken.lock().expect("vision state mutex") = Some(message.clone());
@@ -2206,6 +2266,8 @@ impl VisionEncoder for ExternalVision {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::embed::check_engine_pins;
+    use std::sync::Arc;
 
     #[test]
     fn gguf_counter_reads_a_vocabulary_header() {
@@ -2448,5 +2510,895 @@ mod tests {
         assert_eq!(select_gguf(&two, "b.gguf").unwrap().stem, "b");
         assert!(select_gguf(&two, "c.gguf").is_none());
         assert!(select_gguf(&[plain], "x").is_none());
+    }
+
+    // ── stub HTTP host for the HTTP backend tests ──────────────────────────
+
+    #[derive(Clone, Debug)]
+    struct StubRequest {
+        method: String,
+        path: String,
+        headers: std::collections::HashMap<String, String>,
+        body: Json,
+    }
+
+    struct StubReply {
+        status: u16,
+        body: String,
+        delay: Duration,
+    }
+
+    impl StubReply {
+        fn json(status: u16, body: Json) -> Self {
+            Self {
+                status,
+                body: body.to_string(),
+                delay: Duration::ZERO,
+            }
+        }
+
+        fn raw(status: u16, body: impl Into<String>) -> Self {
+            Self {
+                status,
+                body: body.into(),
+                delay: Duration::ZERO,
+            }
+        }
+
+        fn after(mut self, delay: Duration) -> Self {
+            self.delay = delay;
+            self
+        }
+    }
+
+    struct StubServer {
+        url: String,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl StubServer {
+        fn start<F>(handler: F) -> Self
+        where
+            F: Fn(&StubRequest) -> StubReply + Send + Sync + 'static,
+        {
+            use std::net::TcpListener;
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+            listener.set_nonblocking(true).expect("nonblocking stub");
+            let url = format!("http://{}", listener.local_addr().expect("addr"));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_thread = Arc::clone(&stop);
+            let handler = Arc::new(handler);
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+            let handle = std::thread::spawn(move || {
+                let _ = ready_tx.send(());
+                while !stop_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            // Accepted sockets can inherit non-blocking mode on
+                            // Windows; make the per-connection stream blocking.
+                            let _ = stream.set_nonblocking(false);
+                            let handler = Arc::clone(&handler);
+                            std::thread::spawn(move || {
+                                let Some(request) = read_stub_request(&mut stream) else {
+                                    return;
+                                };
+                                let reply = handler(&request);
+                                if !reply.delay.is_zero() {
+                                    std::thread::sleep(reply.delay);
+                                }
+                                let reason = match reply.status {
+                                    200 => "OK",
+                                    400 => "Bad Request",
+                                    404 => "Not Found",
+                                    500 => "Internal Server Error",
+                                    501 => "Not Implemented",
+                                    _ => "Status",
+                                };
+                                let wire = format!(
+                                    "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    reply.status,
+                                    reply.body.len(),
+                                    reply.body
+                                );
+                                let _ = std::io::Write::write_all(&mut stream, wire.as_bytes());
+                                let _ = std::io::Write::flush(&mut stream);
+                            });
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => {
+                            // Transient accept errors must not drop the
+                            // listening socket under parallel tests.
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                }
+            });
+            let _ = ready_rx.recv();
+            Self {
+                url,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn url(&self) -> &str {
+            &self.url
+        }
+    }
+
+    impl Drop for StubServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn read_stub_request(stream: &mut std::net::TcpStream) -> Option<StubRequest> {
+        use std::io::Read;
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let read = stream.read(&mut chunk).ok()?;
+            if read == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..read]);
+            if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end - 4]).into_owned();
+        let mut lines = head.split("\r\n");
+        let mut first = lines.next()?.split_whitespace();
+        let method = first.next()?.to_string();
+        let path = first.next()?.to_string();
+        let mut headers = std::collections::HashMap::new();
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            }
+        }
+        let len: usize = headers
+            .get("content-length")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        while buf.len() < header_end + len {
+            let read = stream.read(&mut chunk).ok()?;
+            if read == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..read]);
+        }
+        let end = (header_end + len).min(buf.len());
+        let body = if end > header_end {
+            serde_json::from_slice(&buf[header_end..end]).unwrap_or(Json::Null)
+        } else {
+            Json::Null
+        };
+        Some(StubRequest {
+            method,
+            path,
+            headers,
+            body,
+        })
+    }
+
+    fn embroider_row(id: &str, kind: &str, dim: usize, space: Option<&str>) -> Json {
+        let mut row = json!({
+            "id": id,
+            "object": "model",
+            "kind": kind,
+            "engine": "embroider",
+            "engine_version": "0.17.1",
+            "contract": "0.15",
+            "revision": "rev",
+            "device": "cpu",
+            "precision": "fp32",
+            "max_length": 2048,
+            "family": "text-model",
+            "dim": dim,
+            "native_dim": dim,
+            "ladder": [dim],
+        });
+        if let Some(space) = space {
+            row["space"] = Json::String(space.into());
+        }
+        row
+    }
+
+    fn deterministic_vector(text: &str, dim: usize) -> Vec<f32> {
+        let seed: i64 = text.bytes().map(i64::from).sum();
+        (0..dim as i64)
+            .map(|index| (((seed + index * 37) % 1000 - 500) as f32) / 500.0)
+            .collect()
+    }
+
+    fn base64_vector(vector: &[f32]) -> String {
+        let mut bytes = Vec::with_capacity(vector.len() * 4);
+        for value in vector {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    fn http_settings(url: &str, model: &str, dim: i64) -> Settings {
+        Settings {
+            backend: "external".into(),
+            endpoint_url: url.into(),
+            model_id: model.into(),
+            embedding_dim: dim,
+            embed_identity: "auto".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn embroider_http_lane_probes_identity_maps_requests_and_decodes_base64() {
+        use std::sync::Mutex;
+        let seen = Arc::new(Mutex::new(Vec::<StubRequest>::new()));
+        let seen_handler = Arc::clone(&seen);
+        let host = StubServer::start(move |request| {
+            seen_handler.lock().unwrap().push(request.clone());
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/v1/models") => StubReply::json(
+                    200,
+                    json!({"object": "list", "data": [
+                        embroider_row(
+                            "owner/text-model",
+                            "embed",
+                            64,
+                            Some("embroider/owner/text-model@rev:fp32:64:2048:text_embed:v1"),
+                        )
+                    ]}),
+                ),
+                ("POST", "/v1/embeddings") => {
+                    let inputs = request.body["input"].as_array().expect("input array");
+                    let rows: Vec<Json> = inputs
+                        .iter()
+                        .map(|value| {
+                            let text = value.as_str().expect("input string");
+                            json!({"embedding": base64_vector(&deterministic_vector(text, 64))})
+                        })
+                        .collect();
+                    StubReply::json(200, json!({"data": rows}))
+                }
+                ("POST", "/tokenize") => StubReply::json(200, json!({"tokens": [0], "count": 5})),
+                _ => StubReply::json(404, json!({"error": "not found"})),
+            }
+        });
+        let token_env = format!("OKF_HTTP_EMBED_TEST_TOKEN_{}", std::process::id());
+        std::env::set_var(&token_env, "s3cret");
+        let mut settings = http_settings(host.url(), "owner/text-model", 64);
+        settings.api_key_env = token_env.clone();
+        let engine = ExternalEmbedder::open_with_timeout(&settings, Duration::from_secs(5))
+            .expect("open embroider stub");
+        assert_eq!(engine.model_id(), "owner/text-model");
+        assert_eq!(engine.dim(), 64);
+        assert_eq!(engine.precision(), "fp32");
+        assert_eq!(
+            engine.space().as_deref(),
+            Some("embroider/owner/text-model@rev:fp32:64:2048:text_embed:v1")
+        );
+        assert_eq!(engine.max_len(), 2048);
+
+        let vectors = engine
+            .encode_many(&["hello".into(), "world".into()], "Query")
+            .expect("encode batch");
+        assert_eq!(vectors.len(), 2);
+        assert_eq!(vectors[0], deterministic_vector("hello", 64));
+        assert_eq!(vectors[1], deterministic_vector("world", 64));
+        assert_eq!(engine.count_tokens("anything").unwrap(), 5);
+        assert_eq!(engine.counter().unwrap(), "server-tokenize");
+        let report = engine.spec_report().unwrap();
+        assert_eq!(report["encoding_format"], json!("base64"));
+        assert_eq!(report["batch_size"], json!(32));
+
+        let requests = seen.lock().unwrap();
+        let embed = requests
+            .iter()
+            .find(|request| request.path == "/v1/embeddings")
+            .expect("embed request");
+        assert_eq!(embed.body["model"], json!("owner/text-model"));
+        assert_eq!(embed.body["input"], json!(["hello", "world"]));
+        assert_eq!(embed.body["task"], json!("Query"));
+        assert_eq!(embed.body["encoding_format"], json!("base64"));
+        assert!(embed.body.get("dimensions").is_none());
+        assert_eq!(
+            embed.headers.get("authorization").map(String::as_str),
+            Some("Bearer s3cret")
+        );
+        drop(requests);
+        std::env::remove_var(&token_env);
+    }
+
+    #[test]
+    fn http_embedding_falls_back_to_json_arrays_and_reports_mapping_errors() {
+        use std::sync::Mutex;
+        let seen = Arc::new(Mutex::new(Vec::<StubRequest>::new()));
+        let seen_handler = Arc::clone(&seen);
+        let host = StubServer::start(move |request| {
+            seen_handler.lock().unwrap().push(request.clone());
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/v1/models") => StubReply::json(
+                    200,
+                    json!({"data": [
+                        embroider_row(
+                            "owner/text-model",
+                            "embed",
+                            64,
+                            Some("embroider/owner/text-model@rev:fp32:64:2048:text_embed:v1"),
+                        )
+                    ]}),
+                ),
+                ("POST", "/v1/embeddings") => {
+                    let inputs = request.body["input"].as_array().expect("input array");
+                    let first = inputs.first().and_then(Json::as_str).unwrap_or_default();
+                    match first {
+                        "refuse" => StubReply::raw(500, "boom"),
+                        "invalid-json" => StubReply::raw(200, "not json"),
+                        "missing" => StubReply::json(200, json!({"data": [{}]})),
+                        "short" => StubReply::json(200, json!({"data": []})),
+                        "bad-base64" => StubReply::json(
+                            200,
+                            json!({"data": [{"embedding": "!!!not-base64!!!"}]}),
+                        ),
+                        _ => {
+                            let rows: Vec<Json> = inputs
+                                .iter()
+                                .map(|value| {
+                                    let text = value.as_str().unwrap_or_default();
+                                    json!({"embedding": deterministic_vector(text, 64)})
+                                })
+                                .collect();
+                            StubReply::json(200, json!({"data": rows}))
+                        }
+                    }
+                }
+                _ => StubReply::json(404, json!({"error": "not found"})),
+            }
+        });
+        let settings = http_settings(host.url(), "owner/text-model", 64);
+        let engine = ExternalEmbedder::open_with_timeout(&settings, Duration::from_secs(5))
+            .expect("open embroider stub");
+        let vector = engine
+            .encode_one("json", "Document")
+            .expect("fallback vector");
+        assert_eq!(vector, deterministic_vector("json", 64));
+        assert_eq!(
+            engine.spec_report().unwrap()["encoding_format"],
+            json!("json")
+        );
+        engine
+            .encode_one("second", "Document")
+            .expect("second vector");
+        {
+            let requests = seen.lock().unwrap();
+            let embeds: Vec<&StubRequest> = requests
+                .iter()
+                .filter(|request| request.path == "/v1/embeddings")
+                .collect();
+            assert_eq!(embeds.len(), 2);
+            assert_eq!(embeds[0].body["encoding_format"], json!("base64"));
+            assert!(
+                embeds[1].body.get("encoding_format").is_none(),
+                "after the JSON-array fallback the request stops asking for base64"
+            );
+        }
+
+        let short = engine.encode_one("short", "Document").unwrap_err();
+        assert_eq!(short.code, "INTERNAL");
+        assert!(
+            short.message.contains("expected 1 embeddings, got 0"),
+            "{}",
+            short.message
+        );
+        let missing = engine.encode_one("missing", "Document").unwrap_err();
+        assert_eq!(missing.code, "INTERNAL");
+        assert!(
+            missing.message.contains("row without an embedding"),
+            "{}",
+            missing.message
+        );
+        let bad64 = engine.encode_one("bad-base64", "Document").unwrap_err();
+        assert_eq!(bad64.code, "INTERNAL");
+        assert!(bad64.message.contains("not base64"), "{}", bad64.message);
+        let refused = engine.encode_one("refuse", "Document").unwrap_err();
+        assert_eq!(refused.code, "INTERNAL");
+        assert!(
+            refused.message.contains("refused 500") && refused.message.contains("boom"),
+            "{}",
+            refused.message
+        );
+        let invalid = engine.encode_one("invalid-json", "Document").unwrap_err();
+        assert_eq!(invalid.code, "INTERNAL");
+        assert!(
+            invalid.message.contains("invalid JSON response"),
+            "{}",
+            invalid.message
+        );
+    }
+
+    #[test]
+    fn http_image_and_rerank_lanes_map_their_wire() {
+        use std::sync::Mutex;
+        let image_seen = Arc::new(Mutex::new(Vec::<StubRequest>::new()));
+        let image_handler = Arc::clone(&image_seen);
+        let image_host = StubServer::start(move |request| {
+            image_handler.lock().unwrap().push(request.clone());
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/v1/models") => {
+                    let mut row = embroider_row(
+                        "owner/vision-model",
+                        "vision",
+                        64,
+                        Some("embroider/owner/vision-model@rev:fp32:64:0:image_embed:v1"),
+                    );
+                    row["text_partner"] = json!("owner/text-model");
+                    row["text_partner_space"] =
+                        json!("embroider/owner/text-model@rev:fp32:64:2048:text_embed:v1");
+                    StubReply::json(200, json!({"data": [row]}))
+                }
+                ("POST", "/v1/images/embeddings") => {
+                    let images = request.body["image"].as_array().expect("image list");
+                    let rows: Vec<Json> = images
+                        .iter()
+                        .map(|_| json!({"embedding": base64_vector(&vec![0.25f32; 64])}))
+                        .collect();
+                    StubReply::json(200, json!({"data": rows}))
+                }
+                _ => StubReply::json(404, json!({"error": "not found"})),
+            }
+        });
+        let image_settings = Settings {
+            image_backend: "external".into(),
+            image_endpoint_url: image_host.url().into(),
+            image_model_id: Some("owner/vision-model".into()),
+            model_id: "owner/text-model".into(),
+            embedding_dim: 64,
+            ..Default::default()
+        };
+        let vision = ExternalVision::open_with_timeout(&image_settings, Duration::from_secs(5))
+            .expect("open vision stub");
+        let bytes = b"\x89PNG fake image bytes";
+        let vector = vision.encode_image(bytes).expect("image vector");
+        assert_eq!(vector, vec![0.25f32; 64]);
+        assert_eq!(vision.text_partner(), "owner/text-model");
+        assert_eq!(
+            vision.space(),
+            Some("embroider/owner/vision-model@rev:fp32:64:0:image_embed:v1")
+        );
+        let image_requests = image_seen.lock().unwrap();
+        let image_request = image_requests
+            .iter()
+            .find(|request| request.path == "/v1/images/embeddings")
+            .expect("image request");
+        assert_eq!(image_request.body["model"], json!("owner/vision-model"));
+        assert_eq!(image_request.body["encoding_format"], json!("base64"));
+        let encoded = image_request.body["image"][0].as_str().unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap(),
+            bytes
+        );
+
+        let rerank_seen = Arc::new(Mutex::new(Vec::<StubRequest>::new()));
+        let rerank_handler = Arc::clone(&rerank_seen);
+        let rerank_host = StubServer::start(move |request| {
+            rerank_handler.lock().unwrap().push(request.clone());
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/v1/models") => StubReply::json(
+                    200,
+                    json!({"data": [
+                        embroider_row("owner/rerank-model", "rerank", 0, None)
+                    ]}),
+                ),
+                ("POST", "/v1/rerank") => StubReply::json(
+                    200,
+                    json!({"results": [
+                        {"index": 1, "relevance_score": 3.0},
+                        {"index": 0, "relevance_score": 1.0}
+                    ]}),
+                ),
+                _ => StubReply::json(404, json!({"error": "not found"})),
+            }
+        });
+        let rerank_settings = Settings {
+            rerank_backend: "external".into(),
+            rerank_endpoint_url: format!("{}/v1/rerank", rerank_host.url()),
+            rerank_model_id: "owner/rerank-model".into(),
+            ..Default::default()
+        };
+        let reranker =
+            ExternalReranker::open_with_timeout(&rerank_settings, Duration::from_secs(5))
+                .expect("open rerank stub");
+        let scores = reranker
+            .score_many(&[("query", "doc a"), ("query", "doc bbb")])
+            .expect("scores");
+        assert_eq!(scores, vec![1.0, 3.0]);
+        let rerank_requests = rerank_seen.lock().unwrap();
+        let rerank_request = rerank_requests
+            .iter()
+            .find(|request| request.path == "/v1/rerank")
+            .expect("rerank request");
+        assert_eq!(rerank_request.body["model"], json!("owner/rerank-model"));
+        assert_eq!(rerank_request.body["query"], json!("query"));
+        assert_eq!(
+            rerank_request.body["documents"],
+            json!(["doc a", "doc bbb"])
+        );
+        assert_eq!(rerank_request.body["top_n"], json!(2));
+    }
+
+    #[test]
+    fn http_lanes_map_timeouts_to_typed_errors() {
+        let embed_host = StubServer::start(|request| match request.path.as_str() {
+            "/v1/models" => StubReply::json(
+                200,
+                json!({"data": [
+                    embroider_row(
+                        "owner/text-model",
+                        "embed",
+                        64,
+                        Some("embroider/owner/text-model@rev:fp32:64:2048:text_embed:v1"),
+                    )
+                ]}),
+            ),
+            "/v1/embeddings" => {
+                StubReply::json(200, json!({"data": []})).after(Duration::from_millis(250))
+            }
+            _ => StubReply::json(404, json!({})),
+        });
+        let settings = http_settings(embed_host.url(), "owner/text-model", 64);
+        let engine = ExternalEmbedder::open_with_options(&settings, Duration::from_millis(80), 1)
+            .expect("open fast-timeout embedder");
+        let started = std::time::Instant::now();
+        let err = engine.encode_one("slow", "Query").unwrap_err();
+        assert_eq!(err.code, "EXTERNAL_UNAVAILABLE");
+        assert!(err.message.contains("unreachable"), "{}", err.message);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout took {:?}",
+            started.elapsed()
+        );
+
+        let vision_host = StubServer::start(|request| match request.path.as_str() {
+            "/v1/models" => {
+                let mut row = embroider_row(
+                    "owner/vision-model",
+                    "vision",
+                    64,
+                    Some("embroider/owner/vision-model@rev:fp32:64:0:image_embed:v1"),
+                );
+                row["text_partner"] = json!("owner/text-model");
+                row["text_partner_space"] =
+                    json!("embroider/owner/text-model@rev:fp32:64:2048:text_embed:v1");
+                StubReply::json(200, json!({"data": [row]}))
+            }
+            "/v1/images/embeddings" => {
+                StubReply::json(200, json!({"data": []})).after(Duration::from_millis(250))
+            }
+            _ => StubReply::json(404, json!({})),
+        });
+        let vision_settings = Settings {
+            image_backend: "external".into(),
+            image_endpoint_url: vision_host.url().into(),
+            image_model_id: Some("owner/vision-model".into()),
+            model_id: "owner/text-model".into(),
+            embedding_dim: 64,
+            ..Default::default()
+        };
+        let vision = ExternalVision::open_with_timeout(&vision_settings, Duration::from_millis(80))
+            .expect("open fast-timeout vision");
+        let started = std::time::Instant::now();
+        let err = vision.encode_image(b"bytes").unwrap_err();
+        assert_eq!(err.code, "EXTERNAL_UNAVAILABLE");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout took {:?}",
+            started.elapsed()
+        );
+        // A timed-out host is marked broken for the session: the next call
+        // fails immediately without waiting for another timeout.
+        let again = vision.encode_image(b"bytes").unwrap_err();
+        assert_eq!(again.code, "EXTERNAL_UNAVAILABLE");
+        assert!(again.message.contains("unreachable"), "{}", again.message);
+
+        let rerank_host = StubServer::start(|request| match request.path.as_str() {
+            "/v1/models" => StubReply::json(
+                200,
+                json!({"data": [embroider_row("owner/rerank-model", "rerank", 0, None)]}),
+            ),
+            "/v1/rerank" => {
+                StubReply::json(200, json!({"results": []})).after(Duration::from_millis(250))
+            }
+            _ => StubReply::json(404, json!({})),
+        });
+        let rerank_settings = Settings {
+            rerank_backend: "external".into(),
+            rerank_endpoint_url: rerank_host.url().into(),
+            rerank_model_id: "owner/rerank-model".into(),
+            ..Default::default()
+        };
+        let reranker =
+            ExternalReranker::open_with_timeout(&rerank_settings, Duration::from_millis(80))
+                .expect("open fast-timeout reranker");
+        let started = std::time::Instant::now();
+        let err = reranker.score("query", &["doc".into()]).unwrap_err();
+        assert_eq!(err.code, "INTERNAL");
+        assert!(err.message.contains("unreachable"), "{}", err.message);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn http_backend_refuses_a_pinned_space_naming_both() {
+        let host = StubServer::start(|request| match request.path.as_str() {
+            "/v1/models" => StubReply::json(
+                200,
+                json!({"data": [
+                    embroider_row(
+                        "owner/text-model",
+                        "embed",
+                        64,
+                        Some("embroider/owner/text-model@newrev:fp32:64:2048:text_embed:v1"),
+                    )
+                ]}),
+            ),
+            _ => StubReply::json(404, json!({})),
+        });
+        let settings = http_settings(host.url(), "owner/text-model", 64);
+        let engine = ExternalEmbedder::open_with_timeout(&settings, Duration::from_secs(5))
+            .expect("open embroider stub");
+        let pinned = "embroider/owner/text-model@oldrev:fp32:64:2048:text_embed:v1";
+        let landed = "embroider/owner/text-model@newrev:fp32:64:2048:text_embed:v1";
+        let pins = json!({
+            "empty": false,
+            "pinned": {
+                "model_id": "owner/text-model",
+                "precision": "fp32",
+                "embedding_dim": 64,
+                "space": pinned,
+            }
+        });
+        let err = check_engine_pins(&settings, &pins, &engine).expect_err("pin mismatch");
+        assert_eq!(err.code, "SPACE_PIN_MISMATCH");
+        assert_eq!(err.fields["pinned"], json!(pinned));
+        assert_eq!(err.fields["configured"], json!(landed));
+        assert_eq!(err.fields["db_pin"], json!(pinned));
+        assert_eq!(err.fields["engine_pin"], json!(landed));
+        assert_eq!(err.fields["differs"], json!("revision"));
+        assert!(
+            err.message.contains(pinned) && err.message.contains(landed),
+            "the refusal names both pins: {}",
+            err.message
+        );
+
+        // Host model and width guards also name both sides before any vector
+        // is requested.
+        let engine_settings = |model: &str, dim: i64| Settings {
+            model_id: model.into(),
+            embedding_dim: dim,
+            ..http_settings(host.url(), model, dim)
+        };
+        let wrong_model = ExternalEmbedder::open(&engine_settings("owner/other-model", 64))
+            .expect_err("model mismatch");
+        assert_eq!(wrong_model.code, "CONFIG_INVALID");
+        assert!(
+            wrong_model.message.contains("owner/text-model")
+                && wrong_model.message.contains("owner/other-model"),
+            "{}",
+            wrong_model.message
+        );
+        let wrong_dim = ExternalEmbedder::open(&engine_settings("owner/text-model", 32))
+            .expect_err("dim mismatch");
+        assert_eq!(wrong_dim.code, "CONFIG_INVALID");
+        assert!(
+            wrong_dim.message.contains("64-wide") && wrong_dim.message.contains("32-wide"),
+            "{}",
+            wrong_dim.message
+        );
+    }
+
+    #[test]
+    fn http_embedding_retries_without_base64_when_endpoint_rejects_the_field() {
+        use std::sync::Mutex;
+        let seen = Arc::new(Mutex::new(Vec::<StubRequest>::new()));
+        let seen_handler = Arc::clone(&seen);
+        let host = StubServer::start(move |request| {
+            seen_handler.lock().unwrap().push(request.clone());
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/v1/models") => StubReply::json(
+                    200,
+                    json!({"data": [
+                        embroider_row(
+                            "owner/text-model",
+                            "embed",
+                            64,
+                            Some("embroider/owner/text-model@rev:fp32:64:2048:text_embed:v1"),
+                        )
+                    ]}),
+                ),
+                ("POST", "/v1/embeddings") => {
+                    if request.body.get("encoding_format").is_some() {
+                        StubReply::raw(400, "unknown field encoding_format")
+                    } else {
+                        let rows: Vec<Json> = request.body["input"]
+                            .as_array()
+                            .expect("input array")
+                            .iter()
+                            .map(|value| {
+                                let text = value.as_str().unwrap_or_default();
+                                json!({"embedding": deterministic_vector(text, 64)})
+                            })
+                            .collect();
+                        StubReply::json(200, json!({"data": rows}))
+                    }
+                }
+                _ => StubReply::json(404, json!({})),
+            }
+        });
+        let engine = ExternalEmbedder::open(&http_settings(host.url(), "owner/text-model", 64))
+            .expect("open host rejecting encoding_format");
+        let vector = engine.encode_one("hello", "Query").expect("array result");
+        assert_eq!(vector, deterministic_vector("hello", 64));
+        engine.encode_one("again", "Query").expect("second");
+        assert_eq!(
+            engine.spec_report().unwrap()["encoding_format"],
+            json!("json")
+        );
+        let requests = seen.lock().unwrap();
+        let embeds: Vec<&StubRequest> = requests
+            .iter()
+            .filter(|request| request.path == "/v1/embeddings")
+            .collect();
+        assert_eq!(embeds.len(), 3, "first batch retried once, second did not");
+        assert!(embeds[0].body.get("encoding_format").is_some());
+        assert!(embeds[1].body.get("encoding_format").is_none());
+        assert!(embeds[2].body.get("encoding_format").is_none());
+    }
+
+    #[test]
+    fn http_embeddings_batch_by_setting_and_bound_concurrency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let posts = Arc::new(AtomicUsize::new(0));
+        let batch_lengths = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let in_handler = Arc::clone(&inflight);
+        let peak_handler = Arc::clone(&peak);
+        let posts_handler = Arc::clone(&posts);
+        let lengths_handler = Arc::clone(&batch_lengths);
+        let host = StubServer::start(move |request| match request.path.as_str() {
+            "/v1/models" => StubReply::json(
+                200,
+                json!({"data": [
+                    embroider_row(
+                        "owner/text-model",
+                        "embed",
+                        64,
+                        Some("embroider/owner/text-model@rev:fp32:64:2048:text_embed:v1"),
+                    )
+                ]}),
+            ),
+            "/v1/embeddings" => {
+                posts_handler.fetch_add(1, Ordering::SeqCst);
+                let now = in_handler.fetch_add(1, Ordering::SeqCst) + 1;
+                peak_handler.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(60));
+                in_handler.fetch_sub(1, Ordering::SeqCst);
+                let inputs = request.body["input"].as_array().expect("input array");
+                lengths_handler.lock().unwrap().push(inputs.len());
+                let rows: Vec<Json> = inputs
+                    .iter()
+                    .map(|value| {
+                        let text = value.as_str().unwrap_or_default();
+                        json!({"embedding": base64_vector(&deterministic_vector(text, 64))})
+                    })
+                    .collect();
+                StubReply::json(200, json!({"data": rows}))
+            }
+            _ => StubReply::json(404, json!({})),
+        });
+        let mut settings = http_settings(host.url(), "owner/text-model", 64);
+        settings.batch_size = 8;
+        let engine = ExternalEmbedder::open_with_options(&settings, Duration::from_secs(5), 3)
+            .expect("open batch stub");
+        let texts: Vec<String> = (0..40).map(|index| format!("chunk-{index}")).collect();
+        let vectors = engine
+            .encode_many(&texts, "Document")
+            .expect("batched encode");
+        assert_eq!(vectors.len(), texts.len());
+        for (index, vector) in vectors.iter().enumerate() {
+            assert_eq!(
+                *vector,
+                deterministic_vector(&texts[index], 64),
+                "batch order is preserved at {index}"
+            );
+        }
+        assert_eq!(posts.load(Ordering::SeqCst), 5, "40 / 8 = 5 requests");
+        let mut lengths = batch_lengths.lock().unwrap().clone();
+        lengths.sort_unstable();
+        assert_eq!(lengths, vec![8, 8, 8, 8, 8]);
+        let peak = peak.load(Ordering::SeqCst);
+        assert!(
+            (2..=3).contains(&peak),
+            "bounded concurrency should overlap batches but stay <= 3, got {peak}"
+        );
+        let report = engine.spec_report().unwrap();
+        assert_eq!(report["batch_size"], json!(8));
+        assert_eq!(report["concurrency"], json!(3));
+    }
+
+    #[cfg(feature = "store")]
+    #[test]
+    fn graph_refuses_http_space_mismatch_before_any_embedding_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let embed_posts = Arc::new(AtomicUsize::new(0));
+        let posts = Arc::clone(&embed_posts);
+        let host = StubServer::start(move |request| match request.path.as_str() {
+            "/v1/models" => StubReply::json(
+                200,
+                json!({"data": [
+                    embroider_row(
+                        "owner/text-model",
+                        "embed",
+                        64,
+                        Some("embroider/owner/text-model@newrev:fp32:64:2048:text_embed:v1"),
+                    )
+                ]}),
+            ),
+            "/v1/embeddings" => {
+                posts.fetch_add(1, Ordering::SeqCst);
+                StubReply::json(200, json!({"data": [{"embedding": vec![0.0f32; 64]}]}))
+            }
+            _ => StubReply::json(404, json!({})),
+        });
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("graph.db");
+        crate::store::Store::init(&db, 64).expect("init");
+        let base = Settings {
+            db_path: db.to_string_lossy().into_owned(),
+            model_id: "owner/text-model".into(),
+            embedding_dim: 64,
+            ..Default::default()
+        };
+        let store = crate::store::Store::open_writable(&base).expect("open store");
+        store
+            .write("CREATE (:Concept {id: 'seed'})", vec![])
+            .expect("seed concept");
+        store
+            .set_meta_text(
+                "embedding_space",
+                "embroider/owner/text-model@oldrev:fp32:64:2048:text_embed:v1",
+            )
+            .expect("pin space");
+        store
+            .set_meta_text("embedding_model", "owner/text-model")
+            .expect("pin model");
+        store
+            .set_meta_int("embedding_precision", 32)
+            .expect("pin precision");
+        drop(store);
+
+        let settings = Settings {
+            db_path: db.to_string_lossy().into_owned(),
+            ..http_settings(host.url(), "owner/text-model", 64)
+        };
+        let router = crate::ops::Router::open(&settings).expect("open router");
+        let mut params = Map::new();
+        params.insert("texts".into(), json!(["hello"]));
+        let err = router.call("embed", &params).expect_err("pin refusal");
+        assert_eq!(err.code, "SPACE_PIN_MISMATCH");
+        assert_eq!(embed_posts.load(Ordering::SeqCst), 0);
     }
 }

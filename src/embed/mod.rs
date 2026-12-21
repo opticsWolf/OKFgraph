@@ -1100,7 +1100,8 @@ pub fn check_engine_pins(settings: &Settings, pins: &Json, engine: &dyn Embedder
             return Err(pin_mismatch(
                 "SPACE_PIN_MISMATCH",
                 format!(
-                    "graph vectors live in another space than this session's ({detail}). \
+                    "graph vectors live in another space than this session's ({detail}): \
+                     graph pinned '{pinned}', session reports '{landed}'. \
                      Vectors from different spaces must never mix."
                 ),
                 Json::String(pinned.into()),

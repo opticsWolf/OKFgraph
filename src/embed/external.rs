@@ -2220,6 +2220,15 @@ impl Reranker for ExternalReranker {
         ExternalReranker::precision(self)
     }
 
+    fn precision_label(&self) -> Option<&'static str> {
+        ExternalReranker::precision(self).and_then(|precision| match precision {
+            "fp32" => Some("fp32"),
+            "fp16" => Some("fp16"),
+            "int8" => Some("int8"),
+            _ => None,
+        })
+    }
+
     fn spec_report(&self) -> Json {
         ExternalReranker::spec_report(self)
     }

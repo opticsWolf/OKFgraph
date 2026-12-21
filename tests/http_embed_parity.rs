@@ -18,7 +18,7 @@
 #![cfg(all(feature = "store", feature = "embed", feature = "external"))]
 
 use okfgraph::embed::external::ExternalEmbedder;
-use okfgraph::embed::{Embedder, NativeEmbedder, Task};
+use okfgraph::embed::{Embedder, NativeEmbedder, RerankerPool, Task};
 use okfgraph::settings::Settings;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
@@ -29,6 +29,8 @@ use std::time::{Duration, Instant};
 
 const MODEL: &str = "jinaai/jina-embeddings-v5-text-nano-retrieval";
 const MODEL_REPO_DIR: &str = "models--jinaai--jina-embeddings-v5-text-nano-retrieval";
+const RERANK_MODEL: &str = "cross-encoder/ms-marco-MiniLM-L-6-v2";
+const RERANK_REPO_DIR: &str = "models--cross-encoder--ms-marco-MiniLM-L-6-v2";
 const DIM: i64 = 256;
 const BATCH_SIZE: usize = 32;
 const CONCURRENCY: usize = 4;
@@ -88,9 +90,9 @@ fn hub_cache() -> PathBuf {
     base.join(".cache").join("huggingface").join("hub")
 }
 
-fn model_cached(cache_dir: Option<&str>) -> bool {
+fn repo_cached(repo_dir: &str, cache_dir: Option<&str>) -> bool {
     let hub = cache_dir.map(PathBuf::from).unwrap_or_else(hub_cache);
-    let snapshots = hub.join(MODEL_REPO_DIR).join("snapshots");
+    let snapshots = hub.join(repo_dir).join("snapshots");
     let Ok(entries) = std::fs::read_dir(&snapshots) else {
         return false;
     };
@@ -106,23 +108,26 @@ struct Host {
 }
 
 impl Host {
-    fn spawn(binary: &PathBuf) -> Result<Self, String> {
+    fn spawn(binary: &PathBuf, model: &str, dim: Option<i64>) -> Result<Self, String> {
+        let mut args = vec![
+            "--listen".to_string(),
+            "127.0.0.1:0".to_string(),
+            "--model".to_string(),
+            model.to_string(),
+            "--device".to_string(),
+            "cpu".to_string(),
+            "--precision".to_string(),
+            "fp32".to_string(),
+        ];
+        if let Some(dim) = dim {
+            args.push("--dim".to_string());
+            args.push(dim.to_string());
+        }
+        args.push("--idle".to_string());
+        args.push("0".to_string());
         let mut command = Command::new(binary);
         command
-            .args([
-                "--listen",
-                "127.0.0.1:0",
-                "--model",
-                MODEL,
-                "--device",
-                "cpu",
-                "--precision",
-                "fp32",
-                "--dim",
-                &DIM.to_string(),
-                "--idle",
-                "0",
-            ])
+            .args(args)
             .env("HF_HUB_OFFLINE", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -222,7 +227,7 @@ fn http_and_in_process_vectors_match_and_bulk_throughput_is_reported() {
         batch_size: BATCH_SIZE as i64,
         ..Default::default()
     };
-    if !model_cached(settings_base.cache_dir.as_deref()) {
+    if !repo_cached(MODEL_REPO_DIR, settings_base.cache_dir.as_deref()) {
         skip(format!(
             "model {MODEL} is not cached under {}",
             hub_cache().display()
@@ -230,7 +235,7 @@ fn http_and_in_process_vectors_match_and_bulk_throughput_is_reported() {
         return;
     }
 
-    let host = match Host::spawn(&binary) {
+    let host = match Host::spawn(&binary, MODEL, Some(DIM)) {
         Ok(host) => host,
         Err(reason) => {
             skip(format!("embroider did not start: {reason}"));
@@ -297,6 +302,66 @@ fn http_and_in_process_vectors_match_and_bulk_throughput_is_reported() {
             "{} samples differ by {worst:e} > {PARITY_TOLERANCE:e}",
             task.as_str()
         );
+    }
+
+    // Rerank parity: the in-process cross-encoder and its HTTP route over
+    // embroider's `/v1/rerank` must score the same query/document pairs.
+    if repo_cached(RERANK_REPO_DIR, settings_base.cache_dir.as_deref()) {
+        match Host::spawn(&binary, RERANK_MODEL, None) {
+            Ok(rerank_host) => {
+                let native_rerank = Settings {
+                    rerank_backend: "embroider".into(),
+                    rerank_model_id: RERANK_MODEL.into(),
+                    rerank_device: "cpu".into(),
+                    rerank_precision: "fp32".into(),
+                    ..settings_base.clone()
+                };
+                let http_rerank = Settings {
+                    rerank_backend: "external".into(),
+                    rerank_endpoint_url: rerank_host.url.clone(),
+                    rerank_model_id: RERANK_MODEL.into(),
+                    rerank_identity: "auto".into(),
+                    ..settings_base.clone()
+                };
+                let query = "which configuration controls batch size and throughput?";
+                let docs: Vec<String> = [
+                    "Batch requests amortize network overhead across many stored chunks.",
+                    "The embedding space pin refuses vectors from another model revision.",
+                    "A reranker scores each query/document pair with a cross encoder.",
+                    "Ladybug stores concepts, chunks and image assets in one graph.",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+                let native_scores = RerankerPool::new()
+                    .score(&native_rerank, query, &docs)
+                    .expect("in-process rerank");
+                let http_scores = RerankerPool::new()
+                    .score(&http_rerank, query, &docs)
+                    .expect("HTTP rerank");
+                assert_eq!(native_scores.len(), docs.len());
+                assert_eq!(http_scores.len(), docs.len());
+                let worst = native_scores
+                    .iter()
+                    .zip(&http_scores)
+                    .map(|(left, right)| (left - right).abs())
+                    .fold(0.0f64, f64::max);
+                println!(
+                    "http_embed_parity: rerank model={RERANK_MODEL} pairs={} max_abs={worst:e} tolerance={PARITY_TOLERANCE:e}",
+                    docs.len()
+                );
+                assert!(
+                    worst <= f64::from(PARITY_TOLERANCE),
+                    "rerank scores differ by {worst:e} > {PARITY_TOLERANCE:e}"
+                );
+            }
+            Err(reason) => skip(format!("rerank embroider did not start: {reason}")),
+        }
+    } else {
+        skip(format!(
+            "rerank model {RERANK_MODEL} is not cached under {}",
+            hub_cache().display()
+        ));
     }
 
     // Bulk parity + throughput over 1024 chunks through both paths.

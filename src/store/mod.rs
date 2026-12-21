@@ -2853,11 +2853,17 @@ impl Store {
         } else {
             Some(self.settings.precision.clone())
         };
-        let configured_image_model = self
-            .settings
-            .image_model_id
-            .clone()
-            .unwrap_or_else(|| crate::embed::default_image_model_id(&self.settings.model_id));
+        // An external vision host names its model over HTTP, so with no
+        // explicit image_model_id the configured model is unknown until the
+        // lane opens. Reporting a guessed default here would mark a stored
+        // host pin as a mismatch before anything asked the host.
+        let configured_image_model = match &self.settings.image_model_id {
+            Some(model) => Some(model.clone()),
+            None if self.settings.image_backend == "external" => None,
+            None => Some(crate::embed::default_image_model_id(
+                &self.settings.model_id,
+            )),
+        };
         let pinned_image_model = self.meta_text("embedding_image_model")?;
         let pinned_image_precision = match self.meta_int("embedding_image_precision")? {
             Some(8) => Some("int8".to_string()),
@@ -2873,7 +2879,9 @@ impl Store {
         let vision_rows = self.has_vision_rows()?;
         let image_mismatch = if vision_rows
             && pinned_image_model.is_some()
-            && pinned_image_model.as_deref() != Some(configured_image_model.as_str())
+            && configured_image_model
+                .as_deref()
+                .is_some_and(|configured| pinned_image_model.as_deref() != Some(configured))
         {
             vec!["model_id"]
         } else {
@@ -2948,12 +2956,13 @@ impl Store {
                 } else {
                     "in-process"
                 },
-                "model_id": Some(
-                    self.settings
-                        .image_model_id
-                        .clone()
-                        .unwrap_or_else(|| crate::embed::default_image_model_id(&self.settings.model_id))
-                ),
+                "model_id": match &self.settings.image_model_id {
+                    Some(model) => Some(model.clone()),
+                    None if self.settings.image_backend == "external" => None,
+                    None => Some(crate::embed::default_image_model_id(
+                        &self.settings.model_id,
+                    )),
+                },
                 "pinned_space": null,
                 "precision": null,
                 "space": null,

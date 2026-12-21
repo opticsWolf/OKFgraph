@@ -584,7 +584,7 @@ pub fn prepare_image(data: &[u8], model_id: &str) -> Result<(Vec<u8>, usize, usi
     Ok((prepared.into_raw(), target_h as usize, target_w as usize))
 }
 
-#[cfg(feature = "embed")]
+#[cfg(any(feature = "embed", feature = "http-embed"))]
 pub fn default_image_model_id(text_model_id: &str) -> String {
     embroider::builtin_models()
         .iter()
@@ -593,7 +593,7 @@ pub fn default_image_model_id(text_model_id: &str) -> String {
         .unwrap_or_else(|| embroider::VISION_NANO_MODEL.to_string())
 }
 
-#[cfg(not(feature = "embed"))]
+#[cfg(not(any(feature = "embed", feature = "http-embed")))]
 pub fn default_image_model_id(text_model_id: &str) -> String {
     format!("{text_model_id}-vision")
 }
@@ -601,7 +601,7 @@ pub fn default_image_model_id(text_model_id: &str) -> String {
 /// The text model whose space a builtin vision model writes into, if the
 /// registry names one. A vision vector is only searchable by queries from
 /// this partner.
-#[cfg(feature = "embed")]
+#[cfg(any(feature = "embed", feature = "http-embed"))]
 pub fn builtin_text_partner(image_model_id: &str) -> Option<String> {
     embroider::builtin_models()
         .iter()
@@ -610,7 +610,7 @@ pub fn builtin_text_partner(image_model_id: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-#[cfg(not(feature = "embed"))]
+#[cfg(not(any(feature = "embed", feature = "http-embed")))]
 pub fn builtin_text_partner(_image_model_id: &str) -> Option<String> {
     None
 }
@@ -803,17 +803,20 @@ impl VisionPool {
     }
 
     pub fn get(&self, settings: &Settings) -> Result<Arc<dyn VisionEncoder>> {
+        // A preloaded test lane wins over the configured backend, as it does
+        // for the text pool: the test stub stands in for whatever the graph
+        // selected, including a build without the native `vision` feature.
+        if let Some(loaded) = self
+            .inner
+            .lock()
+            .map_err(|_| OkfError::internal("vision lock poisoned", "mutex"))?
+            .as_ref()
+        {
+            return Ok(Arc::clone(loaded));
+        }
         if settings.image_backend == "external" {
             #[cfg(feature = "external")]
             {
-                if let Some(loaded) = self
-                    .inner
-                    .lock()
-                    .map_err(|_| OkfError::internal("vision lock poisoned", "mutex"))?
-                    .as_ref()
-                {
-                    return Ok(Arc::clone(loaded));
-                }
                 let vision: Arc<dyn VisionEncoder> =
                     Arc::new(external::ExternalVision::open(settings)?);
                 let mut guard = self
@@ -838,14 +841,6 @@ impl VisionPool {
         }
         #[cfg(feature = "vision")]
         {
-            if let Some(loaded) = self
-                .inner
-                .lock()
-                .map_err(|_| OkfError::internal("vision lock poisoned", "mutex"))?
-                .as_ref()
-            {
-                return Ok(Arc::clone(loaded));
-            }
             let vision: Arc<dyn VisionEncoder> = Arc::new(NativeVision::open(settings)?);
             let mut guard = self
                 .inner

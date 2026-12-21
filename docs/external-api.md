@@ -18,10 +18,31 @@ okfgraph = { ..., default-features = false, features = ["server", "http-embed"] 
 selection API is `okfgraph::embed::http`: `HttpBackend::new(HttpEndpoint::new(url))`
 plus optional `.with_image(...)` / `.with_rerank(...)`, then `.apply(&settings)`
 for that graph (the hosting process supplies the bearer token through the
-environment variable named by `.token_env(...)`). The same selection can be
+environment variable named by `.token_env(...)`). `apply` leaves the base
+settings' `db_path`, `bundle_root`, `model_id`, `embedding_dim`,
+`image_model_id` and `rerank_model_id` in place; set `rerank_model_id` to the
+model id the rerank host serves before applying. The same selection can be
 written as the flat `Settings` fields above. `Settings.batch_size` (default
 32) is the embedding batch size, and up to 4 batch requests are sent
 concurrently (bounded; configurable through `open_with_options` in Rust).
+
+Open the graph with those returned settings (`Router::open(&configured)`) and
+the router uses the HTTP lanes everywhere: `search` embeds its query without
+a caller-supplied `query_vector`, `ingest` / `import_*` / `update` embed
+documents and images, `reembed` re-encodes concepts, chunks and (with
+`images=reembed`) vision rows, and `cross_rerank` (`rank="cross"` on concepts
+or `rerank=true` on chunks) scores over `POST /v1/rerank`. The same space-pin
+checks apply on every path: search and `embed` validate the graph's text pin
+before asking the host for a vector, ingest pins or refuses with
+`SPACE_PIN_MISMATCH`, and the image lane refuses a host whose declared
+`text_partner` is not the graph's text model (`IMAGE_PIN_MISMATCH`) before
+uploading any image. A graph pinned to another vector space is refused before
+the first embedding request.
+
+Each lane's endpoint must point at a host (or embroider scoped
+`/views/<handle>/v1` view) that serves that lane's model: `GET /v1/models` is
+read for the first `engine: "embroider"` row, so use separate hosts or scoped
+views when one embroider process serves text, vision and rerank models.
 
 Batching and base64 vectors: text and image embedding requests ask for
 `encoding_format: "base64"` (little-endian f32 bytes); a host that answers

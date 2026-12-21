@@ -2,7 +2,7 @@
 //!
 //! M1 implements the read-only slice; write/ingest ops land in Stage B.
 
-#[cfg(feature = "embed")]
+#[cfg(any(feature = "embed", feature = "external"))]
 use crate::embed::RerankerPool;
 use crate::embed::{check_engine_pins, Embedder, EmbedderPool, Pools, Task};
 use crate::error::{OkfError, Result};
@@ -31,7 +31,7 @@ pub struct Router {
     settings: Settings,
     embedder: EmbedderPool,
     pools: Pools,
-    #[cfg(feature = "embed")]
+    #[cfg(any(feature = "embed", feature = "external"))]
     reranker: RerankerPool,
     write_lock: std::sync::Arc<std::sync::Mutex<()>>,
     db_created: bool,
@@ -58,7 +58,7 @@ impl Router {
             settings,
             embedder: EmbedderPool::new(),
             pools: Pools::new(),
-            #[cfg(feature = "embed")]
+            #[cfg(any(feature = "embed", feature = "external"))]
             reranker: RerankerPool::new(),
             write_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             db_created,
@@ -3094,6 +3094,26 @@ impl Router {
                         .unwrap_or(Json::Null),
                 );
             }
+            // The host names its own model only once open, so recompute the
+            // image mismatch against what it declared instead of whatever the
+            // pre-open view could guess.
+            let pinned_image_model = info
+                .get("image")
+                .and_then(|image| image.get("pinned_model"))
+                .and_then(Json::as_str)
+                .map(str::to_string);
+            let image_mismatch = if self.store.has_vision_rows()?
+                && pinned_image_model
+                    .as_deref()
+                    .is_some_and(|pinned| pinned != vision.model_id())
+            {
+                vec![Json::String("model_id".into())]
+            } else {
+                Vec::new()
+            };
+            if let Some(object) = info.as_object_mut() {
+                object.insert("image_mismatch".into(), Json::Array(image_mismatch));
+            }
         }
         let pinned = info.get("pinned").cloned().unwrap_or(Json::Null);
         let configured = info.get("configured").cloned().unwrap_or(Json::Null);
@@ -3162,14 +3182,30 @@ impl Router {
                 embed.insert("pinned_space".into(), pinned_space);
             }
         }
-        #[cfg(feature = "vision")]
+        #[cfg(any(feature = "vision", feature = "external"))]
         if let Some(vision) = self.pools.vision.loaded() {
             if let Some(Json::Object(image)) = lanes.get_mut("image") {
                 image.insert("model_id".into(), Json::String(vision.model_id().into()));
                 image.insert("precision".into(), Json::String(vision.precision().into()));
+                image.insert(
+                    "space".into(),
+                    vision.space().map_or(Json::Null, Json::String),
+                );
+                image.insert(
+                    "text_partner".into(),
+                    vision
+                        .text_partner()
+                        .map_or(Json::Null, |partner| Json::String(partner.into())),
+                );
+                image.insert(
+                    "text_space".into(),
+                    vision
+                        .text_space()
+                        .map_or(Json::Null, |space| Json::String(space.into())),
+                );
             }
         }
-        #[cfg(feature = "embed")]
+        #[cfg(any(feature = "embed", feature = "external"))]
         if let Some(precision) = self.reranker.precision() {
             if let Some(Json::Object(rerank)) = lanes.get_mut("rerank") {
                 rerank.insert("precision".into(), Json::String(precision.into()));
@@ -4568,13 +4604,13 @@ impl Router {
         if let Some(vector) = explicit {
             return Ok(vector);
         }
-        #[cfg(feature = "embed")]
+        #[cfg(any(feature = "embed", feature = "external"))]
         {
             let embedder = self.embedder.get(&self.settings)?;
             self.ensure_engine_pins(&embedder)?;
             embedder.encode(query, Task::Query)
         }
-        #[cfg(not(feature = "embed"))]
+        #[cfg(not(any(feature = "embed", feature = "external")))]
         {
             let _ = query;
             Err(OkfError::new(
@@ -5329,7 +5365,7 @@ impl Router {
         Ok(search::rrf_fuse(&vec_scores, &fts))
     }
 
-    #[cfg(feature = "embed")]
+    #[cfg(any(feature = "embed", feature = "external"))]
     fn cross_rerank(&self, rows: &mut [Json], query: &str) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
@@ -5426,7 +5462,7 @@ impl Router {
         Ok(())
     }
 
-    #[cfg(not(feature = "embed"))]
+    #[cfg(not(any(feature = "embed", feature = "external")))]
     fn cross_rerank(&self, _rows: &mut [Json], _query: &str) -> Result<()> {
         Err(
             OkfError::new("BAD_VALUE", "rerank requires a build with --features embed")

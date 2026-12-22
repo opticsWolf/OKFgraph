@@ -26,8 +26,11 @@ settings' `db_path`, `bundle_root`, `model_id`, `embedding_dim`,
 `image_model_id` and `rerank_model_id` in place; set `rerank_model_id` to the
 model id the rerank host serves before applying. The same selection can be
 written as the flat `Settings` fields above. `Settings.batch_size` (default
-32) is the embedding batch size, and up to 4 batch requests are sent
-concurrently (bounded; configurable through `open_with_options` in Rust).
+32) is the embedding batch size, `Settings.http_timeout_ms` (default
+`120000` ms) / `HttpBackend::with_timeout` sets the HTTP request timeout for
+all external lanes, and `Settings.http_concurrency` (`1..=16`, default `4`) /
+`HttpBackend::with_concurrency` bounds concurrent text and image batch requests
+(also overridable through `open_with_options` in Rust).
 
 Open the graph with those returned settings (`Router::open(&configured)`) and
 the router uses the HTTP lanes everywhere: `search` embeds its query without
@@ -88,8 +91,9 @@ and `/rerank` (not under `/v1`).
 
 When `api_key_env`, `image_api_key_env` (or `rerank_api_key_env`) names an
 environment variable, every request for that lane carries
-`Authorization: Bearer <its value>`. An empty value is refused like a missing
-one. The key itself never appears in settings, logs or errors.
+`Authorization: Bearer <its value>`. An empty or whitespace-only value is
+refused like a missing one. The key itself never appears in settings, logs or
+errors.
 
 ## Identity: `GET /v1/models`
 
@@ -116,8 +120,9 @@ adds `text_partner` and `text_partner_space`.
 - A host that answers 404, 405, 501 or non-JSON here is a plain
   OpenAI-style host: okfgraph keeps the declared settings
   (`embed_family`, `embedding_dim`, `embed_max_tokens`, …).
-- Any other refusal is `CONFIG_INVALID`; an unreachable host is
-  `EXTERNAL_UNAVAILABLE`.
+- HTTP `429`, `502`, `503` or `504`, or an unreachable host, is
+  `EXTERNAL_UNAVAILABLE` (transient, retried on the next call); any other
+  refusal is `CONFIG_INVALID`.
 - The image lane needs the identity row (`kind = "vision"`, with
   `text_partner` / `text_partner_space` naming the text model its vectors
   live beside); the lane is resolved lazily on first use and a host without

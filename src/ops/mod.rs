@@ -1578,6 +1578,15 @@ impl Router {
     }
 
     #[cfg(any(feature = "vision", feature = "external"))]
+    fn map_vision_encode_error(id: &str, err: OkfError) -> OkfError {
+        if err.code == "EXTERNAL_UNAVAILABLE" {
+            err.op("reembed")
+        } else {
+            Self::wrap_vision_error(id, err)
+        }
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
     fn reembed_vision_rows(
         &self,
         total: usize,
@@ -1627,7 +1636,7 @@ impl Router {
                 let (id, _, data) = &pending[0];
                 vec![vision
                     .encode_image(data)
-                    .map_err(|err| Self::wrap_vision_error(id, err))?]
+                    .map_err(|err| Self::map_vision_encode_error(id, err))?]
             } else {
                 let slices: Vec<&[u8]> =
                     pending.iter().map(|(_, _, data)| data.as_slice()).collect();
@@ -1645,7 +1654,7 @@ impl Router {
                         .op("reembed"));
                     }
                     Err(err) if err.code == "EXTERNAL_UNAVAILABLE" => {
-                        return Err(Self::wrap_vision_error(&pending[0].0, err));
+                        return Err(err.op("reembed"));
                     }
                     Err(_) => {
                         // Fall back per row so healthy rows in the batch are
@@ -1657,7 +1666,7 @@ impl Router {
                             }
                             let vector = vision
                                 .encode_image(&data)
-                                .map_err(|err| Self::wrap_vision_error(&id, err))?;
+                                .map_err(|err| Self::map_vision_encode_error(&id, err))?;
                             self.store.set_reembedded_vision_row(&id, &hash, &vector)?;
                             report.written += 1;
                             done += 1;
@@ -10033,6 +10042,109 @@ mod tests {
         assert_eq!(report["images"]["vision_skipped"], 1);
         assert_eq!(*batch_sizes.lock().unwrap(), vec![3]);
         assert_eq!(single_calls.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn reembed_vision_external_unavailable_keeps_remedy_and_no_batch_asset_id() {
+        #[derive(Debug)]
+        struct OutageVision;
+
+        impl crate::embed::VisionEncoder for OutageVision {
+            fn encode_image(&self, _data: &[u8]) -> Result<Vec<f32>> {
+                Err(OkfError::new("EXTERNAL_UNAVAILABLE", "vision host down")
+                    .field("endpoint", Json::String("http://127.0.0.1:8932".into()))
+                    .remedy("start the vision host"))
+            }
+            fn encode_images(&self, _items: &[&[u8]]) -> Result<Vec<Vec<f32>>> {
+                Err(OkfError::new("EXTERNAL_UNAVAILABLE", "vision host down")
+                    .field("endpoint", Json::String("http://127.0.0.1:8932".into()))
+                    .remedy("start the vision host"))
+            }
+            fn model_id(&self) -> &str {
+                VISION_MODEL
+            }
+            fn dim(&self) -> usize {
+                REEMBED_DIM as usize
+            }
+            fn used_cuda(&self) -> bool {
+                false
+            }
+            fn precision(&self) -> &str {
+                "fp32"
+            }
+            fn space(&self) -> Option<String> {
+                Some("vision-space-new".into())
+            }
+            fn text_partner(&self) -> Option<&str> {
+                Some("test/text-new")
+            }
+        }
+
+        // Batch outage (2 stale rows): no asset_id attribution, original remedy kept.
+        let batch_dir = tempfile::tempdir().expect("temp dir");
+        let batch_router = reembed_vision_router(batch_dir.path(), 32, "omni");
+        for (id, data) in [("img-1", [1u8, 2, 3]), ("img-2", [4u8, 5, 6])] {
+            add_image_full(
+                &batch_router,
+                id,
+                "vision-onnx",
+                "stale",
+                "",
+                "hash-old",
+                9.0,
+                &data,
+            );
+        }
+        pin_image(
+            &batch_router,
+            "test/vision-old",
+            16,
+            "test/text-old",
+            "vision-space-old",
+        );
+        batch_router.pools.vision.preload(Arc::new(OutageVision));
+        let err = batch_router
+            .call("reembed", &reembed_params(false))
+            .expect_err("batch outage must fail");
+        assert_eq!(err.code, "EXTERNAL_UNAVAILABLE");
+        assert_eq!(err.op.as_deref(), Some("reembed"));
+        assert!(!err.fields.contains_key("asset_id"), "{:?}", err.fields);
+        assert_eq!(
+            err.fields.get("endpoint"),
+            Some(&Json::String("http://127.0.0.1:8932".into()))
+        );
+        assert_eq!(err.remedy.as_deref(), Some("start the vision host"));
+        assert!(!err.message.contains("asset '"), "{}", err.message);
+
+        // Single-row outage: original remedy kept rather than overwritten with demote text.
+        let single_dir = tempfile::tempdir().expect("temp dir");
+        let single_router = reembed_vision_router(single_dir.path(), 32, "omni");
+        add_image_full(
+            &single_router,
+            "img-only",
+            "vision-onnx",
+            "stale",
+            "",
+            "hash-old",
+            9.0,
+            &[1u8, 2, 3],
+        );
+        pin_image(
+            &single_router,
+            "test/vision-old",
+            16,
+            "test/text-old",
+            "vision-space-old",
+        );
+        single_router.pools.vision.preload(Arc::new(OutageVision));
+        let err = single_router
+            .call("reembed", &reembed_params(false))
+            .expect_err("single outage must fail");
+        assert_eq!(err.code, "EXTERNAL_UNAVAILABLE");
+        assert_eq!(err.op.as_deref(), Some("reembed"));
+        assert!(!err.fields.contains_key("asset_id"), "{:?}", err.fields);
+        assert_eq!(err.remedy.as_deref(), Some("start the vision host"));
     }
 
     /// A graph whose vision lane is an external host, for `images=reembed`. No

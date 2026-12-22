@@ -555,6 +555,10 @@ struct Probe {
     rows: Vec<Map<String, Json>>,
 }
 
+fn is_transient_probe_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 502 | 503 | 504)
+}
+
 fn probe_identity(client: &Client, endpoint: &str, headers: &HeaderMap) -> Result<Probe> {
     let url = format!("{}/models", normalize_endpoint(endpoint));
     match get_json(client, &url, headers) {
@@ -574,13 +578,22 @@ fn probe_identity(client: &Client, endpoint: &str, headers: &HeaderMap) -> Resul
             Ok(Probe { identity, rows })
         }
         // Identity is optional for text/rerank: a server without the route
-        // or with a non-JSON answer keeps the declared contract. A refused
-        // identity probe (401/500) is a real configuration error, not an
-        // invitation to guess.
+        // or with a non-JSON answer keeps the declared contract. A transient
+        // gateway/rate-limit status retries; other refusals (401/500) are real
+        // configuration errors, not an invitation to guess.
         Err(Refusal::Http { status, .. }) if matches!(status.as_u16(), 404 | 405 | 501) => {
             Ok(Probe::default())
         }
         Err(ref err) if err.is_invalid_json() => Ok(Probe::default()),
+        Err(refusal @ Refusal::Http { status, .. }) if is_transient_probe_status(status) => {
+            let endpoint = match &refusal {
+                Refusal::Http { endpoint, .. } => endpoint.clone(),
+                _ => url,
+            };
+            Err(OkfError::new("EXTERNAL_UNAVAILABLE", refusal.to_string())
+                .field("endpoint", Json::String(endpoint))
+                .remedy("wait for the host to finish starting or recover, then retry"))
+        }
         Err(Refusal::Transport {
             endpoint, detail, ..
         }) => Err(OkfError::new(
@@ -2091,7 +2104,6 @@ pub struct ExternalVision {
     concurrency: usize,
     base64: Mutex<Option<bool>>,
     base64_probe: Mutex<()>,
-    broken: Mutex<Option<String>>,
 }
 
 impl fmt::Debug for ExternalVision {
@@ -2146,6 +2158,11 @@ impl ExternalVision {
                         "EXTERNAL_UNAVAILABLE",
                         format!("[image] {url} is unreachable{model_note}: {detail}"),
                         "start the vision host, or set embedding.image_backend='embroider'",
+                    ),
+                    Refusal::Http { status, .. } if is_transient_probe_status(status) => (
+                        "EXTERNAL_UNAVAILABLE",
+                        format!("[image] {url} is temporarily unavailable{model_note}: {refusal}"),
+                        "wait for the vision host to finish starting or recover, then retry",
                     ),
                     other => (
                         "CONFIG_INVALID",
@@ -2288,7 +2305,6 @@ impl ExternalVision {
             concurrency: concurrency.clamp(1, MAX_CONCURRENCY),
             base64: Mutex::new(None),
             base64_probe: Mutex::new(()),
-            broken: Mutex::new(None),
         })
     }
 
@@ -2317,9 +2333,6 @@ impl ExternalVision {
     }
 
     fn encode_images_batch(&self, items: &[&[u8]]) -> Result<Vec<Vec<f32>>> {
-        if let Some(reason) = self.broken.lock().expect("vision state mutex").clone() {
-            return Err(OkfError::new("EXTERNAL_UNAVAILABLE", reason));
-        }
         let encoded: Vec<String> = items
             .iter()
             .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
@@ -2443,7 +2456,6 @@ impl ExternalVision {
             "engine_version": self.identity.engine_version,
             "contract": self.identity.contract,
             "revision": self.identity.revision,
-            "broken": self.broken.lock().expect("vision state mutex").is_some(),
         })
     }
 }
@@ -3470,9 +3482,8 @@ mod tests {
             "timeout took {:?}",
             started.elapsed()
         );
-        // A timed-out host is NOT latched broken for the session: the next call
+        // A timed-out host is NOT latched disabled for the session: the next call
         // retries and still returns EXTERNAL_UNAVAILABLE while the host is slow.
-        assert_eq!(vision.spec_report()["broken"], json!(false));
         let again = vision.encode_image(b"bytes").unwrap_err();
         assert_eq!(again.code, "EXTERNAL_UNAVAILABLE");
         assert!(again.message.contains("unreachable"), "{}", again.message);
@@ -4668,7 +4679,7 @@ mod tests {
         assert_eq!(reranker.spec_report()["down"], json!(false));
 
         // Vision: a transient transport failure returns EXTERNAL_UNAVAILABLE
-        // without latching `broken`, so the next call recovers.
+        // without permanently disabling the lane, so the next call recovers.
         let vision_calls = Arc::new(AtomicUsize::new(0));
         let vision_handler = Arc::clone(&vision_calls);
         let vision_host = StubServer::start(move |request| {
@@ -4712,12 +4723,10 @@ mod tests {
             .encode_image(b"img")
             .expect_err("first image call times out");
         assert_eq!(err.code, "EXTERNAL_UNAVAILABLE", "{}", err.message);
-        assert_eq!(vision.spec_report()["broken"], json!(false));
         let vec = vision
             .encode_image(b"img")
             .expect("second image call recovers");
         assert_eq!(vec, vec![0.5f32; 4]);
-        assert_eq!(vision.spec_report()["broken"], json!(false));
     }
 
     #[test]
@@ -4898,5 +4907,116 @@ mod tests {
         );
         assert_eq!(standard_calls.load(Ordering::SeqCst), 1);
         assert_eq!(tei_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn pools_retry_transient_http_probe_statuses_and_cache_other_refusals() {
+        for status in [429u16, 502, 503, 504] {
+            // RerankerPool retries transient status on /v1/models.
+            let rerank_calls = Arc::new(AtomicUsize::new(0));
+            let rerank_handler = Arc::clone(&rerank_calls);
+            let rerank_host = StubServer::start(move |request| match request.path.as_str() {
+                "/v1/models" => {
+                    if rerank_handler.fetch_add(1, Ordering::SeqCst) == 0 {
+                        StubReply::raw(status, "temporarily unavailable")
+                    } else {
+                        StubReply::json(
+                            200,
+                            json!({"data": [embroider_row("owner/rerank-model", "rerank", 0, None)]}),
+                        )
+                    }
+                }
+                _ => StubReply::json(404, json!({})),
+            });
+            let rerank_settings = Settings {
+                rerank_backend: "external".into(),
+                rerank_endpoint_url: rerank_host.url().into(),
+                rerank_model_id: "owner/rerank-model".into(),
+                ..Default::default()
+            };
+            let rerank_pool = crate::embed::RerankerPool::new();
+            let err = rerank_pool
+                .get(&rerank_settings)
+                .expect_err("transient rerank probe must fail first call");
+            assert_eq!(err.code, "EXTERNAL_UNAVAILABLE", "status {status}: {err}");
+            assert_eq!(
+                err.fields.get("endpoint"),
+                Some(&json!(format!("{}/v1/models", rerank_host.url())))
+            );
+            rerank_pool
+                .get(&rerank_settings)
+                .expect("rerank pool must retry and succeed after transient status");
+            assert_eq!(rerank_calls.load(Ordering::SeqCst), 2);
+
+            // VisionPool retries transient status on /v1/models.
+            let vision_calls = Arc::new(AtomicUsize::new(0));
+            let vision_handler = Arc::clone(&vision_calls);
+            let vision_host = StubServer::start(move |request| match request.path.as_str() {
+                "/v1/models" => {
+                    if vision_handler.fetch_add(1, Ordering::SeqCst) == 0 {
+                        StubReply::raw(status, "temporarily unavailable")
+                    } else {
+                        let mut row = embroider_row(
+                            "owner/vision-model",
+                            "vision",
+                            4,
+                            Some("embroider/owner/vision-model@rev:fp32:4:0:image_embed:v1"),
+                        );
+                        row["text_partner"] = json!("owner/text-model");
+                        row["text_partner_space"] =
+                            json!("embroider/owner/text-model@rev:fp32:4:2048:text_embed:v1");
+                        StubReply::json(200, json!({"data": [row]}))
+                    }
+                }
+                _ => StubReply::json(404, json!({})),
+            });
+            let vision_settings = Settings {
+                image_backend: "external".into(),
+                image_endpoint_url: vision_host.url().into(),
+                image_model_id: Some("owner/vision-model".into()),
+                model_id: "owner/text-model".into(),
+                embedding_dim: 4,
+                ..Default::default()
+            };
+            let vision_pool = crate::embed::VisionPool::new();
+            let err = vision_pool
+                .get(&vision_settings)
+                .expect_err("transient vision probe must fail first call");
+            assert_eq!(err.code, "EXTERNAL_UNAVAILABLE", "status {status}: {err}");
+            assert_eq!(
+                err.fields.get("endpoint"),
+                Some(&json!(format!("{}/v1/models", vision_host.url())))
+            );
+            vision_pool
+                .get(&vision_settings)
+                .expect("vision pool must retry and succeed after transient status");
+            assert_eq!(vision_calls.load(Ordering::SeqCst), 2);
+        }
+
+        // Permanent 401 on VisionPool stays cached as CONFIG_INVALID.
+        let perm_calls = Arc::new(AtomicUsize::new(0));
+        let perm_handler = Arc::clone(&perm_calls);
+        let perm_host = StubServer::start(move |_| {
+            perm_handler.fetch_add(1, Ordering::SeqCst);
+            StubReply::raw(401, "unauthorized")
+        });
+        let perm_settings = Settings {
+            image_backend: "external".into(),
+            image_endpoint_url: perm_host.url().into(),
+            image_model_id: Some("owner/vision-model".into()),
+            model_id: "owner/text-model".into(),
+            embedding_dim: 4,
+            ..Default::default()
+        };
+        let vision_pool = crate::embed::VisionPool::new();
+        assert_eq!(
+            vision_pool.get(&perm_settings).unwrap_err().code,
+            "CONFIG_INVALID"
+        );
+        assert_eq!(
+            vision_pool.get(&perm_settings).unwrap_err().code,
+            "CONFIG_INVALID"
+        );
+        assert_eq!(perm_calls.load(Ordering::SeqCst), 1);
     }
 }

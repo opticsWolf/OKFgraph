@@ -554,13 +554,14 @@ impl Settings {
                 );
             }
         } else if !self.endpoint_url.is_empty()
+            || !self.api_key_env.is_empty()
             || !self.embed_family.is_empty()
             || self.embed_counter != "heuristic"
             || !self.embed_counter_gguf.is_empty()
             || self.embed_chars_per_token != 0.0
         {
             errors.push(
-                "embedding.endpoint_url/embed_family/embed_counter* are external-backend settings — set embedding.backend='external' or drop them".into(),
+                "embedding.endpoint_url/api_key_env/embed_family/embed_counter* are external-backend settings — set embedding.backend='external' or drop them".into(),
             );
         }
         if self.image_backend == "external" {
@@ -591,11 +592,12 @@ impl Settings {
                 errors.push("search.rerank_max_tokens must be within 64..1048576".into());
             }
         } else if !self.rerank_endpoint_url.is_empty()
+            || !self.rerank_api_key_env.is_empty()
             || !self.rerank_family.is_empty()
             || self.rerank_count != "heuristic"
         {
             errors.push(
-                "search.rerank_endpoint_url/rerank_family/rerank_count are external-lane settings — set search.rerank_backend='external' or drop them".into(),
+                "search.rerank_endpoint_url/rerank_api_key_env/rerank_family/rerank_count are external-lane settings — set search.rerank_backend='external' or drop them".into(),
             );
         }
         if let Some(timeout_ms) = self.http_timeout_ms {
@@ -1352,5 +1354,77 @@ mod tests {
         ]))
         .expect("settings");
         assert!(valid.checks().0.is_empty(), "{:?}", valid.checks().0);
+    }
+
+    #[test]
+    fn checks_reject_stale_api_key_env_and_rerank_api_key_env_without_external_backend() {
+        let stale_text = Settings::from_map(&Map::from_iter([
+            ("backend".to_string(), Value::String("embroider".into())),
+            (
+                "api_key_env".to_string(),
+                Value::String("OKFGRAPH_TEXT_TOKEN".into()),
+            ),
+        ]))
+        .expect("settings");
+        let (errors, _) = stale_text.checks();
+        assert!(
+            errors.iter().any(|e| e.contains("api_key_env")),
+            "expected stale api_key_env error, got {errors:?}"
+        );
+
+        let valid_text = Settings::from_map(&Map::from_iter([
+            ("backend".to_string(), Value::String("external".into())),
+            (
+                "endpoint_url".to_string(),
+                Value::String("http://127.0.0.1:8931".into()),
+            ),
+            (
+                "api_key_env".to_string(),
+                Value::String("OKFGRAPH_TEXT_TOKEN".into()),
+            ),
+        ]))
+        .expect("settings");
+        assert!(
+            valid_text.checks().0.is_empty(),
+            "{:?}",
+            valid_text.checks().0
+        );
+
+        for backend in ["embroider", "none"] {
+            let stale_rerank = Settings::from_map(&Map::from_iter([
+                ("rerank_backend".to_string(), Value::String(backend.into())),
+                (
+                    "rerank_api_key_env".to_string(),
+                    Value::String("OKFGRAPH_RERANK_TOKEN".into()),
+                ),
+            ]))
+            .expect("settings");
+            let (errors, _) = stale_rerank.checks();
+            assert!(
+                errors.iter().any(|e| e.contains("rerank_api_key_env")),
+                "{backend}: expected stale rerank_api_key_env error, got {errors:?}"
+            );
+        }
+
+        let valid_rerank = Settings::from_map(&Map::from_iter([
+            (
+                "rerank_backend".to_string(),
+                Value::String("external".into()),
+            ),
+            (
+                "rerank_endpoint_url".to_string(),
+                Value::String("http://127.0.0.1:8933".into()),
+            ),
+            (
+                "rerank_api_key_env".to_string(),
+                Value::String("OKFGRAPH_RERANK_TOKEN".into()),
+            ),
+        ]))
+        .expect("settings");
+        assert!(
+            valid_rerank.checks().0.is_empty(),
+            "{:?}",
+            valid_rerank.checks().0
+        );
     }
 }

@@ -1,4 +1,4 @@
-# OKFgraph 0.21.2
+# OKFgraph 0.21.3
 
 [![PyPI](https://img.shields.io/badge/pypi-okfgraph-blue)](https://pypi.org/project/okfgraph/)
 [![crates.io](https://img.shields.io/crates/v/okfgraph.svg)](https://crates.io/crates/okfgraph)
@@ -34,6 +34,15 @@ with Server-Sent Event progress, adds client leases, `--idle-exit` and
 a llama.cpp host by the GGUF file it serves. `okf serve` also binds loopback
 only and refuses a non-loopback `Host` unless you pass `--allow-remote`. See
 [`docs/release-notes-0.18.0.md`](docs/release-notes-0.18.0.md).
+
+0.21.3 hardens the opt-in `http-embed` backend: the image lane gets its own
+bearer-token variable (`image_api_key_env`), omitted image or rerank lanes are
+disabled explicitly with `"none"` and a clear per-call `CONFIG_INVALID`, and
+`HttpBackend::with_timeout` / `with_concurrency` tune the request timeout and
+bounded batch pool. Transient `EXTERNAL_UNAVAILABLE` host failures are retried
+on the next call while permanent `CONFIG_INVALID` lane errors stay cached;
+`Router::pin_info` and `reembed_vision_rows` preserve full diagnostics and batch
+vision rows. See [`docs/external-api.md`](docs/external-api.md).
 
 0.21.2 adds the opt-in `http-embed` backend: text, image and rerank lanes can
 all run over an `embroider` HTTP host without linking ONNX Runtime, selected
@@ -226,8 +235,13 @@ rerank lanes over HTTP. Select endpoints per graph with
 `with_rerank`, then `apply(&settings)`) and open the graph with those settings.
 `http-embed` builds include the registry-backed image defaults; image and
 rerank lanes resolve lazily on first use and a missing host model is a
-per-call `CONFIG_INVALID` naming the lane and model. The wire contract and
-batching behavior are in [`docs/external-api.md`](docs/external-api.md).
+per-call `CONFIG_INVALID` naming the lane and model. Omitting `with_image` or
+`with_rerank` selects the `"none"` lane backend (disabled) instead of falling
+back, `image_api_key_env` scopes the image lane token separately from the text
+lane, and `with_timeout` / `with_concurrency` tune the HTTP timeout and bounded
+batch pool. Transient `EXTERNAL_UNAVAILABLE` failures retry on the next call;
+permanent `CONFIG_INVALID` errors stay cached. The wire contract and batching
+behavior are in [`docs/external-api.md`](docs/external-api.md).
 
 ### Rust crate
 
@@ -268,9 +282,9 @@ one build serves CPU, CUDA and DirectML. These builds expect **ONNX Runtime
 
 ```bash
 okf --version --json    # {version, contract, features, ort, lbug}
-okf --version           # okf 0.21.2
+okf --version           # okf 0.21.3
 canette --version --json  # same five keys; features [], ort null
-canette --version       # canette 0.21.2
+canette --version       # canette 0.21.3
 ```
 
 `contract` is the op contract (`okf-ops/1`), `features` is the same list

@@ -1,4 +1,4 @@
-# Quick reference — OKFgraph 0.21.2
+# Quick reference — OKFgraph 0.21.3
 
 One-page reference for the Rust-backed release. For explanation, see
 [`docs/rust-architecture.md`](rust-architecture.md) and
@@ -16,6 +16,14 @@ pip install "okfgraph[gpu,pdf]"          # PDF/Office is bundled
 Use one of `cpu` or `gpu`, never both. Supported: Windows x64, Linux x86_64,
 macOS arm64; Python 3.12–3.14. One wheel carries the facade, the Rust core and
 the native PDF/Office plugin; `pdf` remains an accepted alias.
+
+**Upgrading from 0.21.2 to 0.21.3:** patch release for the opt-in `http-embed`
+backend: `image_api_key_env` scopes the image-lane token, omitted lanes are
+disabled explicitly with `"none"`, `HttpBackend::with_timeout` /
+`with_concurrency` (and `Settings.http_timeout_ms` / `http_concurrency`) tune
+the timeout and bounded batch pool, and transient `EXTERNAL_UNAVAILABLE` lane
+failures retry while permanent `CONFIG_INVALID` stays cached. Schema stays v12,
+the 85 graph ops are unchanged and default builds are unchanged.
 
 **Upgrading from 0.21.1 to 0.21.2:** additive `http-embed` feature (implies
 `external`, links no `ort`) and `okfgraph::embed::http::{HttpBackend,
@@ -101,8 +109,8 @@ usage, `1` state/outcome error.
 release the build expects (`1.31.1`; the runtime is loaded dynamically) and
 `lbug` the ladybug
 crate version. `null` means the engine is not compiled in. Plain
-`okf --version` still prints `okf 0.21.2` on one line,
-`canette --version` prints `canette 0.21.2`, and `--version --json` is the
+`okf --version` still prints `okf 0.21.3` on one line,
+`canette --version` prints `canette 0.21.3`, and `--version --json` is the
 form a program parses.
 
 `okf ingest --kind pdf --pdf-path` takes one or more files, folders, or

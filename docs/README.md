@@ -1,6 +1,6 @@
 # Documentation index
 
-OKFgraph 0.21.2 is Rust-first. This index separates current documentation
+OKFgraph 0.21.3 is Rust-first. This index separates current documentation
 from historical design and release records. When a historical document
 conflicts with a current one, the current one wins.
 
@@ -12,7 +12,7 @@ conflicts with a current one, the current one wins.
 | [`quickref.md`](quickref.md) | One-page CLI/Python/ops/settings/env/error reference |
 | [`rust-architecture.md`](rust-architecture.md) | Runtime model, session mode/Canette, server access/jobs/lifetime, store, search, ingest, packaging |
 | [`python-binding.md`](python-binding.md) | Supported Python public API and failure behavior |
-| [`migration-guide.md`](migration-guide.md) | Upgrading from Python 0.15 through 0.21 to 0.21.2 |
+| [`migration-guide.md`](migration-guide.md) | Upgrading from Python 0.15 through 0.21 to 0.21.3 |
 | [`release-notes-0.21.2.md`](release-notes-0.21.2.md) | `http-embed` HTTP backend for text, image and rerank lanes; batching, base64 vectors, lazy lanes |
 | [`release-notes-0.21.1.md`](release-notes-0.21.1.md) | Patch release: mordant 0.13.0 pin, version and docs refresh |
 | [`release-notes-0.21.0.md`](release-notes-0.21.0.md) | Canette, `okf serve --mode session`, lean server build and release assets |

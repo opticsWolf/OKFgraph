@@ -1,7 +1,24 @@
-# Migration guide — Python 0.15 and 0.16 to 0.17.0, 0.17 to 0.18.0, 0.18 to 0.19.0, 0.19 to 0.20.0, 0.20 to 0.21.0, 0.21.0 to 0.21.1, and 0.21.1 to 0.21.2
+# Migration guide — Python 0.15 and 0.16 to 0.17.0, 0.17 to 0.18.0, 0.18 to 0.19.0, 0.19 to 0.20.0, 0.20 to 0.21.0, 0.21.0 to 0.21.1, 0.21.1 to 0.21.2, and 0.21.2 to 0.21.3
 
 See [`docs/README.md`](README.md) for the documentation map and
 [`quickref.md`](quickref.md) for the new command/op surface.
+
+## From 0.21.2 to 0.21.3
+
+- **Patch release for `http-embed`.** No schema, op-contract, Python API, CLI,
+  MCP tool or default-build change; schema stays v12 and `okf-ops/1` keeps the
+  same 85 graph ops plus session mode.
+- **Lane auth and disabled lanes.** `image_api_key_env` gives the image lane
+  its own bearer-token variable (empty or whitespace values are refused), and
+  omitting `HttpBackend::with_image`/`with_rerank` now selects the `"none"`
+  lane backend, which fails first use with a clear `CONFIG_INVALID` naming the
+  lane and model instead of falling back.
+- **Timeout, concurrency and recovery.** `HttpBackend::with_timeout` /
+  `with_concurrency` (or `Settings.http_timeout_ms` / `http_concurrency`) tune
+  the HTTP timeout (`1..=3_600_000` ms) and bounded batch pool (`1..=16`).
+  Transient `EXTERNAL_UNAVAILABLE` lane failures retry on the next call;
+  permanent `CONFIG_INVALID` errors stay cached. See
+  [`external-api.md`](external-api.md).
 
 ## From 0.21.1 to 0.21.2
 

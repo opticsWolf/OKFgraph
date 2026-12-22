@@ -4,6 +4,58 @@ All notable changes to OKFgraph are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com); entries are grouped from
 commit history, newest first.
 
+## [0.21.3] — 2026-12-22
+
+### Added
+
+- **`http-embed` timeout and concurrency knobs.** `HttpBackend::with_timeout`
+  and `HttpBackend::with_concurrency` (and the flat `Settings` fields
+  `http_timeout_ms`, default `120000` ms, and `http_concurrency`, default `4`)
+  tune the HTTP request timeout (`1..=3_600_000` ms) and the bounded batch
+  pool (`1..=16`) across external text, image and rerank lanes. Out-of-range
+  values are refused by settings validation and `HttpBackend::apply`.
+
+- **Per-lane image auth.** `Settings.image_api_key_env` scopes the image lane's
+  bearer token separately from the text lane; `HttpBackend::apply` carries the
+  image endpoint's `.token_env(...)` into it. A missing, empty or
+  whitespace-only variable value is refused, and a stale `image_api_key_env`
+  (or `api_key_env`/`rerank_api_key_env`) without an external backend is a
+  settings check error.
+
+### Changed
+
+- **Optional lanes are disabled explicitly.** Omitting `HttpBackend::with_image`
+  or `with_rerank` sets that lane's backend to `"none"` (clearing any stale
+  endpoint or token env) rather than falling back to an in-process engine or
+  captions. First use fails with a `CONFIG_INVALID` naming the lane and
+  configured model; `Router::pin_info` and `lanes` report `"none"` lanes as
+  disabled without guessing a model.
+
+- **Batch pool and probe hardening.** The external HTTP pool serializes first
+  open and base64-probe negotiation, fails batches fast without head-of-line
+  blocking across lanes, and reports errors scoped to the failing pool. Base64
+  vectors reject non-finite values and honor `data[].index` ordering, and the
+  JSON-array retry heuristic is narrowed.
+
+- **Transient vs permanent lane failure caching.** A transient
+  `EXTERNAL_UNAVAILABLE` result (unreachable host, HTTP 429/502/503/504,
+  restart) is retried on the next call for text probes, image and rerank lanes;
+  permanent `CONFIG_INVALID` and `IMAGE_PIN_MISMATCH` failures stay cached for
+  the session, and non-transport rerank refusals still disable the rerank lane.
+
+- **`Router::pin_info` and `reembed_vision_rows` hardening.** `pin_info`
+  preserves the full image pin-mismatch diagnostics and exact lane models;
+  `reembed_vision_rows` batches stale image rows through `encode_images`,
+  validates batch vector counts, falls back per row on an ordinary batch
+  failure, and keeps the outage remedy without per-asset attribution when a
+  batch is `EXTERNAL_UNAVAILABLE`.
+
+- **Version and docs.** Crate, Python binding and PDF addon are `0.21.3`;
+  README, quick reference, Rust architecture, migration guide,
+  `docs/external-api.md`, release gate, compatibility checklist and the website
+  document the `http-embed` hardening. Schema stays v12 and the 85 graph ops
+  are unchanged.
+
 ## [0.21.2] — 2026-12-22
 
 ### Added

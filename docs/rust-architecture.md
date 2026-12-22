@@ -1,4 +1,4 @@
-# Rust architecture (0.21.1)
+# Rust architecture (0.21.2)
 
 This is the architecture of the shipped implementation. The older
 `docs/architecture.md` is retained as historical Python 0.15 design evidence.
@@ -111,6 +111,7 @@ none of the engines:
 | `store` | LadybugDB, the router and every op that touches a graph |
 | `producer-sqlite` | the SQLite producer (`produce`, `sync`) |
 | `embed` / `vision` / `external` | the in-process ONNX lanes / image encoding / HTTP lanes |
+| `http-embed` | opt-in HTTP-only backend: implies `external`, links no `ort`, and selects per-graph text, image and rerank endpoints through `embed::http` |
 | `cli` / `server` / `mcp` / `pdf` | the adapters; `pdf` is a marker reported by `build_features()` (the converter is the separate `okfgraph-pdf` plugin) |
 
 The defaults are `store`, `producer-sqlite`, `embed`, `external` and
@@ -119,6 +120,18 @@ The defaults are `store`, `producer-sqlite`, `embed`, `external` and
 tokenizers, hf-hub, ndarray, bobine, image and axum; `server` alone is enough
 to build the `canette` binary (no `embed`, `vision`, `external` or
 `producer-sqlite`), and `scripts/check_canette_tree.py` enforces its tree.
+
+`http-embed` is opt-in (implies `external`, no `ort`):
+`embed::http::{HttpEndpoint, HttpBackend}` selects per-graph text, image and
+rerank endpoints and `apply` fills the flat external settings, so `Router`
+uses the HTTP lanes for `search`, `ingest`/`import_*`/`update`, `reembed`,
+image embeddings/reembed and `cross_rerank`. Embeddings batch by
+`import.batch_size` (default 32) with bounded concurrency (default 4, up to 16
+through `open_with_options`); text and image requests ask for base64
+little-endian f32 vectors and fall back to JSON arrays. Space pins are checked
+on every path before a request is sent, and image/rerank lanes resolve lazily
+on first use: a host missing that model returns `CONFIG_INVALID` naming the
+lane and model on that call instead of failing `Router::open`.
 
 ## Op contract
 
@@ -130,13 +143,15 @@ features and the op catalog, and `OkfClient::connect` refuses another major
 (`CONTRACT_MISMATCH`). The recorded fixtures in `tests/contract/okf-ops-1/`
 cannot change without a new major (`scripts/check_contract_fixtures.py`).
 
-The 0.21.1 catalog has **85 router ops**. 0.21 added no graph op: it added
+The 0.21.2 catalog has **85 router ops**. 0.21 added no graph op: it added
 session mode and the session-only control ops `ping` and `status`
 (`SESSION_CONTROL_OPS`, accepted by the server and client in session mode but
-not part of `OP_NAMES` or Python `OPS`). 0.21.1 is a dependency-pin patch
-(`mordant =0.13.0`) with no op or schema change. 0.20 added 37 session ops
-(module `session`: `blob`, `transcript`, `plan`, `history`, `export`) over the
-schema v12 tables; they write through `session::write`, which wraps
+not part of `OP_NAMES` or Python `OPS`). 0.21.1 was a dependency-pin patch
+(`mordant =0.13.0`) with no op or schema change; 0.21.2 adds the opt-in
+`http-embed` backend (`embed::http`) without adding an op or changing schema
+v12. 0.20 added 37 session ops (module `session`: `blob`, `transcript`,
+`plan`, `history`, `export`) over the schema v12 tables; they write through
+`session::write`, which wraps
 `Store::with_write_tx` and runs a Ladybug `CHECKPOINT` every 1,000 session
 writes, because updated rows (the transcript head) otherwise accumulate
 versions and slow every later write. Before that, 0.19 had **48 ops**: the

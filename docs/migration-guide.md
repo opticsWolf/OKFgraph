@@ -1,7 +1,25 @@
-# Migration guide — Python 0.15 and 0.16 to 0.17.0, 0.17 to 0.18.0, 0.18 to 0.19.0, 0.19 to 0.20.0, and 0.20 to 0.21.0, and 0.21.0 to 0.21.1
+# Migration guide — Python 0.15 and 0.16 to 0.17.0, 0.17 to 0.18.0, 0.18 to 0.19.0, 0.19 to 0.20.0, 0.20 to 0.21.0, 0.21.0 to 0.21.1, and 0.21.1 to 0.21.2
 
 See [`docs/README.md`](README.md) for the documentation map and
 [`quickref.md`](quickref.md) for the new command/op surface.
+
+## From 0.21.1 to 0.21.2
+
+- **No schema or op-contract change.** Schema stays v12 and `okf-ops/1` keeps
+  the same 85 graph ops plus session mode; default builds and the Python API
+  are unchanged.
+- **Opt-in `http-embed` feature.** Implies `external` and links no `ort`;
+  `okfgraph::embed::http::{HttpEndpoint, HttpBackend}` selects text, image and
+  rerank HTTP endpoints per graph. `http-embed` builds include the
+  registry-backed image defaults; image and rerank lanes resolve lazily on
+  first use, and a missing host model is a per-call `CONFIG_INVALID` naming
+  `lane` and `model`.
+- **HTTP behavior.** Embedding requests batch by `import.batch_size` (default
+  32) with up to 4 concurrent requests, ask for base64 little-endian f32
+  vectors with JSON-array fallback, and expose transport timeouts through
+  `open_with_timeout`/`open_with_options`. Space-pin refusals name both the
+  graph pin and the session-reported space before any embedding request.
+  See [`external-api.md`](external-api.md).
 
 ## From 0.21.0 to 0.21.1
 

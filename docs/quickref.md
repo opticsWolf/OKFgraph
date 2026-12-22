@@ -1,4 +1,4 @@
-# Quick reference — OKFgraph 0.21.1
+# Quick reference — OKFgraph 0.21.2
 
 One-page reference for the Rust-backed release. For explanation, see
 [`docs/rust-architecture.md`](rust-architecture.md) and
@@ -16,6 +16,11 @@ pip install "okfgraph[gpu,pdf]"          # PDF/Office is bundled
 Use one of `cpu` or `gpu`, never both. Supported: Windows x64, Linux x86_64,
 macOS arm64; Python 3.12–3.14. One wheel carries the facade, the Rust core and
 the native PDF/Office plugin; `pdf` remains an accepted alias.
+
+**Upgrading from 0.21.1 to 0.21.2:** additive `http-embed` feature (implies
+`external`, links no `ort`) and `okfgraph::embed::http::{HttpBackend,
+HttpEndpoint}` per-graph selection for text, image and rerank over HTTP; schema
+stays v12, the 85 graph ops are unchanged and default builds are unchanged.
 
 **Upgrading from 0.21.0 to 0.21.1:** patch release; no schema, op, API or
 server change. `mordant` moves from `=0.12.0` to `=0.13.0` (additive Rust APIs
@@ -47,10 +52,15 @@ okfgraph = { version = "0.21", default-features = false, features = ["client"] }
 
 Features: `meta` (settings, model metadata, ops, contract), `client` (async
 HTTP client), `client-blocking`, `store` (LadybugDB + router), `producer-sqlite`,
-`embed`, `external`, `vision`, `cli`, `server`, `mcp`, `pdf`. The `pdf`
-feature is a marker read by `build_features()`; the converter itself is the
-separate `okfgraph-pdf` plugin. A build with `store` needs
-`LBUG_VERSION=0.23.1`; on Windows also
+`embed`, `external`, `http-embed`, `vision`, `cli`, `server`, `mcp`, `pdf`. The
+`pdf` feature is a marker read by `build_features()`; the converter itself is
+the separate `okfgraph-pdf` plugin. `http-embed` implies `external` and links
+no `ort`: select HTTP text, image and rerank lanes per graph with
+`okfgraph::embed::http::{HttpBackend, HttpEndpoint}`. Embeds batch by
+`import.batch_size` (default 32, flattened `Settings.batch_size`) with up to 4
+concurrent requests; base64 vectors fall back to JSON arrays; image and rerank
+lanes resolve lazily on first use. See `docs/external-api.md`. A build with
+`store` needs `LBUG_VERSION=0.23.1`; on Windows also
 `CXXFLAGS_x86_64_pc_windows_msvc=-DNOMINMAX`.
 
 ## First graph
@@ -86,12 +96,13 @@ usage, `1` state/outcome error.
 
 `okf --version --json` prints one object, outside the envelope:
 `{version, contract, features, ort, lbug}`. `contract` is `okf-ops/1`,
-`features` is what `/health` reports (`embed`, `external`, `vision`, `pdf`,
-`producer-sqlite` among them), `ort` is the ONNX Runtime release the build
-expects (`1.31.1`; the runtime is loaded dynamically) and `lbug` the ladybug
+`features` is what `/health` reports (`embed`, `external`, `http-embed`,
+`vision`, `pdf`, `producer-sqlite` among them), `ort` is the ONNX Runtime
+release the build expects (`1.31.1`; the runtime is loaded dynamically) and
+`lbug` the ladybug
 crate version. `null` means the engine is not compiled in. Plain
-`okf --version` still prints `okf 0.21.1` on one line,
-`canette --version` prints `canette 0.21.1`, and `--version --json` is the
+`okf --version` still prints `okf 0.21.2` on one line,
+`canette --version` prints `canette 0.21.2`, and `--version --json` is the
 form a program parses.
 
 `okf ingest --kind pdf --pdf-path` takes one or more files, folders, or

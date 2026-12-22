@@ -4,6 +4,46 @@ All notable changes to OKFgraph are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com); entries are grouped from
 commit history, newest first.
 
+## [0.21.2] — 2026-12-22
+
+### Added
+
+- **`http-embed` HTTP embedding backend (M4b, D12).** The opt-in `http-embed`
+  feature implies `external` and links no `ort`: text, image and rerank lanes
+  run against an `embroider` host's OpenAI-shaped HTTP wire. The typed
+  per-graph selection API is `okfgraph::embed::http` (`HttpEndpoint`,
+  `HttpBackend::new(...).with_image(...).with_rerank(...).apply(&settings)`).
+  With `HttpBackend` selected, `search`, `ingest`, `import_*`, `update`,
+  `reembed`, image ingest/reembed and `cross_rerank` (`rank="cross"` and
+  `rerank=true`) use the HTTP lanes without a caller-supplied `query_vector`;
+  `pin_info`/`lanes` report external image and rerank state, and `http-embed`
+  builds include the registry-backed image defaults.
+- **Batched, concurrent HTTP embedding and base64 vectors.** Text and image
+  embedding requests ask for `encoding_format: "base64"` (little-endian f32)
+  and fall back to JSON float arrays for hosts that return them.
+  `import.batch_size` (default 32) batches inputs, up to 4 requests run
+  concurrently (bounded and configurable through `open_with_options`), and
+  `open_with_timeout`/`open_with_options` expose transport timeouts across
+  text, image and rerank lanes.
+- **Lazy image and rerank lanes with per-call errors.** Opening a graph whose
+  host serves only text now succeeds; the image and rerank lanes resolve on
+  first use and a missing host model returns `CONFIG_INVALID` from that call
+  naming the lane and configured model (also in error fields `lane` and
+  `model`) without sending a request. External image open failures propagate
+  instead of falling back to captions; the native caption fallback and
+  per-image external refusal fallback stay unchanged.
+- **Pin diagnostics.** `SPACE_PIN_MISMATCH` names both the graph pin and the
+  session-reported space before any embedding request is sent.
+
+### Changed
+
+- **Version and docs.** Crate, Python binding and PDF addon are `0.21.2`;
+  README, quick reference, Rust architecture, migration guide,
+  `docs/external-api.md`, release notes and the website document
+  `http-embed`. Schema stays v12 and the 85 graph ops are unchanged.
+
+See `docs/release-notes-0.21.2.md`.
+
 ## [0.21.1] — 2026-12-21
 
 Patch release. No public API, router op, CLI verb, MCP tool, setting, schema or

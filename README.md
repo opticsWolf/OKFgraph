@@ -1,4 +1,4 @@
-# OKFgraph 0.21.1
+# OKFgraph 0.21.2
 
 [![PyPI](https://img.shields.io/badge/pypi-okfgraph-blue)](https://pypi.org/project/okfgraph/)
 [![crates.io](https://img.shields.io/crates/v/okfgraph.svg)](https://crates.io/crates/okfgraph)
@@ -34,6 +34,15 @@ with Server-Sent Event progress, adds client leases, `--idle-exit` and
 a llama.cpp host by the GGUF file it serves. `okf serve` also binds loopback
 only and refuses a non-loopback `Host` unless you pass `--allow-remote`. See
 [`docs/release-notes-0.18.0.md`](docs/release-notes-0.18.0.md).
+
+0.21.2 adds the opt-in `http-embed` backend: text, image and rerank lanes can
+all run over an `embroider` HTTP host without linking ONNX Runtime, selected
+per graph with `okfgraph::embed::http::{HttpBackend, HttpEndpoint}`. Requests
+batch by `import.batch_size` (default 32) with bounded concurrency and base64
+vectors with JSON-array fallback; image and rerank lanes resolve lazily on
+first use and fail per call when the host lacks the model. See
+[`docs/release-notes-0.21.2.md`](docs/release-notes-0.21.2.md) and
+[`docs/external-api.md`](docs/external-api.md).
 
 0.21.1 is a patch release: no public API, router op, CLI verb, MCP tool,
 setting, schema or server change. It moves the `mordant` pin to `=0.13.0`
@@ -210,6 +219,16 @@ with embroider's, in either direction. The known families are `embeddinggemma-2`
 (routes, shapes, identity, families, a llama-server example) is
 [`docs/external-api.md`](docs/external-api.md).
 
+A Rust build that must not link ONNX Runtime can use the opt-in `http-embed`
+feature instead of `embed`: it implies `external` and routes text, image and
+rerank lanes over HTTP. Select endpoints per graph with
+`okfgraph::embed::http::{HttpBackend, HttpEndpoint}` (`with_image`,
+`with_rerank`, then `apply(&settings)`) and open the graph with those settings.
+`http-embed` builds include the registry-backed image defaults; image and
+rerank lanes resolve lazily on first use and a missing host model is a
+per-call `CONFIG_INVALID` naming the lane and model. The wire contract and
+batching behavior are in [`docs/external-api.md`](docs/external-api.md).
+
 ### Rust crate
 
 ```toml
@@ -221,7 +240,9 @@ The defaults (`store`, `producer-sqlite`, `embed`, `external`, `vision`) build
 what 0.16 built. `client` alone is settings, model metadata, the typed op
 contract, errors and an async HTTP client, with no LadybugDB, SQLite, ONNX
 Runtime, bobine or image codecs (CI checks the tree). Other features: `meta`,
-`client-blocking`, `cli`, `server`, `mcp`, `pdf`.
+`client-blocking`, `cli`, `server`, `mcp`, `pdf`, `http-embed`. `http-embed`
+implies `external` and links no ONNX Runtime; it routes text, image and rerank
+lanes over HTTP.
 
 ### Standalone binaries
 
@@ -247,9 +268,9 @@ one build serves CPU, CUDA and DirectML. These builds expect **ONNX Runtime
 
 ```bash
 okf --version --json    # {version, contract, features, ort, lbug}
-okf --version           # okf 0.21.1
+okf --version           # okf 0.21.2
 canette --version --json  # same five keys; features [], ort null
-canette --version       # canette 0.21.1
+canette --version       # canette 0.21.2
 ```
 
 `contract` is the op contract (`okf-ops/1`), `features` is the same list

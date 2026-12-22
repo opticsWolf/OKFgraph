@@ -56,6 +56,36 @@ fn outage(url: &str, err: &reqwest::Error, remedy: &str) -> OkfError {
     .remedy(remedy)
 }
 
+fn is_transient_transport_message(message: &str) -> bool {
+    message.contains("is unreachable") || message.contains("EXTERNAL_UNAVAILABLE|")
+}
+
+fn transient_error(reason: &str) -> OkfError {
+    OkfError::new(
+        "EXTERNAL_UNAVAILABLE",
+        reason.replace("EXTERNAL_UNAVAILABLE|", ""),
+    )
+    .field("endpoint", Json::Null)
+    .remedy("start the configured external host, or drop this external lane")
+}
+
+fn configured_timeout(settings: &Settings) -> Duration {
+    settings
+        .http_timeout_ms
+        .and_then(|ms| u64::try_from(ms).ok())
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_TIMEOUT)
+}
+
+fn configured_concurrency(settings: &Settings) -> usize {
+    settings
+        .http_concurrency
+        .and_then(|n| usize::try_from(n).ok())
+        .map(|n| n.clamp(1, MAX_CONCURRENCY))
+        .unwrap_or(DEFAULT_CONCURRENCY)
+}
+
 fn external_error(message: String) -> OkfError {
     match message.strip_prefix("EXTERNAL_UNAVAILABLE|") {
         Some(detail) => OkfError::new("EXTERNAL_UNAVAILABLE", detail)
@@ -956,7 +986,11 @@ impl fmt::Debug for ExternalEmbedder {
 
 impl ExternalEmbedder {
     pub fn open(settings: &Settings) -> Result<Self> {
-        Self::open_with_options(settings, DEFAULT_TIMEOUT, DEFAULT_CONCURRENCY)
+        Self::open_with_options(
+            settings,
+            configured_timeout(settings),
+            configured_concurrency(settings),
+        )
     }
 
     /// Open with an explicit transport timeout (default 120 s).
@@ -1566,7 +1600,7 @@ impl fmt::Debug for ExternalReranker {
 
 impl ExternalReranker {
     pub fn open(settings: &Settings) -> Result<Self> {
-        Self::open_with_timeout(settings, DEFAULT_TIMEOUT)
+        Self::open_with_timeout(settings, configured_timeout(settings))
     }
 
     /// Open with an explicit transport timeout (default 120 s).
@@ -1692,6 +1726,13 @@ impl ExternalReranker {
     }
 
     fn trip(&self, reason: &str) -> OkfError {
+        if is_transient_transport_message(reason) {
+            tracing::warn!(
+                "[rerank] external engine '{}' transiently unreachable ({reason}); will retry on the next call",
+                self.family
+            );
+            return transient_error(reason);
+        }
         let mut state = self.state.lock().expect("rerank state mutex");
         if state.down.is_none() {
             state.down = Some(reason.chars().take(200).collect());
@@ -1985,7 +2026,11 @@ impl fmt::Debug for ExternalVision {
 
 impl ExternalVision {
     pub fn open(settings: &Settings) -> Result<Self> {
-        Self::open_with_options(settings, DEFAULT_TIMEOUT, DEFAULT_CONCURRENCY)
+        Self::open_with_options(
+            settings,
+            configured_timeout(settings),
+            configured_concurrency(settings),
+        )
     }
 
     /// Open with an explicit transport timeout (default 120 s) and bounded
@@ -2229,8 +2274,11 @@ impl ExternalVision {
             },
         )
         .map_err(|Refusal(message)| {
-            if message.contains("is unreachable") || message.contains("EXTERNAL_UNAVAILABLE") {
-                *self.broken.lock().expect("vision state mutex") = Some(message.clone());
+            if is_transient_transport_message(&message) {
+                tracing::warn!(
+                    "[image] external vision host '{}' transiently unreachable ({message}); will retry on the next call",
+                    self.base
+                );
             }
             external_error(message)
         })?;
@@ -3346,8 +3394,9 @@ mod tests {
             "timeout took {:?}",
             started.elapsed()
         );
-        // A timed-out host is marked broken for the session: the next call
-        // fails immediately without waiting for another timeout.
+        // A timed-out host is NOT latched broken for the session: the next call
+        // retries and still returns EXTERNAL_UNAVAILABLE while the host is slow.
+        assert_eq!(vision.spec_report()["broken"], json!(false));
         let again = vision.encode_image(b"bytes").unwrap_err();
         assert_eq!(again.code, "EXTERNAL_UNAVAILABLE");
         assert!(again.message.contains("unreachable"), "{}", again.message);
@@ -3373,8 +3422,9 @@ mod tests {
                 .expect("open fast-timeout reranker");
         let started = std::time::Instant::now();
         let err = reranker.score("query", &["doc".into()]).unwrap_err();
-        assert_eq!(err.code, "INTERNAL");
+        assert_eq!(err.code, "EXTERNAL_UNAVAILABLE");
         assert!(err.message.contains("unreachable"), "{}", err.message);
+        assert_eq!(reranker.spec_report()["down"], json!(false));
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "timeout took {:?}",
@@ -4469,5 +4519,188 @@ mod tests {
             "fail-fast must stop dequeuing new batches after error (started {})",
             started.load(Ordering::Acquire)
         );
+    }
+
+    #[test]
+    fn external_lanes_use_configured_timeout_and_concurrency() {
+        let settings = Settings {
+            http_timeout_ms: Some(250),
+            http_concurrency: Some(7),
+            ..Default::default()
+        };
+        assert_eq!(configured_timeout(&settings), Duration::from_millis(250));
+        assert_eq!(configured_concurrency(&settings), 7);
+        assert_eq!(configured_timeout(&Settings::default()), DEFAULT_TIMEOUT);
+        assert_eq!(
+            configured_concurrency(&Settings::default()),
+            DEFAULT_CONCURRENCY
+        );
+    }
+
+    #[test]
+    fn transient_transport_error_does_not_permanently_disable_rerank_or_vision() {
+        // Reranker: a transient transport failure returns EXTERNAL_UNAVAILABLE
+        // without latching `down`, so the next call recovers.
+        let rerank_calls = Arc::new(AtomicUsize::new(0));
+        let rerank_handler = Arc::clone(&rerank_calls);
+        let rerank_host = StubServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/v1/models") => StubReply::json(
+                    200,
+                    json!({"data": [embroider_row("owner/rerank-model", "rerank", 0, None)]}),
+                ),
+                ("POST", "/v1/rerank") => {
+                    let call = rerank_handler.fetch_add(1, Ordering::SeqCst);
+                    if call == 0 {
+                        std::thread::sleep(Duration::from_millis(350));
+                    }
+                    StubReply::json(
+                        200,
+                        json!({"results": [{"index": 0, "relevance_score": 0.9}]}),
+                    )
+                }
+                _ => StubReply::json(404, json!({})),
+            }
+        });
+        let rerank_settings = Settings {
+            rerank_backend: "external".into(),
+            rerank_endpoint_url: rerank_host.url().into(),
+            rerank_model_id: "owner/rerank-model".into(),
+            http_timeout_ms: Some(120),
+            ..Default::default()
+        };
+        let reranker = ExternalReranker::open(&rerank_settings).expect("open reranker");
+        let err = reranker
+            .score("query", &["doc".into()])
+            .expect_err("first call times out");
+        assert_eq!(err.code, "EXTERNAL_UNAVAILABLE", "{}", err.message);
+        assert_eq!(reranker.spec_report()["down"], json!(false));
+        let scores = reranker
+            .score("query", &["doc".into()])
+            .expect("second call recovers");
+        assert_eq!(scores, vec![0.9]);
+        assert_eq!(reranker.spec_report()["down"], json!(false));
+
+        // Vision: a transient transport failure returns EXTERNAL_UNAVAILABLE
+        // without latching `broken`, so the next call recovers.
+        let vision_calls = Arc::new(AtomicUsize::new(0));
+        let vision_handler = Arc::clone(&vision_calls);
+        let vision_host = StubServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/v1/models") => {
+                    let mut row = embroider_row(
+                        "owner/vision-model",
+                        "vision",
+                        4,
+                        Some("embroider/owner/vision-model@rev:fp32:4:0:image_embed:v1"),
+                    );
+                    row["text_partner"] = json!("owner/text-model");
+                    row["text_partner_space"] =
+                        json!("embroider/owner/text-model@rev:fp32:4:2048:text_embed:v1");
+                    StubReply::json(200, json!({"data": [row]}))
+                }
+                ("POST", "/v1/images/embeddings") => {
+                    let call = vision_handler.fetch_add(1, Ordering::SeqCst);
+                    if call == 0 {
+                        std::thread::sleep(Duration::from_millis(350));
+                    }
+                    StubReply::json(
+                        200,
+                        json!({"data": [{"index": 0, "embedding": [0.5, 0.5, 0.5, 0.5]}]}),
+                    )
+                }
+                _ => StubReply::json(404, json!({})),
+            }
+        });
+        let vision_settings = Settings {
+            image_backend: "external".into(),
+            image_endpoint_url: vision_host.url().into(),
+            image_model_id: Some("owner/vision-model".into()),
+            model_id: "owner/text-model".into(),
+            embedding_dim: 4,
+            http_timeout_ms: Some(120),
+            ..Default::default()
+        };
+        let vision = ExternalVision::open(&vision_settings).expect("open vision");
+        let err = vision
+            .encode_image(b"img")
+            .expect_err("first image call times out");
+        assert_eq!(err.code, "EXTERNAL_UNAVAILABLE", "{}", err.message);
+        assert_eq!(vision.spec_report()["broken"], json!(false));
+        let vec = vision
+            .encode_image(b"img")
+            .expect("second image call recovers");
+        assert_eq!(vec, vec![0.5f32; 4]);
+        assert_eq!(vision.spec_report()["broken"], json!(false));
+    }
+
+    #[test]
+    fn pools_retry_transient_open_errors_and_cache_permanent_ones() {
+        // RerankerPool: first /v1/models fails with 500 -> CONFIG_INVALID (permanent),
+        // cached without hitting the host again.
+        let perm_calls = Arc::new(AtomicUsize::new(0));
+        let perm_handler = Arc::clone(&perm_calls);
+        let perm_host = StubServer::start(move |_| {
+            perm_handler.fetch_add(1, Ordering::SeqCst);
+            StubReply::raw(500, "bad config")
+        });
+        let perm_settings = Settings {
+            rerank_backend: "external".into(),
+            rerank_endpoint_url: perm_host.url().into(),
+            rerank_model_id: "owner/rerank-model".into(),
+            ..Default::default()
+        };
+        let pool = crate::embed::RerankerPool::new();
+        let err1 = pool.get(&perm_settings).expect_err("permanent fail 1");
+        let err2 = pool.get(&perm_settings).expect_err("permanent fail 2");
+        assert_eq!(err1.code, "CONFIG_INVALID");
+        assert_eq!(err2.code, "CONFIG_INVALID");
+        assert_eq!(
+            perm_calls.load(Ordering::SeqCst),
+            1,
+            "permanent open error must be cached"
+        );
+
+        // VisionPool: first /v1/models times out -> EXTERNAL_UNAVAILABLE (transient),
+        // next call retries and succeeds.
+        let trans_calls = Arc::new(AtomicUsize::new(0));
+        let trans_handler = Arc::clone(&trans_calls);
+        let trans_host = StubServer::start(move |request| match request.path.as_str() {
+            "/v1/models" => {
+                let call = trans_handler.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    std::thread::sleep(Duration::from_millis(350));
+                }
+                let mut row = embroider_row(
+                    "owner/vision-model",
+                    "vision",
+                    4,
+                    Some("embroider/owner/vision-model@rev:fp32:4:0:image_embed:v1"),
+                );
+                row["text_partner"] = json!("owner/text-model");
+                row["text_partner_space"] =
+                    json!("embroider/owner/text-model@rev:fp32:4:2048:text_embed:v1");
+                StubReply::json(200, json!({"data": [row]}))
+            }
+            _ => StubReply::json(404, json!({})),
+        });
+        let trans_settings = Settings {
+            image_backend: "external".into(),
+            image_endpoint_url: trans_host.url().into(),
+            image_model_id: Some("owner/vision-model".into()),
+            model_id: "owner/text-model".into(),
+            embedding_dim: 4,
+            http_timeout_ms: Some(120),
+            ..Default::default()
+        };
+        let vision_pool = crate::embed::VisionPool::new();
+        let err = vision_pool
+            .get(&trans_settings)
+            .expect_err("first open times out");
+        assert_eq!(err.code, "EXTERNAL_UNAVAILABLE", "{}", err.message);
+        vision_pool
+            .get(&trans_settings)
+            .expect("second open retries and succeeds");
+        assert!(trans_calls.load(Ordering::SeqCst) >= 2);
     }
 }

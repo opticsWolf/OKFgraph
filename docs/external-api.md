@@ -261,5 +261,9 @@ route.
 A non-2xx answer becomes `<url> refused <status>: <detail>`, where the
 detail is the first 400 characters of the response body (the status text
 when the body is empty). Unreachable hosts are `EXTERNAL_UNAVAILABLE`.
-A rerank or image lane whose host goes away is switched off for the
-session and reported, not retried on every call.
+A rerank or image lane whose host becomes transiently unreachable returns
+`EXTERNAL_UNAVAILABLE` and retries on the next call (so an `embroider` restart
+or brief network blip does not permanently disable the lane). Permanent
+configuration or pin failures (`CONFIG_INVALID`, `IMAGE_PIN_MISMATCH`) remain
+cached for the session, and non-transport rerank refusals still switch the
+rerank lane off for the session.

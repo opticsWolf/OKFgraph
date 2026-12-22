@@ -126,6 +126,8 @@ pub struct Settings {
     pub image_backend: String,
     pub image_endpoint_url: String,
     pub image_api_key_env: String,
+    pub http_timeout_ms: Option<i64>,
+    pub http_concurrency: Option<i64>,
     pub cpu_arena: bool,
     pub cache_dir: Option<String>,
     pub max_length: Option<i64>,
@@ -595,6 +597,16 @@ impl Settings {
             errors.push(
                 "search.rerank_endpoint_url/rerank_family/rerank_count are external-lane settings — set search.rerank_backend='external' or drop them".into(),
             );
+        }
+        if let Some(timeout_ms) = self.http_timeout_ms {
+            if timeout_ms <= 0 {
+                errors.push("embedding.http_timeout_ms must be > 0".into());
+            }
+        }
+        if let Some(concurrency) = self.http_concurrency {
+            if !(1..=16).contains(&concurrency) {
+                errors.push("embedding.http_concurrency must be between 1 and 16".into());
+            }
         }
         if !(1..=256).contains(&self.batch_size) {
             errors.push("import.batch_size must be between 1 and 256".into());
@@ -1085,7 +1097,7 @@ mod tests {
 
     #[test]
     fn table_matches_oracle_size() {
-        assert_eq!(SETTINGS.len(), 53);
+        assert_eq!(SETTINGS.len(), 55);
         assert!(row("db_path").unwrap().required_mcp);
         assert_eq!(row("enable_chunking").unwrap().flag_name(), "--no-chunking");
     }
@@ -1311,6 +1323,32 @@ mod tests {
                 "image_api_key_env".to_string(),
                 Value::String("OKFGRAPH_IMAGE_TOKEN".into()),
             ),
+        ]))
+        .expect("settings");
+        assert!(valid.checks().0.is_empty(), "{:?}", valid.checks().0);
+    }
+
+    #[test]
+    fn checks_validate_http_timeout_and_concurrency() {
+        for bad in [
+            ("http_timeout_ms", Value::from(0)),
+            ("http_timeout_ms", Value::from(-5)),
+            ("http_concurrency", Value::from(0)),
+            ("http_concurrency", Value::from(17)),
+        ] {
+            let settings = Settings::from_map(&Map::from_iter([(bad.0.to_string(), bad.1)]))
+                .expect("settings");
+            let (errors, _) = settings.checks();
+            assert!(
+                errors.iter().any(|e| e.contains(bad.0)),
+                "expected {} check error, got {errors:?}",
+                bad.0
+            );
+        }
+
+        let valid = Settings::from_map(&Map::from_iter([
+            ("http_timeout_ms".to_string(), Value::from(250)),
+            ("http_concurrency".to_string(), Value::from(8)),
         ]))
         .expect("settings");
         assert!(valid.checks().0.is_empty(), "{:?}", valid.checks().0);

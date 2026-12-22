@@ -14,6 +14,7 @@
 use crate::error::{OkfError, Result};
 use crate::settings::Settings;
 use serde_json::{Map, Value as Json};
+use std::time::Duration;
 
 /// One HTTP endpoint and the environment variable that carries its bearer
 /// token, if any.
@@ -67,6 +68,8 @@ pub struct HttpBackend {
     text: HttpEndpoint,
     image: Option<HttpEndpoint>,
     rerank: Option<HttpEndpoint>,
+    timeout: Option<Duration>,
+    concurrency: Option<usize>,
 }
 
 impl HttpBackend {
@@ -75,6 +78,8 @@ impl HttpBackend {
             text,
             image: None,
             rerank: None,
+            timeout: None,
+            concurrency: None,
         }
     }
 
@@ -87,6 +92,19 @@ impl HttpBackend {
     /// Use an `embroider` rerank host for cross-encoder scoring.
     pub fn with_rerank(mut self, endpoint: HttpEndpoint) -> Self {
         self.rerank = Some(endpoint);
+        self
+    }
+
+    /// Set the HTTP request timeout for all external lanes (default 120 s).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Set the bounded batch concurrency for external text and image lanes
+    /// (1..=16; default 4).
+    pub fn with_concurrency(mut self, concurrency: usize) -> Self {
+        self.concurrency = Some(concurrency);
         self
     }
 
@@ -155,6 +173,30 @@ impl HttpBackend {
                 map.insert("rerank_family".into(), Json::String(String::new()));
                 map.insert("rerank_count".into(), Json::String("heuristic".into()));
             }
+        }
+        if let Some(timeout) = self.timeout {
+            if timeout.is_zero() {
+                return Err(OkfError::new(
+                    "CONFIG_INVALID",
+                    "HTTP embedding backend timeout must be greater than zero",
+                ));
+            }
+            let ms = i64::try_from(timeout.as_millis().max(1)).map_err(|_| {
+                OkfError::new(
+                    "CONFIG_INVALID",
+                    "HTTP embedding backend timeout is too large",
+                )
+            })?;
+            map.insert("http_timeout_ms".into(), Json::from(ms));
+        }
+        if let Some(concurrency) = self.concurrency {
+            let value = i64::try_from(concurrency).map_err(|_| {
+                OkfError::new(
+                    "CONFIG_INVALID",
+                    "HTTP embedding backend concurrency must be between 1 and 16",
+                )
+            })?;
+            map.insert("http_concurrency".into(), Json::from(value));
         }
         let next = Settings::from_map(&map)?;
         let (errors, _) = next.checks();
@@ -225,5 +267,43 @@ mod tests {
             .expect_err("invalid endpoint must refuse");
         assert_eq!(err.code, "CONFIG_INVALID");
         assert!(err.message.contains("endpoint_url"), "{}", err.message);
+    }
+
+    #[test]
+    fn apply_sets_timeout_and_concurrency_and_validates_bounds() {
+        let configured = HttpBackend::new(HttpEndpoint::new("http://127.0.0.1:8931"))
+            .with_timeout(Duration::from_millis(750))
+            .with_concurrency(6)
+            .apply(&Settings::default())
+            .expect("valid knobs");
+        assert_eq!(configured.http_timeout_ms, Some(750));
+        assert_eq!(configured.http_concurrency, Some(6));
+
+        // Omitting the knobs keeps existing defaults (or base settings).
+        let defaults = HttpBackend::new(HttpEndpoint::new("http://127.0.0.1:8931"))
+            .apply(&Settings::default())
+            .expect("defaults");
+        assert_eq!(defaults.http_timeout_ms, None);
+        assert_eq!(defaults.http_concurrency, None);
+
+        let err = HttpBackend::new(HttpEndpoint::new("http://127.0.0.1:8931"))
+            .with_timeout(Duration::ZERO)
+            .apply(&Settings::default())
+            .expect_err("zero timeout must refuse");
+        assert_eq!(err.code, "CONFIG_INVALID");
+
+        let err = HttpBackend::new(HttpEndpoint::new("http://127.0.0.1:8931"))
+            .with_concurrency(0)
+            .apply(&Settings::default())
+            .expect_err("zero concurrency must refuse");
+        assert_eq!(err.code, "CONFIG_INVALID");
+        assert!(err.message.contains("http_concurrency"), "{}", err.message);
+
+        let err = HttpBackend::new(HttpEndpoint::new("http://127.0.0.1:8931"))
+            .with_concurrency(17)
+            .apply(&Settings::default())
+            .expect_err("excess concurrency must refuse");
+        assert_eq!(err.code, "CONFIG_INVALID");
+        assert!(err.message.contains("http_concurrency"), "{}", err.message);
     }
 }

@@ -437,10 +437,16 @@ impl Reranker for NativeReranker {
 }
 
 /// Lazy cross-encoder pool. The rerank model only opens on first use.
+#[cfg(feature = "external")]
+fn is_permanent_lane_error(err: &OkfError) -> bool {
+    matches!(err.code.as_str(), "CONFIG_INVALID" | "IMAGE_PIN_MISMATCH")
+}
+
 #[cfg(any(feature = "embed", feature = "external"))]
 #[derive(Clone, Default)]
 pub struct RerankerPool {
     inner: Arc<Mutex<Option<Arc<dyn Reranker>>>>,
+    fatal: Arc<Mutex<Option<OkfError>>>,
     init: Arc<Mutex<()>>,
 }
 
@@ -487,8 +493,25 @@ impl RerankerPool {
                 {
                     return Ok(Arc::clone(loaded));
                 }
-                let reranker: Arc<dyn Reranker> =
-                    Arc::new(external::ExternalReranker::open(settings)?);
+                if let Some(err) = self
+                    .fatal
+                    .lock()
+                    .map_err(|_| OkfError::internal("reranker error lock poisoned", "mutex"))?
+                    .as_ref()
+                {
+                    return Err(err.clone());
+                }
+                let reranker: Arc<dyn Reranker> = match external::ExternalReranker::open(settings) {
+                    Ok(reranker) => Arc::new(reranker),
+                    Err(err) => {
+                        if is_permanent_lane_error(&err) {
+                            if let Ok(mut fatal) = self.fatal.lock() {
+                                *fatal = Some(err.clone());
+                            }
+                        }
+                        return Err(err);
+                    }
+                };
                 let mut guard = self
                     .inner
                     .lock()
@@ -805,6 +828,7 @@ impl VisionEncoder for NativeVision {
 #[derive(Clone, Default)]
 pub struct VisionPool {
     inner: Arc<Mutex<Option<Arc<dyn VisionEncoder>>>>,
+    fatal: Arc<Mutex<Option<OkfError>>>,
     init: Arc<Mutex<()>>,
 }
 
@@ -863,8 +887,26 @@ impl VisionPool {
         if settings.image_backend == "external" {
             #[cfg(feature = "external")]
             {
-                let vision: Arc<dyn VisionEncoder> =
-                    Arc::new(external::ExternalVision::open(settings)?);
+                if let Some(err) = self
+                    .fatal
+                    .lock()
+                    .map_err(|_| OkfError::internal("vision error lock poisoned", "mutex"))?
+                    .as_ref()
+                {
+                    return Err(err.clone());
+                }
+                let vision: Arc<dyn VisionEncoder> = match external::ExternalVision::open(settings)
+                {
+                    Ok(vision) => Arc::new(vision),
+                    Err(err) => {
+                        if is_permanent_lane_error(&err) {
+                            if let Ok(mut fatal) = self.fatal.lock() {
+                                *fatal = Some(err.clone());
+                            }
+                        }
+                        return Err(err);
+                    }
+                };
                 let mut guard = self
                     .inner
                     .lock()

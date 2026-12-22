@@ -30,17 +30,84 @@ const EMBED_TOKENIZE_PROBE: &str = "okfgraph tokenize probe for exact batch budg
 const RERANK_TOKENIZE_PROBE: &str =
     "The quick brown fox jumps over the lazy dog while retrieval-augmented generation grounds an answer in the stored evidence.";
 
-/// A per-request refusal. The host is alive; this one input was rejected.
+/// A transport outage, HTTP refusal, or malformed response from an external host.
 #[derive(Debug, Clone)]
-pub struct Refusal(pub String);
+pub enum Refusal {
+    Transport {
+        endpoint: String,
+        detail: String,
+        remedy: String,
+    },
+    Http {
+        endpoint: String,
+        status: reqwest::StatusCode,
+        detail: String,
+        message: String,
+    },
+    Shape(String),
+}
 
-impl fmt::Display for Refusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+impl Refusal {
+    fn transport(url: &str, err: &reqwest::Error, remedy: &str) -> Self {
+        Self::Transport {
+            endpoint: url.to_string(),
+            detail: error_chain(err),
+            remedy: remedy.to_string(),
+        }
+    }
+
+    fn http(url: &str, status: reqwest::StatusCode, body: &str) -> Self {
+        let detail: String = body.chars().take(400).collect();
+        let detail = if detail.is_empty() {
+            status.to_string()
+        } else {
+            detail
+        };
+        let message = format!("{url} refused {status}: {detail}");
+        Self::Http {
+            endpoint: url.to_string(),
+            status,
+            detail,
+            message,
+        }
+    }
+
+    fn http_status_only(url: &str, status: reqwest::StatusCode) -> Self {
+        let message = format!("{url} refused {status}");
+        Self::Http {
+            endpoint: url.to_string(),
+            status,
+            detail: status.to_string(),
+            message,
+        }
+    }
+
+    fn shape(message: impl Into<String>) -> Self {
+        Self::Shape(message.into())
+    }
+
+    fn is_transport(&self) -> bool {
+        matches!(self, Self::Transport { .. })
+    }
+
+    fn is_invalid_json(&self) -> bool {
+        matches!(self, Self::Shape(msg) if msg.contains("invalid JSON response"))
     }
 }
 
-fn outage(url: &str, err: &reqwest::Error, remedy: &str) -> OkfError {
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Transport {
+                endpoint, detail, ..
+            } => write!(f, "{endpoint} is unreachable: {detail}"),
+            Self::Http { message, .. } => f.write_str(message),
+            Self::Shape(message) => f.write_str(message),
+        }
+    }
+}
+
+fn error_chain(err: &reqwest::Error) -> String {
     let mut detail = err.to_string();
     let mut source = std::error::Error::source(err);
     while let Some(cause) = source {
@@ -48,25 +115,7 @@ fn outage(url: &str, err: &reqwest::Error, remedy: &str) -> OkfError {
         detail.push_str(&cause.to_string());
         source = cause.source();
     }
-    OkfError::new(
-        "EXTERNAL_UNAVAILABLE",
-        format!("EXTERNAL_UNAVAILABLE|{url} is unreachable: {detail}"),
-    )
-    .field("endpoint", Json::String(url.into()))
-    .remedy(remedy)
-}
-
-fn is_transient_transport_message(message: &str) -> bool {
-    message.contains("is unreachable") || message.contains("EXTERNAL_UNAVAILABLE|")
-}
-
-fn transient_error(reason: &str) -> OkfError {
-    OkfError::new(
-        "EXTERNAL_UNAVAILABLE",
-        reason.replace("EXTERNAL_UNAVAILABLE|", ""),
-    )
-    .field("endpoint", Json::Null)
-    .remedy("start the configured external host, or drop this external lane")
+    detail
 }
 
 fn configured_timeout(settings: &Settings) -> Duration {
@@ -86,12 +135,29 @@ fn configured_concurrency(settings: &Settings) -> usize {
         .unwrap_or(DEFAULT_CONCURRENCY)
 }
 
-fn external_error(message: String) -> OkfError {
-    match message.strip_prefix("EXTERNAL_UNAVAILABLE|") {
-        Some(detail) => OkfError::new("EXTERNAL_UNAVAILABLE", detail)
-            .field("endpoint", Json::Null)
-            .remedy("start the configured external host, or drop this external lane"),
-        None => OkfError::new("INTERNAL", message),
+fn external_error(refusal: Refusal) -> OkfError {
+    match refusal {
+        Refusal::Transport {
+            endpoint,
+            detail,
+            remedy,
+        } => {
+            let remedy = if remedy.is_empty() {
+                "start the configured external host, or drop this external lane".to_string()
+            } else {
+                remedy
+            };
+            OkfError::new(
+                "EXTERNAL_UNAVAILABLE",
+                format!("{endpoint} is unreachable: {detail}"),
+            )
+            .field("endpoint", Json::String(endpoint))
+            .remedy(remedy)
+        }
+        Refusal::Http {
+            endpoint, message, ..
+        } => OkfError::new("INTERNAL", message).field("endpoint", Json::String(endpoint)),
+        Refusal::Shape(message) => OkfError::new("INTERNAL", message),
     }
 }
 
@@ -270,7 +336,7 @@ fn post_embeddings_with_base64_fallback(
 ) -> std::result::Result<Json, Refusal> {
     match post_json(client, url, payload, headers, remedy) {
         Ok(body) => Ok(body),
-        Err(Refusal(message)) if send_base64 && base64_field_refused(&message) => {
+        Err(ref refusal) if send_base64 && base64_field_refused(refusal) => {
             if let Some(object) = payload.as_object_mut() {
                 object.remove("encoding_format");
             }
@@ -313,22 +379,16 @@ fn post_json(
         .headers(headers.clone())
         .json(payload)
         .send()
-        .map_err(|err| Refusal(format!("{}", outage(url, &err, remedy))))?;
+        .map_err(|err| Refusal::transport(url, &err, remedy))?;
     let status = response.status();
     let body = response
         .text()
-        .map_err(|err| Refusal(format!("{url}: could not read response: {err}")))?;
+        .map_err(|err| Refusal::shape(format!("{url}: could not read response: {err}")))?;
     if !status.is_success() {
-        let detail: String = body.chars().take(400).collect();
-        let detail = if detail.is_empty() {
-            status.to_string()
-        } else {
-            detail
-        };
-        return Err(Refusal(format!("{url} refused {status}: {detail}")));
+        return Err(Refusal::http(url, status, &body));
     }
     serde_json::from_str(&body)
-        .map_err(|err| Refusal(format!("{url}: invalid JSON response: {err}")))
+        .map_err(|err| Refusal::shape(format!("{url}: invalid JSON response: {err}")))
 }
 
 fn get_json(client: &Client, url: &str, headers: &HeaderMap) -> std::result::Result<Json, Refusal> {
@@ -336,16 +396,16 @@ fn get_json(client: &Client, url: &str, headers: &HeaderMap) -> std::result::Res
         .get(url)
         .headers(headers.clone())
         .send()
-        .map_err(|err| Refusal(format!("{}", outage(url, &err, ""))))?;
+        .map_err(|err| Refusal::transport(url, &err, ""))?;
     let status = response.status();
     let body = response
         .text()
-        .map_err(|err| Refusal(format!("{url}: could not read response: {err}")))?;
+        .map_err(|err| Refusal::shape(format!("{url}: could not read response: {err}")))?;
     if !status.is_success() {
-        return Err(Refusal(format!("{url} refused {status}")));
+        return Err(Refusal::http_status_only(url, status));
     }
     serde_json::from_str(&body)
-        .map_err(|err| Refusal(format!("{url}: invalid JSON response: {err}")))
+        .map_err(|err| Refusal::shape(format!("{url}: invalid JSON response: {err}")))
 }
 
 /// The identity an embroider host publishes at `GET /v1/models`.
@@ -517,25 +577,19 @@ fn probe_identity(client: &Client, endpoint: &str, headers: &HeaderMap) -> Resul
         // or with a non-JSON answer keeps the declared contract. A refused
         // identity probe (401/500) is a real configuration error, not an
         // invitation to guess.
-        Err(Refusal(message))
-            if message.contains(" refused 404")
-                || message.contains(" refused 405")
-                || message.contains(" refused 501")
-                || message.contains("invalid JSON response") =>
-        {
+        Err(Refusal::Http { status, .. }) if matches!(status.as_u16(), 404 | 405 | 501) => {
             Ok(Probe::default())
         }
-        Err(Refusal(message)) if message.starts_with("EXTERNAL_UNAVAILABLE|") => {
-            Err(OkfError::new(
-                "EXTERNAL_UNAVAILABLE",
-                message
-                    .trim_start_matches("EXTERNAL_UNAVAILABLE|")
-                    .to_string(),
-            )
-            .field("endpoint", Json::String(url))
-            .remedy("start the host, or declare the lane's contract explicitly"))
-        }
-        Err(Refusal(message)) => Err(OkfError::new("CONFIG_INVALID", message)),
+        Err(ref err) if err.is_invalid_json() => Ok(Probe::default()),
+        Err(Refusal::Transport {
+            endpoint, detail, ..
+        }) => Err(OkfError::new(
+            "EXTERNAL_UNAVAILABLE",
+            format!("{endpoint} is unreachable: {detail}"),
+        )
+        .field("endpoint", Json::String(endpoint))
+        .remedy("start the host, or declare the lane's contract explicitly")),
+        Err(other) => Err(OkfError::new("CONFIG_INVALID", other.to_string())),
     }
 }
 
@@ -559,50 +613,41 @@ fn http_client(timeout: Duration) -> Result<Client> {
 /// `encoding_format: "base64"` asks for. The bool says which shape arrived.
 /// Whether a refusal means the endpoint did not accept the `encoding_format`
 /// field, so the JSON-array fallback should be tried without it.
-fn base64_field_refused(message: &str) -> bool {
-    let status_refused = [
-        " refused 400",
-        " refused 415",
-        " refused 422",
-        " refused 501",
-    ]
-    .iter()
-    .any(|needle| message.contains(needle));
-    if !status_refused {
+fn base64_field_refused(refusal: &Refusal) -> bool {
+    let Refusal::Http { status, detail, .. } = refusal else {
         return false;
-    }
+    };
     // 415/501 explicitly say the media/feature is unsupported; 400/422 are
     // generic request errors, so require the body to name encoding_format (or
     // base64) before retrying without the field. Context-length, malformed
     // image and unknown-model refusals must not duplicate the POST.
-    if message.contains(" refused 415") || message.contains(" refused 501") {
-        return true;
+    match status.as_u16() {
+        415 | 501 => true,
+        400 | 422 => {
+            let lower = detail.to_ascii_lowercase();
+            lower.contains("encoding_format")
+                || lower.contains("encoding format")
+                || lower.contains("base64")
+        }
+        _ => false,
     }
-    let detail = message
-        .split_once(": ")
-        .map(|(_, detail)| detail)
-        .unwrap_or(message)
-        .to_ascii_lowercase();
-    detail.contains("encoding_format")
-        || detail.contains("encoding format")
-        || detail.contains("base64")
 }
 
 fn decode_embedding(row: &Json, url: &str) -> std::result::Result<(Vec<f32>, bool), Refusal> {
     let value = row
         .get("embedding")
-        .ok_or_else(|| Refusal(format!("{url}: row without an embedding")))?;
+        .ok_or_else(|| Refusal::shape(format!("{url}: row without an embedding")))?;
     match value {
         Json::Array(items) => {
             let values = items
                 .iter()
                 .map(|item| {
                     let number = item.as_f64().ok_or_else(|| {
-                        Refusal(format!("{url}: embedding value is not a number"))
+                        Refusal::shape(format!("{url}: embedding value is not a number"))
                     })?;
                     let value = number as f32;
                     if !value.is_finite() {
-                        return Err(Refusal(format!(
+                        return Err(Refusal::shape(format!(
                             "{url}: embedding value is not finite (NaN or infinity)"
                         )));
                     }
@@ -615,9 +660,9 @@ fn decode_embedding(row: &Json, url: &str) -> std::result::Result<(Vec<f32>, boo
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(encoded)
                 .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(encoded))
-                .map_err(|err| Refusal(format!("{url}: embedding is not base64: {err}")))?;
+                .map_err(|err| Refusal::shape(format!("{url}: embedding is not base64: {err}")))?;
             if bytes.len() % 4 != 0 {
-                return Err(Refusal(format!(
+                return Err(Refusal::shape(format!(
                     "{url}: base64 embedding is {} bytes, not a whole number of little-endian f32 values",
                     bytes.len()
                 )));
@@ -629,13 +674,13 @@ fn decode_embedding(row: &Json, url: &str) -> std::result::Result<(Vec<f32>, boo
                 .map(|chunk| f32::from_le_bytes(*chunk))
                 .collect();
             if let Some(index) = values.iter().position(|value| !value.is_finite()) {
-                return Err(Refusal(format!(
+                return Err(Refusal::shape(format!(
                     "{url}: base64 embedding value at index {index} is not finite (NaN or infinity)"
                 )));
             }
             Ok((values, true))
         }
-        _ => Err(Refusal(format!("{url}: row without an embedding"))),
+        _ => Err(Refusal::shape(format!("{url}: row without an embedding"))),
     }
 }
 
@@ -1268,7 +1313,7 @@ impl ExternalEmbedder {
                 }
             },
         )
-        .map_err(|Refusal(message)| external_error(message))?;
+        .map_err(external_error)?;
         let rows = body
             .get("data")
             .and_then(Json::as_array)
@@ -1284,8 +1329,7 @@ impl ExternalEmbedder {
         let mut saw_base64 = false;
         let mut saw_array = false;
         for row in rows {
-            let (values, is_base64) =
-                decode_embedding(row, &url).map_err(|Refusal(message)| external_error(message))?;
+            let (values, is_base64) = decode_embedding(row, &url).map_err(external_error)?;
             saw_base64 |= is_base64;
             saw_array |= !is_base64;
             out.push(self.apply_mrl(values, want_mrl, &url)?);
@@ -1410,7 +1454,7 @@ impl ExternalEmbedder {
         let url = tokenize_url(&self.base);
         let payload = json!({"content": text});
         let body = post_json(&self.client, &url, &payload, &self.headers, &self.remedy())
-            .map_err(|Refusal(message)| external_error(message))?;
+            .map_err(external_error)?;
         token_count(&body).ok_or_else(|| {
             OkfError::new("INTERNAL", format!("{url}: answer carried no token list"))
         })
@@ -1725,14 +1769,35 @@ impl ExternalReranker {
         )
     }
 
-    fn trip(&self, reason: &str) -> OkfError {
-        if is_transient_transport_message(reason) {
+    fn trip(&self, refusal: Refusal) -> OkfError {
+        if let Refusal::Transport {
+            endpoint,
+            detail,
+            remedy,
+        } = refusal
+        {
+            let message = format!("{endpoint} is unreachable: {detail}");
             tracing::warn!(
-                "[rerank] external engine '{}' transiently unreachable ({reason}); will retry on the next call",
+                "[rerank] external engine '{}' transiently unreachable ({message}); will retry on the next call",
                 self.family
             );
-            return transient_error(reason);
+            let remedy = if remedy.is_empty() {
+                self.remedy()
+            } else {
+                remedy
+            };
+            return OkfError::new("EXTERNAL_UNAVAILABLE", message)
+                .field("endpoint", Json::String(endpoint))
+                .remedy(remedy);
         }
+        let endpoint = match &refusal {
+            Refusal::Http { endpoint, .. } => Some(endpoint.clone()),
+            Refusal::Transport { .. } | Refusal::Shape(_) => None,
+        };
+        self.trip_permanent(refusal.to_string(), endpoint)
+    }
+
+    fn trip_permanent(&self, reason: String, endpoint: Option<String>) -> OkfError {
         let mut state = self.state.lock().expect("rerank state mutex");
         if state.down.is_none() {
             state.down = Some(reason.chars().take(200).collect());
@@ -1741,7 +1806,11 @@ impl ExternalReranker {
                 self.family
             );
         }
-        OkfError::new("INTERNAL", reason)
+        let mut err = OkfError::new("INTERNAL", reason);
+        if let Some(endpoint) = endpoint {
+            err = err.field("endpoint", Json::String(endpoint));
+        }
+        err
     }
 
     fn down_error(&self) -> OkfError {
@@ -1763,14 +1832,14 @@ impl ExternalReranker {
         for row in rows {
             let object = row
                 .as_object()
-                .ok_or_else(|| Refusal(format!("{url} row is not an object")))?;
+                .ok_or_else(|| Refusal::shape(format!("{url} row is not an object")))?;
             let index = object
                 .get("index")
                 .and_then(Json::as_u64)
-                .ok_or_else(|| Refusal(format!("{url} bad rerank row")))?
+                .ok_or_else(|| Refusal::shape(format!("{url} bad rerank row")))?
                 as usize;
             if index >= n || scores[index].is_some() {
-                return Err(Refusal(format!(
+                return Err(Refusal::shape(format!(
                     "{url} rerank index coverage broken at {index}"
                 )));
             }
@@ -1778,12 +1847,14 @@ impl ExternalReranker {
                 .get("relevance_score")
                 .or_else(|| object.get("score"))
                 .and_then(Json::as_f64)
-                .ok_or_else(|| Refusal(format!("{url} row carries no score")))?;
+                .ok_or_else(|| Refusal::shape(format!("{url} row carries no score")))?;
             scores[index] = Some(score);
         }
         scores
             .into_iter()
-            .map(|value| value.ok_or_else(|| Refusal(format!("{url} missing document score(s)"))))
+            .map(|value| {
+                value.ok_or_else(|| Refusal::shape(format!("{url} missing document score(s)")))
+            })
             .collect()
     }
 
@@ -1809,13 +1880,13 @@ impl ExternalReranker {
             .get("results")
             .and_then(Json::as_array)
             .ok_or_else(|| {
-                Refusal(format!(
+                Refusal::shape(format!(
                     "{}: unexpected rerank response shape",
                     self.standard_url
                 ))
             })?;
         if rows.len() != docs.len() {
-            return Err(Refusal(format!(
+            return Err(Refusal::shape(format!(
                 "expected {} scored documents, got {}",
                 docs.len(),
                 rows.len()
@@ -1843,14 +1914,14 @@ impl ExternalReranker {
             body.get("results")
                 .and_then(Json::as_array)
                 .ok_or_else(|| {
-                    Refusal(format!(
+                    Refusal::shape(format!(
                         "{}: unexpected TEI rerank response shape",
                         self.tei_url
                     ))
                 })?
         };
         if rows.len() != docs.len() {
-            return Err(Refusal(format!(
+            return Err(Refusal::shape(format!(
                 "expected {} scored documents, got {}",
                 docs.len(),
                 rows.len()
@@ -1864,26 +1935,35 @@ impl ExternalReranker {
         match dialect {
             Some(RerankDialect::Standard) => self
                 .post_standard(query, docs)
-                .map_err(|Refusal(message)| self.trip(&message)),
+                .map_err(|refusal| self.trip(refusal)),
             Some(RerankDialect::Tei) => self
                 .post_tei(query, docs)
-                .map_err(|Refusal(message)| self.trip(&message)),
+                .map_err(|refusal| self.trip(refusal)),
             None => match self.post_standard(query, docs) {
                 Ok(scores) => {
                     self.state.lock().expect("rerank state mutex").dialect =
                         Some(RerankDialect::Standard);
                     Ok(scores)
                 }
+                Err(first) if first.is_transport() => Err(self.trip(first)),
                 Err(first) => match self.post_tei(query, docs) {
                     Ok(scores) => {
                         self.state.lock().expect("rerank state mutex").dialect =
                             Some(RerankDialect::Tei);
                         Ok(scores)
                     }
-                    Err(second) => Err(self.trip(&format!(
-                        "{} | TEI fallback at {} also failed: {}",
-                        first.0, self.tei_url, second.0
-                    ))),
+                    Err(second) => {
+                        let endpoint = match &first {
+                            Refusal::Http { endpoint, .. }
+                            | Refusal::Transport { endpoint, .. } => Some(endpoint.clone()),
+                            Refusal::Shape(_) => None,
+                        };
+                        let combined = format!(
+                            "{first} | TEI fallback at {} also failed: {second}",
+                            self.tei_url
+                        );
+                        Err(self.trip_permanent(combined, endpoint))
+                    }
                 },
             },
         }
@@ -1914,7 +1994,7 @@ impl ExternalReranker {
             &self.remedy(),
         )?;
         token_count(&body).ok_or_else(|| {
-            Refusal(format!(
+            Refusal::shape(format!(
                 "{}: unexpected /tokenize response shape",
                 self.count_url
             ))
@@ -2056,25 +2136,22 @@ impl ExternalVision {
             .unwrap_or(Json::Null);
         let body = match get_json(&client, &url, &headers) {
             Ok(body) => body,
-            Err(Refusal(message)) => {
+            Err(refusal) => {
                 let model_note = match &settings.image_model_id {
                     Some(wanted) => format!(" for image model '{wanted}'"),
                     None => " for the configured image model".to_string(),
                 };
-                let (code, detail, remedy) = if let Some(detail) =
-                    message.strip_prefix("EXTERNAL_UNAVAILABLE|")
-                {
-                    (
+                let (code, detail, remedy) = match refusal {
+                    Refusal::Transport { detail, .. } => (
                         "EXTERNAL_UNAVAILABLE",
                         format!("[image] {url} is unreachable{model_note}: {detail}"),
                         "start the vision host, or set embedding.image_backend='embroider'",
-                    )
-                } else {
-                    (
+                    ),
+                    other => (
                         "CONFIG_INVALID",
-                        format!("[image] {url} refused the identity probe{model_note}: {message}"),
+                        format!("[image] {url} refused the identity probe{model_note}: {other}"),
                         "point image_endpoint_url at an embroider vision host, or set embedding.image_backend='embroider'",
-                    )
+                    ),
                 };
                 return Err(OkfError::new(code, detail)
                     .field("endpoint", Json::String(url))
@@ -2273,14 +2350,14 @@ impl ExternalVision {
                 }
             },
         )
-        .map_err(|Refusal(message)| {
-            if is_transient_transport_message(&message) {
+        .map_err(|refusal| {
+            if refusal.is_transport() {
                 tracing::warn!(
-                    "[image] external vision host '{}' transiently unreachable ({message}); will retry on the next call",
+                    "[image] external vision host '{}' transiently unreachable ({refusal}); will retry on the next call",
                     self.base
                 );
             }
-            external_error(message)
+            external_error(refusal)
         })?;
         let rows = body
             .get("data")
@@ -2301,8 +2378,7 @@ impl ExternalVision {
         let mut saw_base64 = false;
         let mut saw_array = false;
         for row in rows {
-            let (values, is_base64) =
-                decode_embedding(row, &url).map_err(|Refusal(message)| external_error(message))?;
+            let (values, is_base64) = decode_embedding(row, &url).map_err(external_error)?;
             saw_base64 |= is_base64;
             saw_array |= !is_base64;
             if values.len() != self.dim {
@@ -3831,7 +3907,7 @@ mod tests {
             let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
             let err = decode_embedding(&json!({"embedding": encoded}), "http://h/v1/embeddings")
                 .expect_err("non-finite value must be refused");
-            assert!(err.0.contains("not finite"), "{}", err.0);
+            assert!(err.to_string().contains("not finite"), "{err}");
         }
         let good = base64::engine::general_purpose::STANDARD.encode(0.5f32.to_le_bytes());
         let (values, is_base64) =
@@ -3978,28 +4054,38 @@ mod tests {
 
     #[test]
     fn base64_field_refusal_is_narrowed_and_unrelated_errors_do_not_retry() {
-        assert!(base64_field_refused(
-            "http://h/v1/embeddings refused 400: unknown field encoding_format"
-        ));
-        assert!(base64_field_refused(
-            "http://h/v1/embeddings refused 422: bad encoding_format"
-        ));
-        assert!(base64_field_refused(
-            "http://h/v1/embeddings refused 415: Unsupported Media Type"
-        ));
-        assert!(base64_field_refused("http://h/v1/embeddings refused 501"));
-        assert!(!base64_field_refused(
-            "http://h/v1/embeddings refused 400: context length exceeded"
-        ));
-        assert!(!base64_field_refused(
-            "http://h/v1/embeddings refused 422: malformed image"
-        ));
-        assert!(!base64_field_refused(
-            "http://h/v1/embeddings refused 400: unknown model owner/text-model"
-        ));
-        assert!(!base64_field_refused(
-            "http://h/v1/embeddings refused 500: internal error"
-        ));
+        let http = |status: u16, body: &str| {
+            Refusal::http(
+                "http://h/v1/embeddings",
+                reqwest::StatusCode::from_u16(status).unwrap(),
+                body,
+            )
+        };
+        assert!(base64_field_refused(&http(
+            400,
+            "unknown field encoding_format"
+        )));
+        assert!(base64_field_refused(&http(422, "bad encoding_format")));
+        assert!(base64_field_refused(&http(415, "Unsupported Media Type")));
+        assert!(base64_field_refused(&Refusal::http_status_only(
+            "http://h/v1/embeddings",
+            reqwest::StatusCode::NOT_IMPLEMENTED,
+        )));
+        assert!(!base64_field_refused(&http(400, "context length exceeded")));
+        assert!(!base64_field_refused(&http(422, "malformed image")));
+        assert!(!base64_field_refused(&http(
+            400,
+            "unknown model owner/text-model"
+        )));
+        assert!(!base64_field_refused(&http(500, "internal error")));
+        assert!(!base64_field_refused(&Refusal::Transport {
+            endpoint: "http://h/v1/embeddings".into(),
+            detail: "encoding_format connection reset".into(),
+            remedy: String::new(),
+        }));
+        assert!(!base64_field_refused(&Refusal::shape(
+            "http://h/v1/embeddings: invalid JSON response"
+        )));
 
         let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let posts_handler = Arc::clone(&posts);
@@ -4702,5 +4788,115 @@ mod tests {
             .get(&trans_settings)
             .expect("second open retries and succeeds");
         assert!(trans_calls.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[test]
+    fn rerank_transport_outage_short_circuits_without_tei_fallback() {
+        let standard_calls = Arc::new(AtomicUsize::new(0));
+        let tei_calls = Arc::new(AtomicUsize::new(0));
+        let std_handler = Arc::clone(&standard_calls);
+        let tei_handler = Arc::clone(&tei_calls);
+        let host = StubServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/v1/models") => StubReply::json(
+                    200,
+                    json!({"data": [embroider_row("owner/rerank-model", "rerank", 0, None)]}),
+                ),
+                ("POST", "/v1/rerank") => {
+                    std_handler.fetch_add(1, Ordering::SeqCst);
+                    StubReply::json(200, json!({"results": []})).after(Duration::from_millis(400))
+                }
+                ("POST", "/rerank") => {
+                    tei_handler.fetch_add(1, Ordering::SeqCst);
+                    StubReply::json(200, json!([{"index": 0, "score": 0.9}]))
+                }
+                _ => StubReply::json(404, json!({})),
+            }
+        });
+        let settings = Settings {
+            rerank_backend: "external".into(),
+            rerank_endpoint_url: host.url().into(),
+            rerank_model_id: "owner/rerank-model".into(),
+            http_timeout_ms: Some(150),
+            ..Default::default()
+        };
+        let reranker = ExternalReranker::open(&settings).expect("open reranker");
+        let started = std::time::Instant::now();
+        let err = reranker
+            .score("query", &["doc".into()])
+            .expect_err("standard transport outage must fail");
+        let elapsed = started.elapsed();
+        assert_eq!(err.code, "EXTERNAL_UNAVAILABLE", "{}", err.message);
+        assert_eq!(
+            err.fields.get("endpoint"),
+            Some(&json!(format!("{}/v1/rerank", host.url())))
+        );
+        assert_eq!(
+            tei_calls.load(Ordering::SeqCst),
+            0,
+            "transport outage on /v1/rerank must not fall back to /rerank"
+        );
+        assert_eq!(standard_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "expected single timeout short-circuit, took {elapsed:?}"
+        );
+        assert_eq!(reranker.spec_report()["down"], json!(false));
+    }
+
+    #[test]
+    fn rerank_standard_refusal_with_tei_transport_outage_latches_down() {
+        let standard_calls = Arc::new(AtomicUsize::new(0));
+        let tei_calls = Arc::new(AtomicUsize::new(0));
+        let std_handler = Arc::clone(&standard_calls);
+        let tei_handler = Arc::clone(&tei_calls);
+        let host = StubServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/v1/models") => StubReply::json(
+                    200,
+                    json!({"data": [embroider_row("owner/rerank-model", "rerank", 0, None)]}),
+                ),
+                ("POST", "/v1/rerank") => {
+                    std_handler.fetch_add(1, Ordering::SeqCst);
+                    StubReply::raw(500, "model crashed")
+                }
+                ("POST", "/rerank") => {
+                    tei_handler.fetch_add(1, Ordering::SeqCst);
+                    StubReply::json(200, json!([])).after(Duration::from_millis(400))
+                }
+                _ => StubReply::json(404, json!({})),
+            }
+        });
+        let settings = Settings {
+            rerank_backend: "external".into(),
+            rerank_endpoint_url: host.url().into(),
+            rerank_model_id: "owner/rerank-model".into(),
+            http_timeout_ms: Some(150),
+            ..Default::default()
+        };
+        let reranker = ExternalReranker::open(&settings).expect("open reranker");
+        let err = reranker
+            .score("query", &["doc".into()])
+            .expect_err("non-transport /v1/rerank refusal must fail");
+        assert_eq!(err.code, "INTERNAL", "{}", err.message);
+        assert_eq!(
+            err.fields.get("endpoint"),
+            Some(&json!(format!("{}/v1/rerank", host.url())))
+        );
+        assert_eq!(standard_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tei_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(reranker.spec_report()["down"], json!(true));
+
+        let cached = reranker
+            .score("query", &["doc".into()])
+            .expect_err("latched reranker must stay down");
+        assert_eq!(cached.code, "INTERNAL");
+        assert!(
+            cached.message.contains("rerank disabled for the session"),
+            "{}",
+            cached.message
+        );
+        assert_eq!(standard_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tei_calls.load(Ordering::SeqCst), 1);
     }
 }

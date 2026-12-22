@@ -3094,23 +3094,48 @@ impl Router {
                         .unwrap_or(Json::Null),
                 );
             }
-            // The host names its own model only once open, so recompute the
-            // image mismatch against what it declared instead of whatever the
-            // pre-open view could guess.
-            let pinned_image_model = info
-                .get("image")
-                .and_then(|image| image.get("pinned_model"))
-                .and_then(Json::as_str)
-                .map(str::to_string);
-            let image_mismatch = if self.store.has_vision_rows()?
-                && pinned_image_model
-                    .as_deref()
-                    .is_some_and(|pinned| pinned != vision.model_id())
-            {
-                vec![Json::String("model_id".into())]
-            } else {
-                Vec::new()
-            };
+            // The host names its own model, precision, space and text partner
+            // only once open, so recompute every image pin mismatch against
+            // what it declared instead of overwriting with model_id alone.
+            let has_vision_rows = self.store.has_vision_rows()?;
+            let mut image_mismatch: Vec<Json> = Vec::new();
+            if has_vision_rows {
+                let image = info.get("image");
+                let pinned_image_model = image
+                    .and_then(|image| image.get("pinned_model"))
+                    .and_then(Json::as_str);
+                if pinned_image_model.is_some_and(|pinned| pinned != vision.model_id()) {
+                    image_mismatch.push(Json::String("model_id".into()));
+                }
+                let pinned_precision = image
+                    .and_then(|image| image.get("pinned_precision"))
+                    .and_then(Json::as_str);
+                let loaded_precision = vision.precision();
+                if loaded_precision != "external"
+                    && pinned_precision.is_some_and(|pinned| pinned != loaded_precision)
+                {
+                    image_mismatch.push(Json::String("precision".into()));
+                }
+                let pinned_space = image
+                    .and_then(|image| image.get("pinned_space"))
+                    .and_then(Json::as_str);
+                if let (Some(pinned), Some(loaded)) = (pinned_space, vision.space()) {
+                    if pinned != loaded.as_str() {
+                        image_mismatch.push(Json::String("space".into()));
+                    }
+                }
+                if let Some(pinned_partner) =
+                    self.store.meta_text("embedding_image_text_partner")?
+                {
+                    let loaded_partner = vision
+                        .text_partner()
+                        .map(str::to_string)
+                        .or_else(|| crate::embed::builtin_text_partner(vision.model_id()));
+                    if loaded_partner.is_some_and(|loaded| loaded != pinned_partner) {
+                        image_mismatch.push(Json::String("text_partner".into()));
+                    }
+                }
+            }
             if let Some(object) = info.as_object_mut() {
                 object.insert("image_mismatch".into(), Json::Array(image_mismatch));
             }
@@ -9786,6 +9811,52 @@ mod tests {
                 "{mode}: the router copies the image mismatch into its list"
             );
         }
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn pin_info_preserves_full_image_mismatch_diagnostics() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = reembed_vision_router(dir.path(), 32, "omni");
+        let data = [0x89u8, b'P', b'N', b'G'];
+        add_image_full(
+            &router,
+            "imgv",
+            "vision-onnx",
+            "a chart of sales",
+            "sales chart",
+            "hash-old",
+            9.0,
+            &data,
+        );
+        pin_image(
+            &router,
+            "test/vision-old",
+            16,
+            "test/text-old",
+            "vision-space-old",
+        );
+        install_vision_at(
+            &router,
+            Some("test/text-new"),
+            Some("vision-space-new"),
+            "fp32",
+            None,
+        );
+        let info = router.pin_info().expect("pin info");
+        assert_eq!(
+            info["image_mismatch"],
+            serde_json::json!(["model_id", "precision", "space", "text_partner"])
+        );
+        assert_eq!(
+            info["mismatch"],
+            serde_json::json!([
+                "image_model_id",
+                "image_precision",
+                "image_space",
+                "image_text_partner"
+            ])
+        );
     }
 
     /// A graph whose vision lane is an external host, for `images=reembed`. No

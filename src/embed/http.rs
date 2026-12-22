@@ -53,8 +53,15 @@ impl HttpEndpoint {
 /// The text, image and rerank endpoints one graph uses over HTTP.
 ///
 /// `text` is required (it carries the graph's embedding space); `image` and
-/// `rerank` are optional. Every lane asks the host for its identity at open
-/// (`GET /v1/models`), which is what the graph's space pin is checked against.
+/// `rerank` are optional and marked disabled (`"none"`) when omitted. The text
+/// lane asks the host for its identity at open (`GET /v1/models`), which is
+/// what the graph's space pin is checked against; the image and rerank lanes
+/// are resolved lazily on first use and report per-call lane errors.
+///
+/// Every lane uses a blocking `reqwest::blocking::Client`: a Tokio runtime
+/// must dispatch router calls on `tokio::task::spawn_blocking` (as
+/// `okfgraph`'s own server does) so dropping the client never panics inside
+/// the async runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpBackend {
     text: HttpEndpoint,
@@ -110,10 +117,15 @@ impl HttpBackend {
                     "image_endpoint_url".into(),
                     Json::String(endpoint.url.clone()),
                 );
+                map.insert(
+                    "image_api_key_env".into(),
+                    Json::String(endpoint.token_env.clone().unwrap_or_default()),
+                );
             }
             None => {
-                map.insert("image_backend".into(), Json::String("embroider".into()));
+                map.insert("image_backend".into(), Json::String("none".into()));
                 map.insert("image_endpoint_url".into(), Json::String(String::new()));
+                map.insert("image_api_key_env".into(), Json::String(String::new()));
             }
         }
         map.insert("image_precision".into(), Json::String("auto".into()));
@@ -136,7 +148,7 @@ impl HttpBackend {
                 );
             }
             None => {
-                map.insert("rerank_backend".into(), Json::String("embroider".into()));
+                map.insert("rerank_backend".into(), Json::String("none".into()));
                 map.insert("rerank_endpoint_url".into(), Json::String(String::new()));
                 map.insert("rerank_api_key_env".into(), Json::String(String::new()));
                 map.insert("rerank_identity".into(), Json::String("auto".into()));
@@ -169,8 +181,10 @@ mod tests {
         let backend = HttpBackend::new(
             HttpEndpoint::new("http://127.0.0.1:8931").token_env("EMBROIDER_TOKEN"),
         )
-        .with_image(HttpEndpoint::new("http://127.0.0.1:8932"))
-        .with_rerank(HttpEndpoint::new("http://127.0.0.1:8933"));
+        .with_image(HttpEndpoint::new("http://127.0.0.1:8932").token_env("EMBROIDER_IMAGE_TOKEN"))
+        .with_rerank(
+            HttpEndpoint::new("http://127.0.0.1:8933").token_env("EMBROIDER_RERANK_TOKEN"),
+        );
         let configured = backend.apply(&base).expect("valid http backend");
         assert_eq!(configured.backend, "external");
         assert_eq!(configured.endpoint_url, "http://127.0.0.1:8931");
@@ -180,8 +194,10 @@ mod tests {
         assert_eq!(configured.embed_prefixes, "none");
         assert_eq!(configured.image_backend, "external");
         assert_eq!(configured.image_endpoint_url, "http://127.0.0.1:8932");
+        assert_eq!(configured.image_api_key_env, "EMBROIDER_IMAGE_TOKEN");
         assert_eq!(configured.rerank_backend, "external");
         assert_eq!(configured.rerank_endpoint_url, "http://127.0.0.1:8933");
+        assert_eq!(configured.rerank_api_key_env, "EMBROIDER_RERANK_TOKEN");
         assert_eq!(configured.rerank_count, "server-tokenize");
 
         // The base settings object is not mutated: another graph keeps the
@@ -189,15 +205,17 @@ mod tests {
         assert_eq!(base.backend, "embroider");
         assert!(base.endpoint_url.is_empty());
 
-        // Text-only selection turns the other lanes back to in-process and
-        // clears any external endpoint left from earlier settings.
+        // Text-only selection disables the omitted lanes explicitly and clears
+        // any external endpoint or token env left from earlier settings.
         let text_only = HttpBackend::new(HttpEndpoint::new("http://127.0.0.1:8931"))
             .apply(&configured)
             .expect("text only");
-        assert_eq!(text_only.image_backend, "embroider");
+        assert_eq!(text_only.image_backend, "none");
         assert!(text_only.image_endpoint_url.is_empty());
-        assert_eq!(text_only.rerank_backend, "embroider");
+        assert!(text_only.image_api_key_env.is_empty());
+        assert_eq!(text_only.rerank_backend, "none");
         assert!(text_only.rerank_endpoint_url.is_empty());
+        assert!(text_only.rerank_api_key_env.is_empty());
     }
 
     #[test]

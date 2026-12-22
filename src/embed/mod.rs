@@ -88,6 +88,7 @@ pub trait Embedder: Send + Sync + fmt::Debug {
 #[derive(Clone, Default)]
 pub struct EmbedderPool {
     inner: Arc<Mutex<Option<Arc<dyn Embedder>>>>,
+    init: Arc<Mutex<()>>,
 }
 
 impl fmt::Debug for EmbedderPool {
@@ -116,6 +117,12 @@ impl EmbedderPool {
     }
 
     pub fn get(&self, settings: &Settings) -> Result<Arc<dyn Embedder>> {
+        // Serialize the first open: concurrent callers of one pool must not
+        // each probe GET /v1/models and build (then discard) a client.
+        let _init = self
+            .init
+            .lock()
+            .map_err(|_| OkfError::internal("embedder init lock poisoned", "mutex"))?;
         if settings.backend == "external" {
             #[cfg(feature = "external")]
             {
@@ -434,6 +441,7 @@ impl Reranker for NativeReranker {
 #[derive(Clone, Default)]
 pub struct RerankerPool {
     inner: Arc<Mutex<Option<Arc<dyn Reranker>>>>,
+    init: Arc<Mutex<()>>,
 }
 
 #[cfg(any(feature = "embed", feature = "external"))]
@@ -453,6 +461,21 @@ impl RerankerPool {
     }
 
     fn get(&self, settings: &Settings) -> Result<Arc<dyn Reranker>> {
+        let _init = self
+            .init
+            .lock()
+            .map_err(|_| OkfError::internal("reranker init lock poisoned", "mutex"))?;
+        if settings.rerank_backend == "none" {
+            return Err(OkfError::new(
+                "CONFIG_INVALID",
+                format!(
+                    "[rerank] rerank lane is disabled (rerank_backend='none') for rerank model '{}': configure a rerank endpoint or rerank_backend='embroider'",
+                    settings.rerank_model_id
+                ),
+            )
+            .field("lane", Json::String("rerank".into()))
+            .field("model", Json::String(settings.rerank_model_id.clone())));
+        }
         if settings.rerank_backend == "external" {
             #[cfg(feature = "external")]
             {
@@ -779,6 +802,7 @@ impl VisionEncoder for NativeVision {
 #[derive(Clone, Default)]
 pub struct VisionPool {
     inner: Arc<Mutex<Option<Arc<dyn VisionEncoder>>>>,
+    init: Arc<Mutex<()>>,
 }
 
 #[cfg(any(feature = "vision", feature = "external"))]
@@ -803,6 +827,10 @@ impl VisionPool {
     }
 
     pub fn get(&self, settings: &Settings) -> Result<Arc<dyn VisionEncoder>> {
+        let _init = self
+            .init
+            .lock()
+            .map_err(|_| OkfError::internal("vision init lock poisoned", "mutex"))?;
         // A preloaded test lane wins over the configured backend, as it does
         // for the text pool: the test stub stands in for whatever the graph
         // selected, including a build without the native `vision` feature.
@@ -813,6 +841,21 @@ impl VisionPool {
             .as_ref()
         {
             return Ok(Arc::clone(loaded));
+        }
+        if settings.image_backend == "none" {
+            let model = settings
+                .image_model_id
+                .clone()
+                .unwrap_or_else(|| default_image_model_id(&settings.model_id));
+            return Err(OkfError::new(
+                "CONFIG_INVALID",
+                format!(
+                    "[image] image lane is disabled (image_backend='none') for image model '{model}': configure an HTTP image endpoint or use image_backend='embroider'"
+                ),
+            )
+            .field("lane", Json::String("image".into()))
+            .field("model", Json::String(model))
+            .remedy("call HttpBackend::with_image with a vision host, or ingest with mode=text"));
         }
         if settings.image_backend == "external" {
             #[cfg(feature = "external")]
@@ -1288,7 +1331,7 @@ mod tests {
         };
         let err = EmbedderPool::new().get(&settings).expect_err("fail closed");
         #[cfg(feature = "external")]
-        assert_eq!(err.code, "CONFIG_INVALID");
+        assert_eq!(err.code, "EXTERNAL_UNAVAILABLE");
         #[cfg(not(feature = "external"))]
         assert_eq!(err.code, "EXTERNAL_UNAVAILABLE");
     }
@@ -1305,7 +1348,7 @@ mod tests {
             .score(&settings, "query", &["doc".into()])
             .expect_err("fail closed");
         #[cfg(feature = "external")]
-        assert_eq!(err.code, "CONFIG_INVALID");
+        assert_eq!(err.code, "EXTERNAL_UNAVAILABLE");
         #[cfg(not(feature = "external"))]
         assert_eq!(err.code, "EXTERNAL_UNAVAILABLE");
     }

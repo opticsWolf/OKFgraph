@@ -86,14 +86,17 @@ fn auth_headers(api_key_env: &str, lane: &str) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     if !api_key_env.is_empty() {
-        let value = std::env::var(api_key_env).map_err(|_| {
-            OkfError::new(
-                "CONFIG_INVALID",
-                format!(
-                    "[{lane}] api_key_env={api_key_env} is set but the environment variable is empty or missing"
-                ),
-            )
-        })?;
+        let value = std::env::var(api_key_env)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                OkfError::new(
+                    "CONFIG_INVALID",
+                    format!(
+                        "[{lane}] api_key_env={api_key_env} is set but the environment variable is empty or missing"
+                    ),
+                )
+            })?;
         let value = HeaderValue::from_str(&format!("Bearer {value}"))
             .map_err(|err| OkfError::new("CONFIG_INVALID", err.to_string()))?;
         headers.insert(AUTHORIZATION, value);
@@ -360,14 +363,32 @@ fn http_client(timeout: Duration) -> Result<Client> {
 /// Whether a refusal means the endpoint did not accept the `encoding_format`
 /// field, so the JSON-array fallback should be tried without it.
 fn base64_field_refused(message: &str) -> bool {
-    [
+    let status_refused = [
         " refused 400",
         " refused 415",
         " refused 422",
         " refused 501",
     ]
     .iter()
-    .any(|needle| message.contains(needle))
+    .any(|needle| message.contains(needle));
+    if !status_refused {
+        return false;
+    }
+    // 415/501 explicitly say the media/feature is unsupported; 400/422 are
+    // generic request errors, so require the body to name encoding_format (or
+    // base64) before retrying without the field. Context-length, malformed
+    // image and unknown-model refusals must not duplicate the POST.
+    if message.contains(" refused 415") || message.contains(" refused 501") {
+        return true;
+    }
+    let detail = message
+        .split_once(": ")
+        .map(|(_, detail)| detail)
+        .unwrap_or(message)
+        .to_ascii_lowercase();
+    detail.contains("encoding_format")
+        || detail.contains("encoding format")
+        || detail.contains("base64")
 }
 
 fn decode_embedding(row: &Json, url: &str) -> std::result::Result<(Vec<f32>, bool), Refusal> {
@@ -379,9 +400,16 @@ fn decode_embedding(row: &Json, url: &str) -> std::result::Result<(Vec<f32>, boo
             let values = items
                 .iter()
                 .map(|item| {
-                    item.as_f64()
-                        .map(|number| number as f32)
-                        .ok_or_else(|| Refusal(format!("{url}: embedding value is not a number")))
+                    let number = item.as_f64().ok_or_else(|| {
+                        Refusal(format!("{url}: embedding value is not a number"))
+                    })?;
+                    let value = number as f32;
+                    if !value.is_finite() {
+                        return Err(Refusal(format!(
+                            "{url}: embedding value is not finite (NaN or infinity)"
+                        )));
+                    }
+                    Ok(value)
                 })
                 .collect::<std::result::Result<Vec<f32>, _>>()?;
             Ok((values, false))
@@ -397,16 +425,77 @@ fn decode_embedding(row: &Json, url: &str) -> std::result::Result<(Vec<f32>, boo
                     bytes.len()
                 )));
             }
-            let values = bytes
+            let values: Vec<f32> = bytes
                 .as_chunks::<4>()
                 .0
                 .iter()
                 .map(|chunk| f32::from_le_bytes(*chunk))
                 .collect();
+            if let Some(index) = values.iter().position(|value| !value.is_finite()) {
+                return Err(Refusal(format!(
+                    "{url}: base64 embedding value at index {index} is not finite (NaN or infinity)"
+                )));
+            }
             Ok((values, true))
         }
         _ => Err(Refusal(format!("{url}: row without an embedding"))),
     }
+}
+
+/// Put `data[]` rows in input order. OpenAI-compatible hosts carry each row's
+/// `index`; when any row names one, every row must name a unique in-range
+/// index. Hosts that omit `index` keep their response order.
+fn ordered_embedding_rows<'a>(
+    rows: &'a [Json],
+    expected: usize,
+    url: &str,
+) -> Result<Vec<&'a Json>> {
+    debug_assert_eq!(rows.len(), expected);
+    let any_index = rows.iter().any(|row| row.get("index").is_some());
+    if !any_index {
+        return Ok(rows.iter().collect());
+    }
+    let mut ordered: Vec<Option<&Json>> = vec![None; expected];
+    for row in rows {
+        let raw = row
+            .get("index")
+            .ok_or_else(|| {
+                OkfError::new(
+                    "INTERNAL",
+                    format!("{url}: some embedding rows carry an index and some do not"),
+                )
+            })?
+            .as_u64()
+            .ok_or_else(|| {
+                OkfError::new(
+                    "INTERNAL",
+                    format!("{url}: embedding row index is not a non-negative integer"),
+                )
+            })?;
+        let index = usize::try_from(raw).map_err(|_| {
+            OkfError::new(
+                "INTERNAL",
+                format!("{url}: embedding row index {raw} is out of range 0..{expected}"),
+            )
+        })?;
+        if index >= expected {
+            return Err(OkfError::new(
+                "INTERNAL",
+                format!("{url}: embedding row index {index} is out of range 0..{expected}"),
+            ));
+        }
+        if ordered[index].is_some() {
+            return Err(OkfError::new(
+                "INTERNAL",
+                format!("{url}: duplicate embedding row index {index}"),
+            ));
+        }
+        ordered[index] = Some(row);
+    }
+    Ok(ordered
+        .into_iter()
+        .map(|row| row.expect("validated unique in-range embedding indexes"))
+        .collect())
 }
 
 /// A chars/token prior measured from a GGUF header's vocabulary.
@@ -670,6 +759,9 @@ pub struct ExternalEmbedder {
     batch_size: usize,
     concurrency: usize,
     state: Mutex<ExternalEmbedState>,
+    /// Serializes the first `encoding_format: "base64"` probe batch so a host
+    /// that rejects the field is not hit `concurrency` times at startup.
+    base64_probe: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -731,6 +823,7 @@ impl ExternalEmbedder {
                         settings.embed_family
                     );
                 }
+                Err(err) if err.code == "EXTERNAL_UNAVAILABLE" => return Err(err),
                 Err(err) => {
                     return Err(OkfError::new(
                         "CONFIG_INVALID",
@@ -888,6 +981,7 @@ impl ExternalEmbedder {
             batch_size: (settings.batch_size.max(1) as usize).min(256),
             concurrency: concurrency.clamp(1, MAX_CONCURRENCY),
             state: Mutex::new(state),
+            base64_probe: Mutex::new(()),
         })
     }
 
@@ -967,6 +1061,31 @@ impl ExternalEmbedder {
         if self.identity.is_some() {
             payload.insert("task".into(), Json::String(task.to_string()));
         }
+        let needs_probe = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| OkfError::internal("external embed state poisoned", "mutex"))?;
+            state.base64.is_none()
+        };
+        let mut probe_guard = if needs_probe {
+            Some(
+                self.base64_probe
+                    .lock()
+                    .map_err(|_| OkfError::internal("external embed probe poisoned", "mutex"))?,
+            )
+        } else {
+            None
+        };
+        if probe_guard.is_some() {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| OkfError::internal("external embed state poisoned", "mutex"))?;
+            if state.base64.is_some() {
+                drop(probe_guard.take());
+            }
+        }
         let (renorm_fallback, send_base64) = {
             let state = self
                 .state
@@ -1013,6 +1132,7 @@ impl ExternalEmbedder {
                 format!("expected {} embeddings, got {}", input.len(), rows.len()),
             ));
         }
+        let rows = ordered_embedding_rows(rows, input.len(), &url)?;
         let mut out = Vec::with_capacity(rows.len());
         let mut saw_base64 = false;
         let mut saw_array = false;
@@ -1358,6 +1478,7 @@ impl ExternalReranker {
                         settings.rerank_family
                     );
                 }
+                Err(err) if err.code == "EXTERNAL_UNAVAILABLE" => return Err(err),
                 Err(err) => {
                     return Err(OkfError::new(
                         "CONFIG_INVALID",
@@ -1759,6 +1880,7 @@ pub struct ExternalVision {
     batch_size: usize,
     concurrency: usize,
     base64: Mutex<Option<bool>>,
+    base64_probe: Mutex<()>,
     broken: Mutex<Option<String>>,
 }
 
@@ -1791,8 +1913,13 @@ impl ExternalVision {
     ) -> Result<Self> {
         let base = normalize_endpoint(&settings.image_endpoint_url);
         let client = http_client(timeout)?;
-        let headers = auth_headers(&settings.api_key_env, "embedding")?;
+        let headers = auth_headers(&settings.image_api_key_env, "image")?;
         let url = format!("{base}/models");
+        let model_field = settings
+            .image_model_id
+            .clone()
+            .map(Json::String)
+            .unwrap_or(Json::Null);
         let body = match get_json(&client, &url, &headers) {
             Ok(body) => body,
             Err(Refusal(message)) => {
@@ -1800,21 +1927,26 @@ impl ExternalVision {
                     Some(wanted) => format!(" for image model '{wanted}'"),
                     None => " for the configured image model".to_string(),
                 };
-                return Err(OkfError::new(
-                    "EXTERNAL_UNAVAILABLE",
-                    format!("[image] {url} is unreachable{model_note}: {message}"),
-                )
-                .field("endpoint", Json::String(url))
-                .field("lane", Json::String("image".into()))
-                .field(
-                    "model",
-                    settings
-                        .image_model_id
-                        .clone()
-                        .map(Json::String)
-                        .unwrap_or(Json::Null),
-                )
-                .remedy("start the vision host, or set embedding.image_backend='embroider'"));
+                let (code, detail, remedy) = if let Some(detail) =
+                    message.strip_prefix("EXTERNAL_UNAVAILABLE|")
+                {
+                    (
+                        "EXTERNAL_UNAVAILABLE",
+                        format!("[image] {url} is unreachable{model_note}: {detail}"),
+                        "start the vision host, or set embedding.image_backend='embroider'",
+                    )
+                } else {
+                    (
+                        "CONFIG_INVALID",
+                        format!("[image] {url} refused the identity probe{model_note}: {message}"),
+                        "point image_endpoint_url at an embroider vision host, or set embedding.image_backend='embroider'",
+                    )
+                };
+                return Err(OkfError::new(code, detail)
+                    .field("endpoint", Json::String(url))
+                    .field("lane", Json::String("image".into()))
+                    .field("model", model_field)
+                    .remedy(remedy));
             }
         };
         let model_note = match &settings.image_model_id {
@@ -1832,7 +1964,7 @@ impl ExternalVision {
             .ok_or_else(|| {
                 OkfError::new(
                     "CONFIG_INVALID",
-                    format!("[image] {base} did not describe itself as an embroider host (GET /v1/models){model_note}: an external image lane needs one, because image vectors are only meaningful against the text model the host names — set image_backend='embroider', or point image_endpoint_url at `python -m embroider.serve --kind vision`"),
+                    format!("[image] {base} did not describe itself as an embroider host (GET /v1/models){model_note}: an external image lane needs one, because image vectors are only meaningful against the text model the host names — set image_backend='embroider', or point image_endpoint_url at an embroider vision service"),
                 )
                 .field("lane", Json::String("image".into()))
                 .field(
@@ -1848,7 +1980,7 @@ impl ExternalVision {
             return Err(OkfError::new(
                 "CONFIG_INVALID",
                 format!(
-                    "[image] {base} serves a '{}' model ({}){model_note}, not an image one: image_endpoint_url needs a vision host (embroider.serve --kind vision)",
+                    "[image] {base} serves a '{}' model ({}){model_note}, not an image one: image_endpoint_url needs an embroider vision host",
                     identity.kind, identity.id
                 ),
             )
@@ -1868,7 +2000,15 @@ impl ExternalVision {
                 "CONFIG_INVALID",
                 format!("[image] {base} named no model id{model_note}; a vision host must describe itself (GET /v1/models)"),
             )
-            .field("lane", Json::String("image".into())));
+            .field("lane", Json::String("image".into()))
+            .field(
+                "model",
+                settings
+                    .image_model_id
+                    .clone()
+                    .map(Json::String)
+                    .unwrap_or(Json::Null),
+            ));
         }
         if let Some(wanted) = &settings.image_model_id {
             if *wanted != identity.id {
@@ -1913,7 +2053,8 @@ impl ExternalVision {
                     identity.id
                 ),
             )
-            .field("image_model", Json::String(identity.id.clone()))
+            .field("lane", Json::String("image".into()))
+            .field("model", Json::String(identity.id.clone()))
             .remedy("use mode=text (captions), or host a partnered vision model")
         })?;
         Ok(Self {
@@ -1935,6 +2076,7 @@ impl ExternalVision {
             batch_size: (settings.batch_size.max(1) as usize).min(256),
             concurrency: concurrency.clamp(1, MAX_CONCURRENCY),
             base64: Mutex::new(None),
+            base64_probe: Mutex::new(()),
             broken: Mutex::new(None),
         })
     }
@@ -2001,6 +2143,31 @@ impl ExternalVision {
             .iter()
             .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
             .collect();
+        let needs_probe = {
+            let state = self
+                .base64
+                .lock()
+                .map_err(|_| OkfError::internal("vision state poisoned", "mutex"))?;
+            state.is_none()
+        };
+        let mut probe_guard = if needs_probe {
+            Some(
+                self.base64_probe
+                    .lock()
+                    .map_err(|_| OkfError::internal("vision probe poisoned", "mutex"))?,
+            )
+        } else {
+            None
+        };
+        if probe_guard.is_some() {
+            let state = self
+                .base64
+                .lock()
+                .map_err(|_| OkfError::internal("vision state poisoned", "mutex"))?;
+            if state.is_some() {
+                drop(probe_guard.take());
+            }
+        }
         let send_base64 = *self
             .base64
             .lock()
@@ -2069,6 +2236,7 @@ impl ExternalVision {
                 ),
             ));
         }
+        let rows = ordered_embedding_rows(rows, items.len(), &url)?;
         let mut out = Vec::with_capacity(rows.len());
         let mut saw_base64 = false;
         let mut saw_array = false;
@@ -3468,5 +3636,640 @@ mod tests {
         let err = router.call("embed", &params).expect_err("pin refusal");
         assert_eq!(err.code, "SPACE_PIN_MISMATCH");
         assert_eq!(embed_posts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn image_lane_uses_image_token_and_rejects_empty_env_values() {
+        let seen = Arc::new(Mutex::new(Vec::<StubRequest>::new()));
+        let seen_handler = Arc::clone(&seen);
+        let host = StubServer::start(move |request| {
+            seen_handler.lock().unwrap().push(request.clone());
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/text/v1/models") => StubReply::json(
+                    200,
+                    json!({"data": [
+                        embroider_row(
+                            "owner/text-model",
+                            "embed",
+                            64,
+                            Some("embroider/owner/text-model@rev:fp32:64:2048:text_embed:v1"),
+                        )
+                    ]}),
+                ),
+                ("POST", "/text/v1/embeddings") => {
+                    let rows: Vec<Json> = request.body["input"]
+                        .as_array()
+                        .expect("input array")
+                        .iter()
+                        .map(|value| {
+                            let text = value.as_str().unwrap_or_default();
+                            json!({"embedding": base64_vector(&deterministic_vector(text, 64))})
+                        })
+                        .collect();
+                    StubReply::json(200, json!({"data": rows}))
+                }
+                ("GET", "/vision/v1/models") => {
+                    let mut row = embroider_row(
+                        "owner/vision-model",
+                        "vision",
+                        64,
+                        Some("embroider/owner/vision-model@rev:fp32:64:0:image_embed:v1"),
+                    );
+                    row["text_partner"] = json!("owner/text-model");
+                    row["text_partner_space"] =
+                        json!("embroider/owner/text-model@rev:fp32:64:2048:text_embed:v1");
+                    StubReply::json(200, json!({"data": [row]}))
+                }
+                ("POST", "/vision/v1/images/embeddings") => StubReply::json(
+                    200,
+                    json!({"data": [{"embedding": base64_vector(&vec![0.5f32; 64])}]}),
+                ),
+                _ => StubReply::json(404, json!({})),
+            }
+        });
+        let suffix = format!("{}", std::process::id());
+        let text_env = format!("OKFGRAPH_TEST_TEXT_TOKEN_{suffix}");
+        let image_env = format!("OKFGRAPH_TEST_IMAGE_TOKEN_{suffix}");
+        std::env::set_var(&text_env, "text-secret");
+        std::env::set_var(&image_env, "image-secret");
+
+        let text_settings = Settings {
+            backend: "external".into(),
+            endpoint_url: format!("{}/text", host.url()),
+            api_key_env: text_env.clone(),
+            model_id: "owner/text-model".into(),
+            embedding_dim: 64,
+            embed_identity: "auto".into(),
+            ..Default::default()
+        };
+        let embedder = ExternalEmbedder::open_with_timeout(&text_settings, Duration::from_secs(5))
+            .expect("open text stub");
+        embedder.encode_one("hello", "Query").expect("encode");
+
+        let image_settings = Settings {
+            image_backend: "external".into(),
+            image_endpoint_url: format!("{}/vision", host.url()),
+            image_api_key_env: image_env.clone(),
+            api_key_env: text_env.clone(),
+            image_model_id: Some("owner/vision-model".into()),
+            model_id: "owner/text-model".into(),
+            embedding_dim: 64,
+            ..Default::default()
+        };
+        let vision = ExternalVision::open_with_timeout(&image_settings, Duration::from_secs(5))
+            .expect("open vision stub");
+        vision.encode_image(b"image bytes").expect("encode image");
+
+        {
+            let requests = seen.lock().unwrap();
+            let text_requests: Vec<_> = requests
+                .iter()
+                .filter(|request| request.path.starts_with("/text/"))
+                .collect();
+            assert!(!text_requests.is_empty());
+            for request in text_requests {
+                assert_eq!(
+                    request.headers.get("authorization").map(String::as_str),
+                    Some("Bearer text-secret"),
+                    "text request {} carried the image token",
+                    request.path
+                );
+            }
+            let image_requests: Vec<_> = requests
+                .iter()
+                .filter(|request| request.path.starts_with("/vision/"))
+                .collect();
+            assert!(!image_requests.is_empty());
+            for request in image_requests {
+                assert_eq!(
+                    request.headers.get("authorization").map(String::as_str),
+                    Some("Bearer image-secret"),
+                    "image request {} carried the text token",
+                    request.path
+                );
+            }
+        }
+
+        let empty_env = format!("OKFGRAPH_TEST_EMPTY_TOKEN_{suffix}");
+        std::env::set_var(&empty_env, "");
+        let err = auth_headers(&empty_env, "image").expect_err("empty env value must refuse");
+        assert_eq!(err.code, "CONFIG_INVALID");
+        assert!(err.message.contains("empty or missing"), "{}", err.message);
+        let mut broken = image_settings;
+        broken.image_api_key_env = empty_env.clone();
+        let err = ExternalVision::open_with_timeout(&broken, Duration::from_secs(5))
+            .expect_err("empty image token env must refuse before HTTP");
+        assert_eq!(err.code, "CONFIG_INVALID");
+        assert!(err.message.contains("empty or missing"), "{}", err.message);
+
+        std::env::remove_var(&text_env);
+        std::env::remove_var(&image_env);
+        std::env::remove_var(&empty_env);
+    }
+
+    #[test]
+    fn decode_embedding_rejects_non_finite_values() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bytes = 0.5f32.to_le_bytes().to_vec();
+            bytes.extend_from_slice(&bad.to_le_bytes());
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let err = decode_embedding(&json!({"embedding": encoded}), "http://h/v1/embeddings")
+                .expect_err("non-finite value must be refused");
+            assert!(err.0.contains("not finite"), "{}", err.0);
+        }
+        let good = base64::engine::general_purpose::STANDARD.encode(0.5f32.to_le_bytes());
+        let (values, is_base64) =
+            decode_embedding(&json!({"embedding": good}), "http://h/v1/embeddings")
+                .expect("finite base64");
+        assert_eq!(values, vec![0.5f32]);
+        assert!(is_base64);
+    }
+
+    #[test]
+    fn external_vision_probe_refusals_are_config_invalid_with_fields() {
+        for status in [401u16, 500] {
+            let host = StubServer::start(move |request| match request.path.as_str() {
+                "/v1/models" => StubReply::raw(status, "not ok"),
+                _ => StubReply::json(404, json!({})),
+            });
+            let settings = Settings {
+                image_backend: "external".into(),
+                image_endpoint_url: host.url().into(),
+                image_model_id: Some("owner/vision-model".into()),
+                model_id: "owner/text-model".into(),
+                embedding_dim: 64,
+                ..Default::default()
+            };
+            let err = ExternalVision::open_with_timeout(&settings, Duration::from_secs(5))
+                .expect_err("probe refusal");
+            assert_eq!(
+                err.code, "CONFIG_INVALID",
+                "status {status}: {}",
+                err.message
+            );
+            assert_eq!(
+                err.fields.get("lane"),
+                Some(&Json::String("image".into())),
+                "status {status}"
+            );
+            assert_eq!(
+                err.fields.get("model"),
+                Some(&Json::String("owner/vision-model".into())),
+                "status {status}"
+            );
+        }
+
+        let host = StubServer::start(|request| match request.path.as_str() {
+            "/v1/models" => StubReply::json(
+                200,
+                json!({"data": [
+                    embroider_row(
+                        "",
+                        "vision",
+                        64,
+                        Some("embroider/owner/vision-model@rev:fp32:64:0:image_embed:v1"),
+                    )
+                ]}),
+            ),
+            _ => StubReply::json(404, json!({})),
+        });
+        let settings = Settings {
+            image_backend: "external".into(),
+            image_endpoint_url: host.url().into(),
+            image_model_id: Some("owner/vision-model".into()),
+            model_id: "owner/text-model".into(),
+            embedding_dim: 64,
+            ..Default::default()
+        };
+        let err = ExternalVision::open_with_timeout(&settings, Duration::from_secs(5))
+            .expect_err("empty identity id");
+        assert_eq!(err.code, "CONFIG_INVALID");
+        assert_eq!(err.fields.get("lane"), Some(&Json::String("image".into())));
+        assert_eq!(
+            err.fields.get("model"),
+            Some(&Json::String("owner/vision-model".into()))
+        );
+
+        let host = StubServer::start(|request| match request.path.as_str() {
+            "/v1/models" => StubReply::json(
+                200,
+                json!({"data": [
+                    embroider_row(
+                        "owner/vision-model",
+                        "vision",
+                        64,
+                        Some("embroider/owner/vision-model@rev:fp32:64:0:image_embed:v1"),
+                    )
+                ]}),
+            ),
+            _ => StubReply::json(404, json!({})),
+        });
+        let settings = Settings {
+            image_backend: "external".into(),
+            image_endpoint_url: host.url().into(),
+            image_model_id: Some("owner/vision-model".into()),
+            model_id: "owner/text-model".into(),
+            embedding_dim: 64,
+            ..Default::default()
+        };
+        let err = ExternalVision::open_with_timeout(&settings, Duration::from_secs(5))
+            .expect_err("missing text partner");
+        assert_eq!(err.code, "IMAGE_PIN_MISMATCH");
+        assert_eq!(err.fields.get("lane"), Some(&Json::String("image".into())));
+        assert_eq!(
+            err.fields.get("model"),
+            Some(&Json::String("owner/vision-model".into()))
+        );
+    }
+
+    #[test]
+    fn text_and_rerank_unreachable_probes_preserve_external_unavailable() {
+        let embed_settings = Settings {
+            backend: "external".into(),
+            endpoint_url: "http://127.0.0.1:9".into(),
+            model_id: "owner/text-model".into(),
+            embedding_dim: 64,
+            embed_identity: "auto".into(),
+            ..Default::default()
+        };
+        let err = ExternalEmbedder::open_with_timeout(&embed_settings, Duration::from_secs(2))
+            .expect_err("unreachable embed host");
+        assert_eq!(err.code, "EXTERNAL_UNAVAILABLE", "{}", err.message);
+
+        let rerank_settings = Settings {
+            rerank_backend: "external".into(),
+            rerank_endpoint_url: "http://127.0.0.1:9".into(),
+            rerank_model_id: "owner/rerank-model".into(),
+            rerank_identity: "auto".into(),
+            ..Default::default()
+        };
+        let err = ExternalReranker::open_with_timeout(&rerank_settings, Duration::from_secs(2))
+            .expect_err("unreachable rerank host");
+        assert_eq!(err.code, "EXTERNAL_UNAVAILABLE", "{}", err.message);
+
+        let vision_settings = Settings {
+            image_backend: "external".into(),
+            image_endpoint_url: "http://127.0.0.1:9".into(),
+            image_model_id: Some("owner/vision-model".into()),
+            model_id: "owner/text-model".into(),
+            embedding_dim: 64,
+            ..Default::default()
+        };
+        let err = ExternalVision::open_with_timeout(&vision_settings, Duration::from_secs(2))
+            .expect_err("unreachable vision host");
+        assert_eq!(err.code, "EXTERNAL_UNAVAILABLE", "{}", err.message);
+    }
+
+    #[test]
+    fn base64_field_refusal_is_narrowed_and_unrelated_errors_do_not_retry() {
+        assert!(base64_field_refused(
+            "http://h/v1/embeddings refused 400: unknown field encoding_format"
+        ));
+        assert!(base64_field_refused(
+            "http://h/v1/embeddings refused 422: bad encoding_format"
+        ));
+        assert!(base64_field_refused(
+            "http://h/v1/embeddings refused 415: Unsupported Media Type"
+        ));
+        assert!(base64_field_refused("http://h/v1/embeddings refused 501"));
+        assert!(!base64_field_refused(
+            "http://h/v1/embeddings refused 400: context length exceeded"
+        ));
+        assert!(!base64_field_refused(
+            "http://h/v1/embeddings refused 422: malformed image"
+        ));
+        assert!(!base64_field_refused(
+            "http://h/v1/embeddings refused 400: unknown model owner/text-model"
+        ));
+        assert!(!base64_field_refused(
+            "http://h/v1/embeddings refused 500: internal error"
+        ));
+
+        let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let posts_handler = Arc::clone(&posts);
+        let host = StubServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/v1/models") => StubReply::json(
+                    200,
+                    json!({"data": [
+                        embroider_row(
+                            "owner/text-model",
+                            "embed",
+                            64,
+                            Some("embroider/owner/text-model@rev:fp32:64:2048:text_embed:v1"),
+                        )
+                    ]}),
+                ),
+                ("POST", "/v1/embeddings") => {
+                    posts_handler.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    StubReply::raw(400, "context length exceeded")
+                }
+                _ => StubReply::json(404, json!({})),
+            }
+        });
+        let engine = ExternalEmbedder::open(&http_settings(host.url(), "owner/text-model", 64))
+            .expect("open stub");
+        let err = engine
+            .encode_one("too long", "Document")
+            .expect_err("unrelated 400");
+        assert_eq!(err.code, "INTERNAL");
+        assert!(
+            err.message.contains("context length exceeded"),
+            "{}",
+            err.message
+        );
+        assert_eq!(
+            posts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "unrelated 400 must not duplicate the POST"
+        );
+    }
+
+    #[test]
+    fn embedding_rows_follow_data_index_and_validate_bad_indexes() {
+        let rows = vec![
+            json!({"index": 2, "embedding": [3.0]}),
+            json!({"index": 0, "embedding": [1.0]}),
+            json!({"index": 1, "embedding": [2.0]}),
+        ];
+        let ordered = ordered_embedding_rows(&rows, 3, "http://h").expect("ordered");
+        let values: Vec<f32> = ordered
+            .iter()
+            .map(|row| decode_embedding(row, "http://h").expect("decode").0[0])
+            .collect();
+        assert_eq!(values, vec![1.0, 2.0, 3.0]);
+
+        let no_index = vec![json!({"embedding": [1.0]}), json!({"embedding": [2.0]})];
+        assert_eq!(
+            ordered_embedding_rows(&no_index, 2, "http://h")
+                .expect("no index")
+                .len(),
+            2
+        );
+        assert!(
+            ordered_embedding_rows(&[json!({"index": 0}), json!({"index": 0})], 2, "http://h")
+                .is_err()
+        );
+        assert!(
+            ordered_embedding_rows(&[json!({"index": 0}), json!({"index": 2})], 2, "http://h")
+                .is_err()
+        );
+        assert!(ordered_embedding_rows(
+            &[json!({"index": 0}), json!({"embedding": [1.0]})],
+            2,
+            "http://h"
+        )
+        .is_err());
+
+        let host =
+            StubServer::start(
+                |request| match (request.method.as_str(), request.path.as_str()) {
+                    ("GET", "/v1/models") => StubReply::json(
+                        200,
+                        json!({"data": [
+                            embroider_row(
+                                "owner/text-model",
+                                "embed",
+                                64,
+                                Some("embroider/owner/text-model@rev:fp32:64:2048:text_embed:v1"),
+                            )
+                        ]}),
+                    ),
+                    ("POST", "/v1/embeddings") => {
+                        let inputs = request.body["input"].as_array().expect("inputs");
+                        let mut rows: Vec<Json> = inputs
+                            .iter()
+                            .enumerate()
+                            .map(|(index, value)| {
+                                let text = value.as_str().unwrap_or_default();
+                                json!({"index": index, "embedding": deterministic_vector(text, 64)})
+                            })
+                            .collect();
+                        rows.reverse();
+                        StubReply::json(200, json!({"data": rows}))
+                    }
+                    _ => StubReply::json(404, json!({})),
+                },
+            );
+        let engine = ExternalEmbedder::open(&http_settings(host.url(), "owner/text-model", 64))
+            .expect("open embed");
+        let texts = vec![
+            "first".to_string(),
+            "second".to_string(),
+            "third".to_string(),
+        ];
+        let vectors = engine
+            .encode_many(&texts, "Document")
+            .expect("embedding batch");
+        for (index, text) in texts.iter().enumerate() {
+            assert_eq!(
+                vectors[index],
+                deterministic_vector(text, 64),
+                "out-of-order data[] index at input {index}"
+            );
+        }
+
+        let vision_host =
+            StubServer::start(
+                |request| match (request.method.as_str(), request.path.as_str()) {
+                    ("GET", "/v1/models") => {
+                        let mut row = embroider_row(
+                            "owner/vision-model",
+                            "vision",
+                            64,
+                            Some("embroider/owner/vision-model@rev:fp32:64:0:image_embed:v1"),
+                        );
+                        row["text_partner"] = json!("owner/text-model");
+                        row["text_partner_space"] =
+                            json!("embroider/owner/text-model@rev:fp32:64:2048:text_embed:v1");
+                        StubReply::json(200, json!({"data": [row]}))
+                    }
+                    ("POST", "/v1/images/embeddings") => {
+                        let images = request.body["image"].as_array().expect("images");
+                        let mut rows: Vec<Json> = images
+                            .iter()
+                            .enumerate()
+                            .map(|(index, _)| {
+                                let seed = (index + 1) as f32;
+                                json!({
+                                    "index": index,
+                                    "embedding": base64_vector(&vec![seed; 64]),
+                                })
+                            })
+                            .collect();
+                        rows.reverse();
+                        StubReply::json(200, json!({"data": rows}))
+                    }
+                    _ => StubReply::json(404, json!({})),
+                },
+            );
+        let vision_settings = Settings {
+            image_backend: "external".into(),
+            image_endpoint_url: vision_host.url().into(),
+            image_model_id: Some("owner/vision-model".into()),
+            model_id: "owner/text-model".into(),
+            embedding_dim: 64,
+            ..Default::default()
+        };
+        let vision = ExternalVision::open_with_timeout(&vision_settings, Duration::from_secs(5))
+            .expect("open vision");
+        let items: [&[u8]; 3] = [b"one", b"two", b"three"];
+        let vectors = vision.encode_images(&items).expect("image batch");
+        assert_eq!(vectors[0], vec![1.0f32; 64]);
+        assert_eq!(vectors[1], vec![2.0f32; 64]);
+        assert_eq!(vectors[2], vec![3.0f32; 64]);
+    }
+
+    #[test]
+    fn pool_first_open_is_serialized_under_concurrent_access() {
+        use crate::embed::{EmbedderPool, RerankerPool, VisionPool};
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Barrier;
+
+        fn concurrent_calls<F>(count: usize, call: F) -> Vec<Result<()>>
+        where
+            F: Fn() -> Result<()> + Send + Sync + 'static,
+        {
+            let barrier = Arc::new(Barrier::new(count));
+            let call = Arc::new(call);
+            let handles: Vec<_> = (0..count)
+                .map(|_| {
+                    let barrier = Arc::clone(&barrier);
+                    let call = Arc::clone(&call);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        call()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("join"))
+                .collect()
+        }
+
+        // EmbedderPool: one /v1/models probe for 8 concurrent first callers.
+        let models = Arc::new(AtomicUsize::new(0));
+        let models_handler = Arc::clone(&models);
+        let host = StubServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/v1/models") => {
+                    models_handler.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(120));
+                    StubReply::json(
+                        200,
+                        json!({"data": [
+                            embroider_row(
+                                "owner/text-model",
+                                "embed",
+                                64,
+                                Some("embroider/owner/text-model@rev:fp32:64:2048:text_embed:v1"),
+                            )
+                        ]}),
+                    )
+                }
+                _ => StubReply::json(404, json!({})),
+            }
+        });
+        let settings = Arc::new(http_settings(host.url(), "owner/text-model", 64));
+        let pool = EmbedderPool::new();
+        for result in concurrent_calls(8, move || {
+            let pool = pool.clone();
+            let settings = Arc::clone(&settings);
+            pool.get(&settings).map(|_| ())
+        }) {
+            result.expect("embedder pool get");
+        }
+        assert_eq!(
+            models.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "embedder pool probed /v1/models once"
+        );
+
+        // RerankerPool: one probe for 8 concurrent scorers.
+        let models = Arc::new(AtomicUsize::new(0));
+        let models_handler = Arc::clone(&models);
+        let host = StubServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/v1/models") => {
+                    models_handler.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(120));
+                    StubReply::json(
+                        200,
+                        json!({"data": [
+                            embroider_row("owner/rerank-model", "rerank", 0, None)
+                        ]}),
+                    )
+                }
+                ("POST", "/v1/rerank") => StubReply::json(
+                    200,
+                    json!({"results": [{"index": 0, "relevance_score": 1.0}]}),
+                ),
+                _ => StubReply::json(404, json!({})),
+            }
+        });
+        let settings = Arc::new(Settings {
+            rerank_backend: "external".into(),
+            rerank_endpoint_url: host.url().into(),
+            rerank_model_id: "owner/rerank-model".into(),
+            ..Default::default()
+        });
+        let pool = RerankerPool::new();
+        for result in concurrent_calls(8, move || {
+            let pool = pool.clone();
+            let settings = Arc::clone(&settings);
+            pool.score(&settings, "query", &["doc".into()]).map(|_| ())
+        }) {
+            result.expect("reranker pool score");
+        }
+        assert_eq!(
+            models.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "reranker pool probed /v1/models once"
+        );
+
+        // VisionPool: one probe for 8 concurrent first callers.
+        let models = Arc::new(AtomicUsize::new(0));
+        let models_handler = Arc::clone(&models);
+        let host = StubServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/v1/models") => {
+                    models_handler.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(120));
+                    let mut row = embroider_row(
+                        "owner/vision-model",
+                        "vision",
+                        64,
+                        Some("embroider/owner/vision-model@rev:fp32:64:0:image_embed:v1"),
+                    );
+                    row["text_partner"] = json!("owner/text-model");
+                    row["text_partner_space"] =
+                        json!("embroider/owner/text-model@rev:fp32:64:2048:text_embed:v1");
+                    StubReply::json(200, json!({"data": [row]}))
+                }
+                _ => StubReply::json(404, json!({})),
+            }
+        });
+        let settings = Arc::new(Settings {
+            image_backend: "external".into(),
+            image_endpoint_url: host.url().into(),
+            image_model_id: Some("owner/vision-model".into()),
+            model_id: "owner/text-model".into(),
+            embedding_dim: 64,
+            ..Default::default()
+        });
+        let pool = VisionPool::new();
+        for result in concurrent_calls(8, move || {
+            let pool = pool.clone();
+            let settings = Arc::clone(&settings);
+            pool.get(&settings).map(|_| ())
+        }) {
+            result.expect("vision pool get");
+        }
+        assert_eq!(
+            models.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "vision pool probed /v1/models once"
+        );
     }
 }

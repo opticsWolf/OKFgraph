@@ -41,6 +41,7 @@ const SHOW_WHEN: &[(&str, &[Condition])] = &[
         &[("backend", &["external"]), ("embed_counter", &["declared"])],
     ),
     ("image_endpoint_url", &[("image_backend", &["external"])]),
+    ("image_api_key_env", &[("image_backend", &["external"])]),
     ("rerank_endpoint_url", &[("rerank_backend", &["external"])]),
     ("rerank_api_key_env", &[("rerank_backend", &["external"])]),
     ("rerank_identity", &[("rerank_backend", &["external"])]),

@@ -1218,10 +1218,14 @@ pub fn ingest_concept_images(
             match pools.vision.get(settings) {
                 Ok(vision) => pin_image_graph(store, settings, engine, vision.as_ref())?,
                 // An external host that cannot be used (down, no image model,
-                // wrong model) is an error the caller must see, not a silent
-                // caption fallback. The native runtime keeps the per-image
-                // caption fallback described below.
-                Err(err) if settings.image_backend == "external" || is_lane_outage(&err) => {
+                // wrong model) or a disabled image lane is an error the caller
+                // must see, not a silent caption fallback. The native runtime
+                // keeps the per-image caption fallback described below.
+                Err(err)
+                    if settings.image_backend == "external"
+                        || settings.image_backend == "none"
+                        || is_lane_outage(&err) =>
+                {
                     return Err(err);
                 }
                 Err(err) => {

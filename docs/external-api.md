@@ -3,8 +3,8 @@
 What an HTTP host must answer for okfgraph's `external` backends
 (`backend = "external"`, `image_backend = "external"`,
 `rerank_backend = "external"`). The shapes follow the OpenAI embeddings
-API and the Cohere/Jina rerank API, so llama-server, TEI, vLLM and
-`python -m embroider.serve` all fit; this page says exactly which parts
+API and the Cohere/Jina rerank API, so llama-server, TEI, vLLM and the
+`embroider` plugin service all fit; this page says exactly which parts
 okfgraph reads.
 
 For a host that must not link ONNX Runtime (Brocart, D12), build with the
@@ -18,7 +18,10 @@ okfgraph = { ..., default-features = false, features = ["server", "http-embed"] 
 selection API is `okfgraph::embed::http`: `HttpBackend::new(HttpEndpoint::new(url))`
 plus optional `.with_image(...)` / `.with_rerank(...)`, then `.apply(&settings)`
 for that graph (the hosting process supplies the bearer token through the
-environment variable named by `.token_env(...)`). `apply` leaves the base
+environment variable named by `.token_env(...)`). Omitting `with_image` or
+`with_rerank` sets that lane's backend to `"none"` (disabled), so first use
+fails with `CONFIG_INVALID` naming `{lane, model}` rather than falling back to
+an in-process engine or captions. `apply` leaves the base
 settings' `db_path`, `bundle_root`, `model_id`, `embedding_dim`,
 `image_model_id` and `rerank_model_id` in place; set `rerank_model_id` to the
 model id the rerank host serves before applying. The same selection can be
@@ -53,11 +56,13 @@ check as before.
 Batching and base64 vectors: text and image embedding requests ask for
 `encoding_format: "base64"` (little-endian f32 bytes); a host that answers
 plain JSON float arrays is accepted and the client falls back to JSON arrays
-for subsequent batches. `embroider-plugin` 0.1.0 does not implement
-`encoding_format` yet (it ignores the field and returns JSON float arrays);
-the change it needs is to read `encoding_format` on `/v1/embeddings` (and
-`/v1/images/embeddings`) and encode `data[].embedding` as standard base64 of
-little-endian f32 bytes when it equals `"base64"`.
+for subsequent batches. `embroider` 0.2.0 implements `encoding_format: "base64"`
+on `/v1/embeddings` and `/v1/images/embeddings` (standard base64 of
+little-endian f32 bytes in `data[].embedding`); older 0.1.0 builds ignore the
+field and return JSON float arrays, which okfgraph still accepts. Rows in
+`data[]` may arrive out of order when they carry `index`; okfgraph orders them
+by `index` and rejects missing, duplicate or out-of-range indexes. Non-finite
+decoded values (`NaN`, `±Inf`) are refused.
 
 ## Endpoints and auth
 
@@ -76,16 +81,20 @@ missing. So `http://host:8080`, `http://host:8080/v1` and
 | `POST /rerank` | rerank (TEI dialect, tried when the standard one fails) |
 | `POST /tokenize` | exact token counts (`embed_counter` / `rerank_count = "server-tokenize"`) |
 
-`/tokenize` and the TEI `/rerank` sit at the host root, not under `/v1`.
+With a scoped view endpoint (`/views/<handle>/v1`), `/tokenize` and the TEI
+`/rerank` sit at the view root (`/views/<handle>/tokenize` and
+`/views/<handle>/rerank`); on a host-root endpoint they sit at `/tokenize`
+and `/rerank` (not under `/v1`).
 
-When `api_key_env` (or `rerank_api_key_env`) names an environment
-variable, every request carries `Authorization: Bearer <its value>`. The
-key itself never appears in settings, logs or errors.
+When `api_key_env`, `image_api_key_env` (or `rerank_api_key_env`) names an
+environment variable, every request for that lane carries
+`Authorization: Bearer <its value>`. An empty value is refused like a missing
+one. The key itself never appears in settings, logs or errors.
 
 ## Identity: `GET /v1/models`
 
 okfgraph reads `data[]` and takes the row whose `engine` is
-`"embroider"` (`python -m embroider.serve`, or `silk-onnx-serve`). Its
+`"embroider"` (the `embroider` plugin service). Its
 fields pin the embed space; this is what such a host publishes for
 EmbeddingGemma 2 at 512 dims (embroider's `docs/serve.md`):
 
@@ -111,7 +120,9 @@ adds `text_partner` and `text_partner_space`.
   `EXTERNAL_UNAVAILABLE`.
 - The image lane needs the identity row (`kind = "vision"`, with
   `text_partner` / `text_partner_space` naming the text model its vectors
-  live beside); a host without one is refused at boot.
+  live beside); the lane is resolved lazily on first use and a host without
+  one fails that call with `CONFIG_INVALID` (or `IMAGE_PIN_MISMATCH` when the
+  partner or space pins disagree).
 
 The `space` string is what the graph pins (see `/health` → `pins`). A
 host whose space differs from the graph's is refused with
@@ -211,8 +222,11 @@ Request:
   below the model's native width). A host that ignores it is fine:
   okfgraph truncates and renormalises the full vector itself.
 
-Response: `data[]` with one `embedding` (array of numbers) per input, in
-input order. Any other count is an error.
+Response: `data[]` with one `embedding` per input, in input order. Each
+`embedding` is an array of numbers, or a base64 string when
+`encoding_format: "base64"` is honoured; rows may carry `index` and are
+reordered by it when present (missing, duplicate or out-of-range indexes are
+rejected). Non-finite values are refused. Any other count is an error.
 
 ## Image embeddings: `POST /v1/images/embeddings`
 

@@ -125,6 +125,7 @@ pub struct Settings {
     pub image_precision: String,
     pub image_backend: String,
     pub image_endpoint_url: String,
+    pub image_api_key_env: String,
     pub cpu_arena: bool,
     pub cache_dir: Option<String>,
     pub max_length: Option<i64>,
@@ -1084,7 +1085,7 @@ mod tests {
 
     #[test]
     fn table_matches_oracle_size() {
-        assert_eq!(SETTINGS.len(), 52);
+        assert_eq!(SETTINGS.len(), 53);
         assert!(row("db_path").unwrap().required_mcp);
         assert_eq!(row("enable_chunking").unwrap().flag_name(), "--no-chunking");
     }

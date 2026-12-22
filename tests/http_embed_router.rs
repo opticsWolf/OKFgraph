@@ -964,3 +964,80 @@ fn router_opens_with_only_a_text_model_and_errors_per_call_for_image_and_rerank(
         .expect("text search still works after the per-call lane errors");
     assert!(rows.as_array().is_some_and(|rows| !rows.is_empty()));
 }
+
+#[test]
+fn router_omitted_http_lanes_are_disabled_with_per_call_lane_errors() {
+    let host =
+        StubServer::start(
+            |request| match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/text/v1/models") => text_models(TEXT_SPACE),
+                ("POST", "/text/v1/embeddings") => text_embeddings(&request.body),
+                ("POST", "/text/tokenize") => tokenize_reply(&request.body),
+                _ => StubReply::json(404, json!({})),
+            },
+        );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let bundle = dir.path().join("bundle");
+    std::fs::create_dir_all(&bundle).expect("bundle");
+    let mut base = base_settings(dir.path(), &bundle);
+    base.mode = "omni".into();
+    base.image_model_id = Some(VISION_MODEL.into());
+    let settings = HttpBackend::new(HttpEndpoint::new(format!("{}/text", host.url)))
+        .apply(&base)
+        .expect("apply text-only backend");
+    assert_eq!(settings.image_backend, "none");
+    assert_eq!(settings.rerank_backend, "none");
+    let router = Router::open(&settings).expect("open router");
+
+    let alpha = write_markdown(
+        &bundle,
+        "alpha.md",
+        "# Alpha\n\nalpha notes about vector spaces and graph search.\n",
+    );
+    ingest_markdown(&router, &alpha);
+
+    std::fs::write(
+        bundle.join("chart.png"),
+        [0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3],
+    )
+    .expect("write png");
+    let chart = write_markdown(
+        &bundle,
+        "chart.md",
+        "# Chart\n\n![sales chart](chart.png)\n\nquarterly sales figures.\n",
+    );
+    let err = router
+        .call(
+            "ingest",
+            &params([("kind", json!("md")), ("md_path", json!(chart))]),
+        )
+        .expect_err("omitted image lane must be reported, not caption-fallback");
+    assert_eq!(err.code, "CONFIG_INVALID");
+    assert!(
+        err.message.contains("[image]") && err.message.contains("disabled"),
+        "{}",
+        err.message
+    );
+    assert_eq!(err.fields.get("lane"), Some(&json!("image")));
+    assert_eq!(err.fields.get("model"), Some(&json!(VISION_MODEL)));
+
+    let err = router
+        .call(
+            "search",
+            &params([
+                ("query", json!("alpha")),
+                ("target", json!("concepts")),
+                ("rank", json!("cross")),
+                ("limit", json!(5)),
+            ]),
+        )
+        .expect_err("omitted rerank lane must be reported");
+    assert_eq!(err.code, "CONFIG_INVALID");
+    assert!(
+        err.message.contains("[rerank]") && err.message.contains("disabled"),
+        "{}",
+        err.message
+    );
+    assert_eq!(err.fields.get("lane"), Some(&json!("rerank")));
+    assert_eq!(err.fields.get("model"), Some(&json!(RERANK_MODEL)));
+}

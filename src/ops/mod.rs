@@ -3094,9 +3094,9 @@ impl Router {
                         .unwrap_or(Json::Null),
                 );
             }
-            // The host names its own model, precision, space and text partner
-            // only once open, so recompute every image pin mismatch against
-            // what it declared instead of overwriting with model_id alone.
+            // The host names its own model, precision, space, text partner and
+            // text space only once open, so recompute every image pin mismatch
+            // against what it declared instead of overwriting with model_id alone.
             let has_vision_rows = self.store.has_vision_rows()?;
             let mut image_mismatch: Vec<Json> = Vec::new();
             if has_vision_rows {
@@ -3133,6 +3133,14 @@ impl Router {
                         .or_else(|| crate::embed::builtin_text_partner(vision.model_id()));
                     if loaded_partner.is_some_and(|loaded| loaded != pinned_partner) {
                         image_mismatch.push(Json::String("text_partner".into()));
+                    }
+                }
+                let pinned_text_space = image
+                    .and_then(|image| image.get("pinned_text_space"))
+                    .and_then(Json::as_str);
+                if let (Some(pinned), Some(loaded)) = (pinned_text_space, vision.text_space()) {
+                    if pinned != loaded {
+                        image_mismatch.push(Json::String("text_space".into()));
                     }
                 }
             }
@@ -6925,6 +6933,7 @@ mod tests {
     struct StubVision {
         partner: Option<String>,
         space: Option<String>,
+        text_space: Option<String>,
         precision: &'static str,
         calls: Arc<AtomicUsize>,
         refuse: Option<Vec<u8>>,
@@ -6966,6 +6975,9 @@ mod tests {
         fn text_partner(&self) -> Option<&str> {
             self.partner.as_deref()
         }
+        fn text_space(&self) -> Option<&str> {
+            self.text_space.as_deref()
+        }
     }
 
     /// Install the vision stub and return its encode counter.
@@ -6993,6 +7005,7 @@ mod tests {
         router.pools.vision.preload(Arc::new(StubVision {
             partner: partner.map(str::to_string),
             space: space.map(str::to_string),
+            text_space: None,
             precision,
             calls: Arc::clone(&calls),
             refuse,
@@ -9836,17 +9849,28 @@ mod tests {
             "test/text-old",
             "vision-space-old",
         );
-        install_vision_at(
-            &router,
-            Some("test/text-new"),
-            Some("vision-space-new"),
-            "fp32",
-            None,
-        );
+        router
+            .store()
+            .set_meta_text("embedding_image_text_space", "text-space-old")
+            .expect("text space pin");
+        router.pools.vision.preload(Arc::new(StubVision {
+            partner: Some("test/text-new".into()),
+            space: Some("vision-space-new".into()),
+            text_space: Some("text-space-new".into()),
+            precision: "fp32",
+            calls: Arc::new(AtomicUsize::new(0)),
+            refuse: None,
+        }));
         let info = router.pin_info().expect("pin info");
         assert_eq!(
             info["image_mismatch"],
-            serde_json::json!(["model_id", "precision", "space", "text_partner"])
+            serde_json::json!([
+                "model_id",
+                "precision",
+                "space",
+                "text_partner",
+                "text_space"
+            ])
         );
         assert_eq!(
             info["mismatch"],
@@ -9854,7 +9878,8 @@ mod tests {
                 "image_model_id",
                 "image_precision",
                 "image_space",
-                "image_text_partner"
+                "image_text_partner",
+                "image_text_space"
             ])
         );
     }

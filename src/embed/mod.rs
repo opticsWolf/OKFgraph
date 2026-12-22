@@ -469,7 +469,7 @@ impl RerankerPool {
             return Err(OkfError::new(
                 "CONFIG_INVALID",
                 format!(
-                    "[rerank] rerank lane is disabled (rerank_backend='none') for rerank model '{}': configure a rerank endpoint or rerank_backend='embroider'",
+                    "[rerank] rerank lane is disabled (rerank_backend='none') for rerank model '{}': configure an external rerank endpoint or enable a rerank backend",
                     settings.rerank_model_id
                 ),
             )
@@ -850,7 +850,7 @@ impl VisionPool {
             return Err(OkfError::new(
                 "CONFIG_INVALID",
                 format!(
-                    "[image] image lane is disabled (image_backend='none') for image model '{model}': configure an HTTP image endpoint or use image_backend='embroider'"
+                    "[image] image lane is disabled (image_backend='none') for image model '{model}': configure an external image endpoint or enable an image backend"
                 ),
             )
             .field("lane", Json::String("image".into()))

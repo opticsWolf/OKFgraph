@@ -2859,7 +2859,7 @@ impl Store {
         // host pin as a mismatch before anything asked the host.
         let configured_image_model = match &self.settings.image_model_id {
             Some(model) => Some(model.clone()),
-            None if self.settings.image_backend == "external" => None,
+            None if matches!(self.settings.image_backend.as_str(), "external" | "none") => None,
             None => Some(crate::embed::default_image_model_id(
                 &self.settings.model_id,
             )),
@@ -2951,14 +2951,16 @@ impl Store {
                 } else {
                     None
                 },
-                "identity": if self.settings.image_backend == "external" {
-                    "unopened"
-                } else {
-                    "in-process"
+                "identity": match self.settings.image_backend.as_str() {
+                    "external" => "unopened",
+                    "none" => "disabled",
+                    _ => "in-process",
                 },
                 "model_id": match &self.settings.image_model_id {
                     Some(model) => Some(model.clone()),
-                    None if self.settings.image_backend == "external" => None,
+                    None if matches!(self.settings.image_backend.as_str(), "external" | "none") => {
+                        None
+                    }
                     None => Some(crate::embed::default_image_model_id(
                         &self.settings.model_id,
                     )),
@@ -2970,9 +2972,17 @@ impl Store {
             },
             "rerank": {
                 "backend": self.settings.rerank_backend,
-                "model_id": self.settings.rerank_model_id,
+                "model_id": if self.settings.rerank_backend == "none" {
+                    None
+                } else {
+                    Some(self.settings.rerank_model_id.clone())
+                },
                 "endpoint": if self.settings.rerank_backend == "external" { Some(self.settings.rerank_endpoint_url.clone()) } else { None },
-                "identity": if self.settings.rerank_backend == "external" { self.settings.rerank_identity.clone() } else { "in-process".into() },
+                "identity": match self.settings.rerank_backend.as_str() {
+                    "external" => self.settings.rerank_identity.clone(),
+                    "none" => "disabled".into(),
+                    _ => "in-process".into(),
+                },
                 "family": if self.settings.rerank_family.is_empty() { None } else { Some(self.settings.rerank_family.clone()) },
                 "precision": if self.settings.rerank_precision == "auto" { None } else { Some(self.settings.rerank_precision.clone()) }
             }
@@ -3901,6 +3911,43 @@ mod tests {
             Json::Array(Vec::new()),
             "the configured lane owns the pin the row depends on"
         );
+    }
+
+    #[test]
+    fn none_backends_report_disabled_without_guessed_models() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("none-backends.db");
+        Store::init(&path, 3).expect("init");
+        let settings = Settings::default()
+            .with("db_path", Json::String(path.to_string_lossy().into_owned()))
+            .and_then(|s| s.with("image_backend", Json::String("none".into())))
+            .and_then(|s| s.with("rerank_backend", Json::String("none".into())))
+            .expect("settings");
+        let store = Store::open_writable(&settings).expect("open");
+        store
+            .write(
+                "CREATE (:ImageAsset {id: 'imgv', embed_route: 'vision-onnx', \
+                 content_hash: 'hash-v'})",
+                vec![],
+            )
+            .expect("vision row");
+        store
+            .set_meta_text("embedding_image_model", "test/vision-pinned")
+            .expect("model pin");
+
+        let lanes = store.lanes().expect("lanes");
+        assert_eq!(lanes["image"]["backend"], "none");
+        assert_eq!(lanes["image"]["identity"], "disabled");
+        assert_eq!(lanes["image"]["model_id"], Json::Null);
+        assert_eq!(lanes["rerank"]["backend"], "none");
+        assert_eq!(lanes["rerank"]["identity"], "disabled");
+        assert_eq!(lanes["rerank"]["model_id"], Json::Null);
+
+        let info = store.pin_info().expect("pin info");
+        assert_eq!(info["image"]["backend"], "none");
+        assert_eq!(info["image"]["configured_model"], Json::Null);
+        assert_eq!(info["image_mismatch"], Json::Array(Vec::new()));
+        assert_eq!(info["mismatch"], Json::Array(Vec::new()));
     }
 
     /// A writable store with one concept and the image pins a vision ingest

@@ -567,9 +567,9 @@ impl Settings {
                     "embedding.image_endpoint_url must be an http(s) URL for image_backend='external'".into(),
                 );
             }
-        } else if !self.image_endpoint_url.is_empty() {
+        } else if !self.image_endpoint_url.is_empty() || !self.image_api_key_env.is_empty() {
             errors.push(
-                "embedding.image_endpoint_url is an external-backend setting — set embedding.image_backend='external' or drop it".into(),
+                "embedding.image_endpoint_url/image_api_key_env are external-backend settings — set embedding.image_backend='external' or drop them".into(),
             );
         }
         if self.rerank_backend == "external" {
@@ -1278,5 +1278,41 @@ mod tests {
         let expected = dir.path().join(".okfgraph").join("bundle");
         assert_eq!(Path::new(&bundle), expected.as_path());
         assert!(Path::new(&bundle).is_dir());
+    }
+
+    #[test]
+    fn checks_reject_stale_image_api_key_env_without_external_image_backend() {
+        for backend in ["embroider", "none"] {
+            let settings = Settings::from_map(&Map::from_iter([
+                ("image_backend".to_string(), Value::String(backend.into())),
+                (
+                    "image_api_key_env".to_string(),
+                    Value::String("OKFGRAPH_IMAGE_TOKEN".into()),
+                ),
+            ]))
+            .expect("settings");
+            let (errors, _) = settings.checks();
+            assert!(
+                errors.iter().any(|e| e.contains("image_api_key_env")),
+                "{backend}: expected stale image_api_key_env error, got {errors:?}"
+            );
+        }
+
+        let valid = Settings::from_map(&Map::from_iter([
+            (
+                "image_backend".to_string(),
+                Value::String("external".into()),
+            ),
+            (
+                "image_endpoint_url".to_string(),
+                Value::String("http://127.0.0.1:8932".into()),
+            ),
+            (
+                "image_api_key_env".to_string(),
+                Value::String("OKFGRAPH_IMAGE_TOKEN".into()),
+            ),
+        ]))
+        .expect("settings");
+        assert!(valid.checks().0.is_empty(), "{:?}", valid.checks().0);
     }
 }

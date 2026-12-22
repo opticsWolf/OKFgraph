@@ -1563,6 +1563,21 @@ impl Router {
     /// the caller's error, named after the asset: demoting it silently would
     /// change the policy they asked for.
     #[cfg(any(feature = "vision", feature = "external"))]
+    fn wrap_vision_error(id: &str, err: OkfError) -> OkfError {
+        let mut wrapped = OkfError::new(err.code.clone(), format!("asset '{id}': {}", err.message))
+            .op("reembed")
+            .field("asset_id", Json::String(id.to_string()))
+            .remedy(
+                "images=demote re-encodes this row from its caption; or delete and \
+                 re-import the asset",
+            );
+        for (key, value) in err.fields {
+            wrapped.fields.entry(key).or_insert(value);
+        }
+        wrapped
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
     fn reembed_vision_rows(
         &self,
         total: usize,
@@ -1583,35 +1598,80 @@ impl Router {
             if page.is_empty() {
                 break;
             }
+            let mut pending: Vec<(String, String, Vec<u8>)> = Vec::new();
             for (id, data, stored) in page {
                 if cancelled() {
                     report.cancelled = true;
                     return Ok(report);
                 }
                 let hash = crate::image_ingest::vision_hash(&model_id, &precision, &data);
+                last = id.clone();
                 if hash == stored {
                     report.skipped += 1;
+                    done += 1;
+                    if let Some(progress) = progress {
+                        progress("image_vision", done, total);
+                    }
                 } else {
-                    let vector = vision.encode_image(&data).map_err(|err| {
-                        let mut wrapped = OkfError::new(
-                            err.code.clone(),
-                            format!("asset '{id}': {}", err.message),
-                        )
-                        .op("reembed")
-                        .field("asset_id", Json::String(id.clone()))
-                        .remedy(
-                            "images=demote re-encodes this row from its caption; or delete and \
-                             re-import the asset",
-                        );
-                        for (key, value) in err.fields {
-                            wrapped.fields.entry(key).or_insert(value);
-                        }
-                        wrapped
-                    })?;
-                    self.store.set_reembedded_vision_row(&id, &hash, &vector)?;
-                    report.written += 1;
+                    pending.push((id, hash, data));
                 }
-                last = id;
+            }
+            if pending.is_empty() {
+                continue;
+            }
+            if cancelled() {
+                report.cancelled = true;
+                return Ok(report);
+            }
+            let vectors = if pending.len() == 1 {
+                let (id, _, data) = &pending[0];
+                vec![vision
+                    .encode_image(data)
+                    .map_err(|err| Self::wrap_vision_error(id, err))?]
+            } else {
+                let slices: Vec<&[u8]> =
+                    pending.iter().map(|(_, _, data)| data.as_slice()).collect();
+                match vision.encode_images(&slices) {
+                    Ok(vectors) if vectors.len() == pending.len() => vectors,
+                    Ok(vectors) => {
+                        return Err(OkfError::new(
+                            "INTERNAL",
+                            format!(
+                                "vision encoder returned {} embeddings for {} images",
+                                vectors.len(),
+                                pending.len()
+                            ),
+                        )
+                        .op("reembed"));
+                    }
+                    Err(err) if err.code == "EXTERNAL_UNAVAILABLE" => {
+                        return Err(Self::wrap_vision_error(&pending[0].0, err));
+                    }
+                    Err(_) => {
+                        // Fall back per row so healthy rows in the batch are
+                        // still written and the failing asset is named.
+                        for (id, hash, data) in pending {
+                            if cancelled() {
+                                report.cancelled = true;
+                                return Ok(report);
+                            }
+                            let vector = vision
+                                .encode_image(&data)
+                                .map_err(|err| Self::wrap_vision_error(&id, err))?;
+                            self.store.set_reembedded_vision_row(&id, &hash, &vector)?;
+                            report.written += 1;
+                            done += 1;
+                            if let Some(progress) = progress {
+                                progress("image_vision", done, total);
+                            }
+                        }
+                        continue;
+                    }
+                }
+            };
+            for ((id, hash, _), vector) in pending.into_iter().zip(vectors) {
+                self.store.set_reembedded_vision_row(&id, &hash, &vector)?;
+                report.written += 1;
                 done += 1;
                 if let Some(progress) = progress {
                     progress("image_vision", done, total);
@@ -9882,6 +9942,97 @@ mod tests {
                 "image_text_space"
             ])
         );
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn reembed_vision_batches_stale_rows_via_encode_images() {
+        #[derive(Debug)]
+        struct BatchRecordingVision {
+            batch_sizes: Arc<std::sync::Mutex<Vec<usize>>>,
+            single_calls: Arc<AtomicUsize>,
+        }
+
+        impl crate::embed::VisionEncoder for BatchRecordingVision {
+            fn encode_image(&self, data: &[u8]) -> Result<Vec<f32>> {
+                self.single_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(stub_vision_vector(data))
+            }
+            fn encode_images(&self, items: &[&[u8]]) -> Result<Vec<Vec<f32>>> {
+                self.batch_sizes.lock().unwrap().push(items.len());
+                Ok(items.iter().map(|data| stub_vision_vector(data)).collect())
+            }
+            fn model_id(&self) -> &str {
+                VISION_MODEL
+            }
+            fn dim(&self) -> usize {
+                REEMBED_DIM as usize
+            }
+            fn used_cuda(&self) -> bool {
+                false
+            }
+            fn precision(&self) -> &str {
+                "fp32"
+            }
+            fn space(&self) -> Option<String> {
+                Some("vision-space-new".into())
+            }
+            fn text_partner(&self) -> Option<&str> {
+                Some("test/text-new")
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = reembed_vision_router(dir.path(), 32, "omni");
+        let fresh_bytes = [7u8, 7, 7];
+        let fresh_hash = crate::image_ingest::vision_hash(VISION_MODEL, "fp32", &fresh_bytes);
+        add_image_full(
+            &router,
+            "img-fresh",
+            "vision-onnx",
+            "fresh image",
+            "",
+            &fresh_hash,
+            9.0,
+            &fresh_bytes,
+        );
+        for (id, data) in [
+            ("img-1", [1u8, 2, 3]),
+            ("img-2", [4u8, 5, 6]),
+            ("img-3", [8u8, 9, 10]),
+        ] {
+            add_image_full(
+                &router,
+                id,
+                "vision-onnx",
+                "stale image",
+                "",
+                "hash-old",
+                9.0,
+                &data,
+            );
+        }
+        pin_image(
+            &router,
+            "test/vision-old",
+            16,
+            "test/text-old",
+            "vision-space-old",
+        );
+        let batch_sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let single_calls = Arc::new(AtomicUsize::new(0));
+        router.pools.vision.preload(Arc::new(BatchRecordingVision {
+            batch_sizes: Arc::clone(&batch_sizes),
+            single_calls: Arc::clone(&single_calls),
+        }));
+
+        let report = router
+            .call("reembed", &reembed_params(false))
+            .expect("batched vision reembed");
+        assert_eq!(report["reembedded"]["images_vision"], 3);
+        assert_eq!(report["images"]["vision_skipped"], 1);
+        assert_eq!(*batch_sizes.lock().unwrap(), vec![3]);
+        assert_eq!(single_calls.load(Ordering::Acquire), 0);
     }
 
     /// A graph whose vision lane is an external host, for `images=reembed`. No

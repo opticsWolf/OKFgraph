@@ -648,6 +648,9 @@ enum VisionEngine {
 #[cfg(any(feature = "vision", feature = "external"))]
 pub trait VisionEncoder: Send + Sync + fmt::Debug {
     fn encode_image(&self, data: &[u8]) -> Result<Vec<f32>>;
+    fn encode_images(&self, items: &[&[u8]]) -> Result<Vec<Vec<f32>>> {
+        items.iter().map(|data| self.encode_image(data)).collect()
+    }
     fn model_id(&self) -> &str;
     fn dim(&self) -> usize;
     fn used_cuda(&self) -> bool;

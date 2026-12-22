@@ -16,6 +16,7 @@ use serde_json::{json, Map, Value as Json};
 use std::collections::HashSet;
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -88,7 +89,7 @@ fn auth_headers(api_key_env: &str, lane: &str) -> Result<HeaderMap> {
     if !api_key_env.is_empty() {
         let value = std::env::var(api_key_env)
             .ok()
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| {
                 OkfError::new(
                     "CONFIG_INVALID",
@@ -102,6 +103,172 @@ fn auth_headers(api_key_env: &str, lane: &str) -> Result<HeaderMap> {
         headers.insert(AUTHORIZATION, value);
     }
     Ok(headers)
+}
+
+fn run_batches_parallel<T, F>(
+    batches: &[&[T]],
+    total_items: usize,
+    concurrency: usize,
+    worker_label: &str,
+    run_batch: F,
+) -> Result<Vec<Vec<f32>>>
+where
+    T: Sync,
+    F: Fn(&[T]) -> Result<Vec<Vec<f32>>> + Sync,
+{
+    if batches.len() == 1 || concurrency <= 1 {
+        let mut out = Vec::with_capacity(total_items);
+        for part in batches {
+            out.extend(run_batch(part)?);
+        }
+        return Ok(out);
+    }
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let worker_count = concurrency.min(batches.len());
+    let mut slots: Vec<Option<Vec<Vec<f32>>>> = (0..batches.len()).map(|_| None).collect();
+    let first_err: Mutex<Option<OkfError>> = Mutex::new(None);
+
+    let slots_ref = Mutex::new(&mut slots);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            handles.push(scope.spawn(|| loop {
+                if failed.load(Ordering::Acquire) {
+                    break;
+                }
+                let idx = next.fetch_add(1, Ordering::AcqRel);
+                if idx >= batches.len() {
+                    break;
+                }
+                match run_batch(batches[idx]) {
+                    Ok(rows) => {
+                        if let Ok(mut guard) = slots_ref.lock() {
+                            guard[idx] = Some(rows);
+                        }
+                    }
+                    Err(err) => {
+                        failed.store(true, Ordering::Release);
+                        if let Ok(mut guard) = first_err.lock() {
+                            if guard.is_none() {
+                                *guard = Some(err);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            if handle.join().is_err() {
+                failed.store(true, Ordering::Release);
+                if let Ok(mut guard) = first_err.lock() {
+                    if guard.is_none() {
+                        *guard = Some(OkfError::internal(
+                            format!("{worker_label} batch worker panicked"),
+                            &format!("external {worker_label}"),
+                        ));
+                    }
+                }
+            }
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().ok().flatten() {
+        return Err(err);
+    }
+    let mut out = Vec::with_capacity(total_items);
+    for slot in slots {
+        out.extend(slot.ok_or_else(|| {
+            OkfError::internal(
+                format!("{worker_label} batch missing result"),
+                &format!("external {worker_label}"),
+            )
+        })?);
+    }
+    Ok(out)
+}
+
+fn acquire_base64_probe<'a, S>(
+    probe_mutex: &'a Mutex<()>,
+    state_mutex: &Mutex<S>,
+    get_base64: impl Fn(&S) -> Option<bool>,
+    label: &str,
+) -> Result<(Option<std::sync::MutexGuard<'a, ()>>, bool)> {
+    let needs_probe = {
+        let state = state_mutex
+            .lock()
+            .map_err(|_| OkfError::internal(format!("{label} state poisoned"), "mutex"))?;
+        get_base64(&state).is_none()
+    };
+    let mut probe_guard = if needs_probe {
+        Some(
+            probe_mutex
+                .lock()
+                .map_err(|_| OkfError::internal(format!("{label} probe poisoned"), "mutex"))?,
+        )
+    } else {
+        None
+    };
+    let current = {
+        let state = state_mutex
+            .lock()
+            .map_err(|_| OkfError::internal(format!("{label} state poisoned"), "mutex"))?;
+        get_base64(&state)
+    };
+    if current.is_some() {
+        drop(probe_guard.take());
+    }
+    Ok((probe_guard, current != Some(false)))
+}
+
+fn mark_base64_refused(slot: &mut Option<bool>, base: &str) {
+    if !matches!(*slot, Some(true)) {
+        *slot = Some(false);
+        tracing::debug!("[embedding] {base} refused encoding_format=base64; using JSON arrays");
+    }
+}
+
+fn post_embeddings_with_base64_fallback(
+    client: &Client,
+    url: &str,
+    payload: &mut Json,
+    headers: &HeaderMap,
+    remedy: &str,
+    send_base64: bool,
+    mark_refused: impl FnOnce(),
+) -> std::result::Result<Json, Refusal> {
+    match post_json(client, url, payload, headers, remedy) {
+        Ok(body) => Ok(body),
+        Err(Refusal(message)) if send_base64 && base64_field_refused(&message) => {
+            if let Some(object) = payload.as_object_mut() {
+                object.remove("encoding_format");
+            }
+            let body = post_json(client, url, payload, headers, remedy)?;
+            mark_refused();
+            Ok(body)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn record_base64_observation(
+    slot: &mut Option<bool>,
+    send_base64: bool,
+    saw_base64: bool,
+    saw_array: bool,
+    base: &str,
+) {
+    if send_base64 && saw_base64 != saw_array {
+        if saw_base64 {
+            *slot = Some(true);
+        } else if !matches!(*slot, Some(true)) {
+            *slot = Some(false);
+            tracing::debug!(
+                "[embedding] {base} answered JSON float arrays for encoding_format=base64; using JSON arrays"
+            );
+        }
+    }
 }
 
 fn post_json(
@@ -1014,39 +1181,13 @@ impl ExternalEmbedder {
             return Ok(Vec::new());
         }
         let batches: Vec<&[String]> = texts.chunks(self.batch_size).collect();
-        if batches.len() == 1 || self.concurrency <= 1 {
-            let mut out = Vec::with_capacity(texts.len());
-            for part in batches {
-                out.extend(self.post_embed_batch(part, task)?);
-            }
-            return Ok(out);
-        }
-        let mut out = Vec::with_capacity(texts.len());
-        for group in batches.chunks(self.concurrency) {
-            let results = std::thread::scope(|scope| {
-                let handles: Vec<_> = group
-                    .iter()
-                    .map(|part| {
-                        let part = *part;
-                        scope.spawn(move || self.post_embed_batch(part, task))
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| match handle.join() {
-                        Ok(result) => result,
-                        Err(_) => Err(OkfError::internal(
-                            "embedding batch worker panicked",
-                            "external embed",
-                        )),
-                    })
-                    .collect::<Vec<Result<Vec<Vec<f32>>>>>()
-            });
-            for result in results {
-                out.extend(result?);
-            }
-        }
-        Ok(out)
+        run_batches_parallel(
+            &batches,
+            texts.len(),
+            self.concurrency,
+            "embedding",
+            |part| self.post_embed_batch(part, task),
+        )
     }
 
     fn post_embed_batch(&self, part: &[String], task: &str) -> Result<Vec<Vec<f32>>> {
@@ -1061,38 +1202,17 @@ impl ExternalEmbedder {
         if self.identity.is_some() {
             payload.insert("task".into(), Json::String(task.to_string()));
         }
-        let needs_probe = {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| OkfError::internal("external embed state poisoned", "mutex"))?;
-            state.base64.is_none()
-        };
-        let mut probe_guard = if needs_probe {
-            Some(
-                self.base64_probe
-                    .lock()
-                    .map_err(|_| OkfError::internal("external embed probe poisoned", "mutex"))?,
-            )
-        } else {
-            None
-        };
-        if probe_guard.is_some() {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| OkfError::internal("external embed state poisoned", "mutex"))?;
-            if state.base64.is_some() {
-                drop(probe_guard.take());
-            }
-        }
-        let (renorm_fallback, send_base64) = {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| OkfError::internal("external embed state poisoned", "mutex"))?;
-            (state.renorm_fallback, state.base64 != Some(false))
-        };
+        let (_probe_guard, send_base64) = acquire_base64_probe(
+            &self.base64_probe,
+            &self.state,
+            |state| state.base64,
+            "external embed",
+        )?;
+        let renorm_fallback = self
+            .state
+            .lock()
+            .map_err(|_| OkfError::internal("external embed state poisoned", "mutex"))?
+            .renorm_fallback;
         if want_mrl && !renorm_fallback {
             payload.insert("dimensions".into(), Json::from(self.dim as u64));
         }
@@ -1101,27 +1221,20 @@ impl ExternalEmbedder {
         }
         let url = format!("{}/embeddings", self.base);
         let mut payload = Json::Object(payload);
-        let body = match post_json(&self.client, &url, &payload, &self.headers, &self.remedy()) {
-            Ok(body) => body,
-            Err(Refusal(message)) if send_base64 && base64_field_refused(&message) => {
-                if let Some(object) = payload.as_object_mut() {
-                    object.remove("encoding_format");
-                }
-                let body = post_json(&self.client, &url, &payload, &self.headers, &self.remedy())
-                    .map_err(|Refusal(message)| external_error(message))?;
+        let body = post_embeddings_with_base64_fallback(
+            &self.client,
+            &url,
+            &mut payload,
+            &self.headers,
+            &self.remedy(),
+            send_base64,
+            || {
                 if let Ok(mut state) = self.state.lock() {
-                    if !matches!(state.base64, Some(true)) {
-                        state.base64 = Some(false);
-                        tracing::debug!(
-                            "[embedding] {} refused encoding_format=base64; using JSON arrays",
-                            self.base
-                        );
-                    }
+                    mark_base64_refused(&mut state.base64, &self.base);
                 }
-                body
-            }
-            Err(Refusal(message)) => return Err(external_error(message)),
-        };
+            },
+        )
+        .map_err(|Refusal(message)| external_error(message))?;
         let rows = body
             .get("data")
             .and_then(Json::as_array)
@@ -1143,18 +1256,14 @@ impl ExternalEmbedder {
             saw_array |= !is_base64;
             out.push(self.apply_mrl(values, want_mrl, &url)?);
         }
-        if send_base64 && saw_base64 != saw_array {
-            if let Ok(mut state) = self.state.lock() {
-                if saw_base64 {
-                    state.base64 = Some(true);
-                } else if !matches!(state.base64, Some(true)) {
-                    state.base64 = Some(false);
-                    tracing::debug!(
-                        "[embedding] {} answered JSON float arrays for encoding_format=base64; using JSON arrays",
-                        self.base
-                    );
-                }
-            }
+        if let Ok(mut state) = self.state.lock() {
+            record_base64_observation(
+                &mut state.base64,
+                send_base64,
+                saw_base64,
+                saw_array,
+                &self.base,
+            );
         }
         Ok(out)
     }
@@ -1752,27 +1861,7 @@ impl ExternalReranker {
         {
             return Err(self.down_error());
         }
-        // Group by query; this lane scores one query per request while the
-        // caller may pass pairs from several queries.
-        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-        for (index, doc) in docs.iter().enumerate() {
-            let _ = doc;
-            if let Some((_, indices)) = groups.last_mut() {
-                // All scores in this call share the query argument.
-                indices.push(index);
-            } else {
-                groups.push((query.to_string(), vec![index]));
-            }
-        }
-        let mut out = vec![0.0; docs.len()];
-        for (group_query, indices) in groups {
-            let batch: Vec<String> = indices.iter().map(|index| docs[*index].clone()).collect();
-            let scores = self.post_rerank(&group_query, &batch)?;
-            for (index, score) in indices.into_iter().zip(scores) {
-                out[index] = score;
-            }
-        }
-        Ok(out)
+        self.post_rerank(query, docs)
     }
 
     fn server_count(&self, text: &str) -> std::result::Result<usize, Refusal> {
@@ -2100,39 +2189,9 @@ impl ExternalVision {
             return Ok(Vec::new());
         }
         let batches: Vec<&[&[u8]]> = items.chunks(self.batch_size).collect();
-        if batches.len() == 1 || self.concurrency <= 1 {
-            let mut out = Vec::with_capacity(items.len());
-            for part in batches {
-                out.extend(self.encode_images_batch(part)?);
-            }
-            return Ok(out);
-        }
-        let mut out = Vec::with_capacity(items.len());
-        for group in batches.chunks(self.concurrency) {
-            let results = std::thread::scope(|scope| {
-                let handles: Vec<_> = group
-                    .iter()
-                    .map(|part| {
-                        let part = *part;
-                        scope.spawn(move || self.encode_images_batch(part))
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| match handle.join() {
-                        Ok(result) => result,
-                        Err(_) => Err(OkfError::internal(
-                            "vision batch worker panicked",
-                            "external vision",
-                        )),
-                    })
-                    .collect::<Vec<Result<Vec<Vec<f32>>>>>()
-            });
-            for result in results {
-                out.extend(result?);
-            }
-        }
-        Ok(out)
+        run_batches_parallel(&batches, items.len(), self.concurrency, "vision", |part| {
+            self.encode_images_batch(part)
+        })
     }
 
     fn encode_images_batch(&self, items: &[&[u8]]) -> Result<Vec<Vec<f32>>> {
@@ -2143,36 +2202,8 @@ impl ExternalVision {
             .iter()
             .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
             .collect();
-        let needs_probe = {
-            let state = self
-                .base64
-                .lock()
-                .map_err(|_| OkfError::internal("vision state poisoned", "mutex"))?;
-            state.is_none()
-        };
-        let mut probe_guard = if needs_probe {
-            Some(
-                self.base64_probe
-                    .lock()
-                    .map_err(|_| OkfError::internal("vision probe poisoned", "mutex"))?,
-            )
-        } else {
-            None
-        };
-        if probe_guard.is_some() {
-            let state = self
-                .base64
-                .lock()
-                .map_err(|_| OkfError::internal("vision state poisoned", "mutex"))?;
-            if state.is_some() {
-                drop(probe_guard.take());
-            }
-        }
-        let send_base64 = *self
-            .base64
-            .lock()
-            .map_err(|_| OkfError::internal("vision state poisoned", "mutex"))?
-            != Some(false);
+        let (_probe_guard, send_base64) =
+            acquire_base64_probe(&self.base64_probe, &self.base64, |state| *state, "vision")?;
         let mut payload = Map::new();
         payload.insert("model".into(), Json::String(self.model_id.clone()));
         payload.insert(
@@ -2184,44 +2215,25 @@ impl ExternalVision {
         }
         let url = format!("{}/images/embeddings", self.base);
         let mut payload = Json::Object(payload);
-        let first = post_json(&self.client, &url, &payload, &self.headers, &self.remedy());
-        let body = match first {
-            Ok(body) => body,
-            Err(Refusal(message)) if send_base64 && base64_field_refused(&message) => {
-                if let Some(object) = payload.as_object_mut() {
-                    object.remove("encoding_format");
-                }
-                let body =
-                    match post_json(&self.client, &url, &payload, &self.headers, &self.remedy()) {
-                        Ok(body) => body,
-                        Err(Refusal(message)) => {
-                            if message.contains("is unreachable")
-                                || message.contains("EXTERNAL_UNAVAILABLE")
-                            {
-                                *self.broken.lock().expect("vision state mutex") =
-                                    Some(message.clone());
-                            }
-                            return Err(external_error(message));
-                        }
-                    };
+        let body = post_embeddings_with_base64_fallback(
+            &self.client,
+            &url,
+            &mut payload,
+            &self.headers,
+            &self.remedy(),
+            send_base64,
+            || {
                 if let Ok(mut state) = self.base64.lock() {
-                    if !matches!(*state, Some(true)) {
-                        *state = Some(false);
-                        tracing::debug!(
-                            "[embedding] {} refused encoding_format=base64; using JSON arrays",
-                            self.base
-                        );
-                    }
+                    mark_base64_refused(&mut state, &self.base);
                 }
-                body
+            },
+        )
+        .map_err(|Refusal(message)| {
+            if message.contains("is unreachable") || message.contains("EXTERNAL_UNAVAILABLE") {
+                *self.broken.lock().expect("vision state mutex") = Some(message.clone());
             }
-            Err(Refusal(message)) => {
-                if message.contains("is unreachable") || message.contains("EXTERNAL_UNAVAILABLE") {
-                    *self.broken.lock().expect("vision state mutex") = Some(message.clone());
-                }
-                return Err(external_error(message));
-            }
-        };
+            external_error(message)
+        })?;
         let rows = body
             .get("data")
             .and_then(Json::as_array)
@@ -2257,18 +2269,8 @@ impl ExternalVision {
             }
             out.push(values);
         }
-        if send_base64 && saw_base64 != saw_array {
-            if let Ok(mut state) = self.base64.lock() {
-                if saw_base64 {
-                    *state = Some(true);
-                } else if !matches!(*state, Some(true)) {
-                    *state = Some(false);
-                    tracing::debug!(
-                        "[embedding] {} answered JSON float arrays for encoding_format=base64; using JSON arrays",
-                        self.base
-                    );
-                }
-            }
+        if let Ok(mut state) = self.base64.lock() {
+            record_base64_observation(&mut state, send_base64, saw_base64, saw_array, &self.base);
         }
         Ok(out)
     }
@@ -2464,6 +2466,10 @@ impl Reranker for ExternalReranker {
 impl VisionEncoder for ExternalVision {
     fn encode_image(&self, data: &[u8]) -> Result<Vec<f32>> {
         ExternalVision::encode_image(self, data)
+    }
+
+    fn encode_images(&self, items: &[&[u8]]) -> Result<Vec<Vec<f32>>> {
+        ExternalVision::encode_images(self, items)
     }
 
     fn model_id(&self) -> &str {
@@ -4270,6 +4276,198 @@ mod tests {
             models.load(std::sync::atomic::Ordering::SeqCst),
             1,
             "vision pool probed /v1/models once"
+        );
+    }
+
+    #[test]
+    fn auth_headers_rejects_whitespace_only_env_value() {
+        let env_name = format!(
+            "OKFGRAPH_TEST_WS_TOKEN_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        std::env::set_var(&env_name, "   \t\r\n  ");
+        let err = auth_headers(&env_name, "image").expect_err("whitespace-only env must refuse");
+        std::env::remove_var(&env_name);
+        assert_eq!(err.code, "CONFIG_INVALID");
+        assert!(err.message.contains("empty or missing"), "{}", err.message);
+    }
+
+    #[test]
+    fn concurrent_post_embed_batches_probe_base64_once() {
+        let base64_posts = Arc::new(AtomicUsize::new(0));
+        let json_posts = Arc::new(AtomicUsize::new(0));
+        let b64_handler = Arc::clone(&base64_posts);
+        let json_handler = Arc::clone(&json_posts);
+        let host = StubServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/v1/models") => StubReply::json(
+                    200,
+                    json!({"data": [embroider_row(
+                        "owner/text-model",
+                        "embed",
+                        4,
+                        Some("embroider/owner/text-model@rev:fp32:4:2048:text_embed:v1"),
+                    )]}),
+                ),
+                ("POST", "/v1/embeddings") => {
+                    let body = &request.body;
+                    if body.get("encoding_format").is_some() {
+                        b64_handler.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(80));
+                        return StubReply::json(
+                            422,
+                            json!({"error": {"message": "unsupported field encoding_format"}}),
+                        );
+                    }
+                    json_handler.fetch_add(1, Ordering::SeqCst);
+                    let count = body["input"].as_array().map_or(0, Vec::len);
+                    let data: Vec<Json> = (0..count)
+                        .map(|i| json!({"index": i, "embedding": [0.25, 0.25, 0.25, 0.25]}))
+                        .collect();
+                    StubReply::json(200, json!({"data": data}))
+                }
+                _ => StubReply::json(404, json!({})),
+            }
+        });
+        let settings = Settings {
+            backend: "external".into(),
+            endpoint_url: host.url().into(),
+            model_id: "owner/text-model".into(),
+            embedding_dim: 4,
+            embed_identity: "auto".into(),
+            ..Default::default()
+        };
+        let mut embedder =
+            ExternalEmbedder::open_with_timeout(&settings, Duration::from_secs(5)).expect("open");
+        embedder.batch_size = 1;
+        embedder.concurrency = 4;
+        let texts: Vec<String> = (0..6).map(|i| format!("doc {i}")).collect();
+        let vectors = embedder
+            .post_embed(&texts, "Document")
+            .expect("concurrent post_embed");
+        assert_eq!(vectors.len(), 6);
+        assert_eq!(
+            base64_posts.load(Ordering::SeqCst),
+            1,
+            "base64 must be probed only once across concurrent batches"
+        );
+        assert_eq!(json_posts.load(Ordering::SeqCst), 6);
+    }
+
+    #[test]
+    fn external_vision_falls_back_to_json_array_when_base64_refused() {
+        let base64_posts = Arc::new(AtomicUsize::new(0));
+        let json_posts = Arc::new(AtomicUsize::new(0));
+        let b64_handler = Arc::clone(&base64_posts);
+        let json_handler = Arc::clone(&json_posts);
+        let host = StubServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/v1/models") => {
+                    let mut row = embroider_row(
+                        "owner/vision-model",
+                        "vision",
+                        4,
+                        Some("embroider/owner/vision-model@rev:fp32:4:0:image_embed:v1"),
+                    );
+                    row["text_partner"] = json!("owner/text-model");
+                    row["text_partner_space"] =
+                        json!("embroider/owner/text-model@rev:fp32:4:2048:text_embed:v1");
+                    StubReply::json(200, json!({"data": [row]}))
+                }
+                ("POST", "/v1/images/embeddings") => {
+                    let body = &request.body;
+                    if body.get("encoding_format").is_some() {
+                        b64_handler.fetch_add(1, Ordering::SeqCst);
+                        return StubReply::json(
+                            400,
+                            json!({"error": {"message": "encoding_format base64 not supported"}}),
+                        );
+                    }
+                    json_handler.fetch_add(1, Ordering::SeqCst);
+                    let count = body["image"].as_array().map_or(0, Vec::len);
+                    let data: Vec<Json> = (0..count)
+                        .map(|i| json!({"index": i, "embedding": [0.5, 0.5, 0.5, 0.5]}))
+                        .collect();
+                    StubReply::json(200, json!({"data": data}))
+                }
+                _ => StubReply::json(404, json!({})),
+            }
+        });
+        let settings = Settings {
+            image_backend: "external".into(),
+            image_endpoint_url: host.url().into(),
+            image_model_id: Some("owner/vision-model".into()),
+            model_id: "owner/text-model".into(),
+            embedding_dim: 4,
+            ..Default::default()
+        };
+        let vision =
+            ExternalVision::open_with_timeout(&settings, Duration::from_secs(5)).expect("open");
+        let first = vision.encode_image(b"img-1").expect("fallback encode");
+        assert_eq!(first, vec![0.5f32; 4]);
+        let second = vision
+            .encode_images(&[b"img-2", b"img-3"])
+            .expect("remembered json mode");
+        assert_eq!(second, vec![vec![0.5f32; 4], vec![0.5f32; 4]]);
+        assert_eq!(
+            base64_posts.load(Ordering::SeqCst),
+            1,
+            "vision lane must remember base64 refusal"
+        );
+        assert_eq!(json_posts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn post_embed_queue_avoids_hol_blocking_and_fails_fast() {
+        // Non-HOL: batch 0 stalls until batch 2 finishes, proving worker 1 did
+        // not wait for a chunks(2) wave barrier on batch 0.
+        let b0 = [0usize];
+        let b1 = [1usize];
+        let b2 = [2usize];
+        let b3 = [3usize];
+        let batches: Vec<&[usize]> = vec![&b0, &b1, &b2, &b3];
+        let batch2_done = Arc::new(AtomicBool::new(false));
+        let out = run_batches_parallel(&batches, 4, 2, "test", |part| {
+            let id = part[0];
+            if id == 0 {
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while !batch2_done.load(Ordering::Acquire) {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "batch 0 stalled waiting for batch 2 (HOL wave barrier detected)"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            } else if id == 2 {
+                batch2_done.store(true, Ordering::Release);
+            }
+            Ok(vec![vec![id as f32]])
+        })
+        .expect("non-HOL queue completes");
+        assert_eq!(out, vec![vec![0.0], vec![1.0], vec![2.0], vec![3.0]]);
+
+        // Fail-fast: once batch 0 fails, unstarted queued batches are skipped.
+        let started = Arc::new(AtomicUsize::new(0));
+        let b4 = [4usize];
+        let b5 = [5usize];
+        let many: Vec<&[usize]> = vec![&b0, &b1, &b2, &b3, &b4, &b5];
+        let err = run_batches_parallel(&many, 6, 2, "test", |part| {
+            started.fetch_add(1, Ordering::AcqRel);
+            if part[0] == 0 {
+                return Err(OkfError::new("INTERNAL", "boom"));
+            }
+            std::thread::sleep(Duration::from_millis(40));
+            Ok(vec![vec![part[0] as f32]])
+        })
+        .expect_err("batch 0 error must fail");
+        assert_eq!(err.message, "boom");
+        assert!(
+            started.load(Ordering::Acquire) < many.len(),
+            "fail-fast must stop dequeuing new batches after error (started {})",
+            started.load(Ordering::Acquire)
         );
     }
 }

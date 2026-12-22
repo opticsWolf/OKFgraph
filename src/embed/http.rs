@@ -95,7 +95,8 @@ impl HttpBackend {
         self
     }
 
-    /// Set the HTTP request timeout for all external lanes (default 120 s).
+    /// Set the HTTP request timeout for all external lanes (`1..=3_600_000` ms;
+    /// default 120 s). Nonzero sub-millisecond durations round up to `1 ms`.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self

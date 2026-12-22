@@ -21,6 +21,8 @@ use embroider::{diag, DeviceReq, JinaV5, Precision};
 #[cfg(feature = "vision")]
 use embroider::{GemmaVision, JinaV5Vision};
 use serde_json::{json, Map, Value as Json};
+#[cfg(any(feature = "embed", feature = "vision", feature = "external"))]
+use std::collections::HashMap;
 use std::fmt;
 #[cfg(feature = "embed")]
 use std::path::PathBuf;
@@ -437,6 +439,29 @@ impl Reranker for NativeReranker {
 }
 
 /// Lazy cross-encoder pool. The rerank model only opens on first use.
+#[cfg(any(feature = "embed", feature = "vision", feature = "external"))]
+type LaneErrorKey = (String, String, Option<String>, String);
+
+#[cfg(feature = "external")]
+fn rerank_error_key(settings: &Settings) -> LaneErrorKey {
+    (
+        settings.rerank_backend.clone(),
+        settings.rerank_endpoint_url.clone(),
+        Some(settings.rerank_model_id.clone()),
+        settings.rerank_api_key_env.clone(),
+    )
+}
+
+#[cfg(feature = "external")]
+fn vision_error_key(settings: &Settings) -> LaneErrorKey {
+    (
+        settings.image_backend.clone(),
+        settings.image_endpoint_url.clone(),
+        settings.image_model_id.clone(),
+        settings.image_api_key_env.clone(),
+    )
+}
+
 #[cfg(feature = "external")]
 fn is_permanent_lane_error(err: &OkfError) -> bool {
     matches!(err.code.as_str(), "CONFIG_INVALID" | "IMAGE_PIN_MISMATCH")
@@ -446,7 +471,7 @@ fn is_permanent_lane_error(err: &OkfError) -> bool {
 #[derive(Clone, Default)]
 pub struct RerankerPool {
     inner: Arc<Mutex<Option<Arc<dyn Reranker>>>>,
-    fatal: Arc<Mutex<Option<OkfError>>>,
+    fatal: Arc<Mutex<HashMap<LaneErrorKey, OkfError>>>,
     init: Arc<Mutex<()>>,
 }
 
@@ -493,11 +518,12 @@ impl RerankerPool {
                 {
                     return Ok(Arc::clone(loaded));
                 }
+                let key = rerank_error_key(settings);
                 if let Some(err) = self
                     .fatal
                     .lock()
                     .map_err(|_| OkfError::internal("reranker error lock poisoned", "mutex"))?
-                    .as_ref()
+                    .get(&key)
                 {
                     return Err(err.clone());
                 }
@@ -506,7 +532,7 @@ impl RerankerPool {
                     Err(err) => {
                         if is_permanent_lane_error(&err) {
                             if let Ok(mut fatal) = self.fatal.lock() {
-                                *fatal = Some(err.clone());
+                                fatal.insert(key, err.clone());
                             }
                         }
                         return Err(err);
@@ -828,7 +854,7 @@ impl VisionEncoder for NativeVision {
 #[derive(Clone, Default)]
 pub struct VisionPool {
     inner: Arc<Mutex<Option<Arc<dyn VisionEncoder>>>>,
-    fatal: Arc<Mutex<Option<OkfError>>>,
+    fatal: Arc<Mutex<HashMap<LaneErrorKey, OkfError>>>,
     init: Arc<Mutex<()>>,
 }
 
@@ -882,16 +908,20 @@ impl VisionPool {
             )
             .field("lane", Json::String("image".into()))
             .field("model", Json::String(model))
-            .remedy("call HttpBackend::with_image with a vision host, or ingest with mode=text"));
+            .remedy(
+                "configure an external image endpoint (HttpBackend::with_image), \
+                 enable an image backend, or ingest with mode=text",
+            ));
         }
         if settings.image_backend == "external" {
             #[cfg(feature = "external")]
             {
+                let key = vision_error_key(settings);
                 if let Some(err) = self
                     .fatal
                     .lock()
                     .map_err(|_| OkfError::internal("vision error lock poisoned", "mutex"))?
-                    .as_ref()
+                    .get(&key)
                 {
                     return Err(err.clone());
                 }
@@ -901,7 +931,7 @@ impl VisionPool {
                     Err(err) => {
                         if is_permanent_lane_error(&err) {
                             if let Ok(mut fatal) = self.fatal.lock() {
-                                *fatal = Some(err.clone());
+                                fatal.insert(key, err.clone());
                             }
                         }
                         return Err(err);

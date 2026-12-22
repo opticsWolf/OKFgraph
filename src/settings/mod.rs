@@ -601,8 +601,8 @@ impl Settings {
             );
         }
         if let Some(timeout_ms) = self.http_timeout_ms {
-            if timeout_ms <= 0 {
-                errors.push("embedding.http_timeout_ms must be > 0".into());
+            if !(1..=3_600_000).contains(&timeout_ms) {
+                errors.push("embedding.http_timeout_ms must be between 1 and 3600000".into());
             }
         }
         if let Some(concurrency) = self.http_concurrency {
@@ -1335,6 +1335,7 @@ mod tests {
         for bad in [
             ("http_timeout_ms", Value::from(0)),
             ("http_timeout_ms", Value::from(-5)),
+            ("http_timeout_ms", Value::from(3_600_001)),
             ("http_concurrency", Value::from(0)),
             ("http_concurrency", Value::from(17)),
         ] {
@@ -1349,7 +1350,7 @@ mod tests {
         }
 
         let valid = Settings::from_map(&Map::from_iter([
-            ("http_timeout_ms".to_string(), Value::from(250)),
+            ("http_timeout_ms".to_string(), Value::from(3_600_000)),
             ("http_concurrency".to_string(), Value::from(8)),
         ]))
         .expect("settings");

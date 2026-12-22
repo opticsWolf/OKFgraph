@@ -270,7 +270,7 @@ where
         }
     });
 
-    if let Some(err) = first_err.into_inner().ok().flatten() {
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
         return Err(err);
     }
     let mut out = Vec::with_capacity(total_items);
@@ -5018,5 +5018,94 @@ mod tests {
             "CONFIG_INVALID"
         );
         assert_eq!(perm_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn pools_scope_cached_fatal_errors_by_lane_settings() {
+        // RerankerPool: permanent error on host A must not poison host B.
+        let calls_a = Arc::new(AtomicUsize::new(0));
+        let handler_a = Arc::clone(&calls_a);
+        let host_a = StubServer::start(move |_| {
+            handler_a.fetch_add(1, Ordering::SeqCst);
+            StubReply::raw(401, "unauthorized")
+        });
+        let host_b = StubServer::start(|request| match request.path.as_str() {
+            "/v1/models" => StubReply::json(
+                200,
+                json!({"data": [embroider_row("owner/rerank-model", "rerank", 0, None)]}),
+            ),
+            _ => StubReply::json(404, json!({})),
+        });
+        let settings_a = Settings {
+            rerank_backend: "external".into(),
+            rerank_endpoint_url: host_a.url().into(),
+            rerank_model_id: "owner/rerank-model".into(),
+            ..Default::default()
+        };
+        let settings_b = Settings {
+            rerank_endpoint_url: host_b.url().into(),
+            ..settings_a.clone()
+        };
+        let rerank_pool = crate::embed::RerankerPool::new();
+        assert_eq!(
+            rerank_pool.get(&settings_a).unwrap_err().code,
+            "CONFIG_INVALID"
+        );
+        assert_eq!(
+            rerank_pool.get(&settings_a).unwrap_err().code,
+            "CONFIG_INVALID"
+        );
+        assert_eq!(calls_a.load(Ordering::SeqCst), 1);
+        rerank_pool
+            .get(&settings_b)
+            .expect("different endpoint must not hit host A cached fatal error");
+
+        // VisionPool: permanent error on host A must not poison host B.
+        let vcalls_a = Arc::new(AtomicUsize::new(0));
+        let vhandler_a = Arc::clone(&vcalls_a);
+        let vhost_a = StubServer::start(move |_| {
+            vhandler_a.fetch_add(1, Ordering::SeqCst);
+            StubReply::raw(401, "unauthorized")
+        });
+        let vhost_b = StubServer::start(|request| match request.path.as_str() {
+            "/v1/models" => {
+                let mut row = embroider_row(
+                    "owner/vision-model",
+                    "vision",
+                    4,
+                    Some("embroider/owner/vision-model@rev:fp32:4:0:image_embed:v1"),
+                );
+                row["text_partner"] = json!("owner/text-model");
+                row["text_partner_space"] =
+                    json!("embroider/owner/text-model@rev:fp32:4:2048:text_embed:v1");
+                StubReply::json(200, json!({"data": [row]}))
+            }
+            _ => StubReply::json(404, json!({})),
+        });
+        let vsettings_a = Settings {
+            image_backend: "external".into(),
+            image_endpoint_url: vhost_a.url().into(),
+            image_model_id: Some("owner/vision-model".into()),
+            model_id: "owner/text-model".into(),
+            embedding_dim: 4,
+            ..Default::default()
+        };
+        let vsettings_b = Settings {
+            image_endpoint_url: vhost_b.url().into(),
+            ..vsettings_a.clone()
+        };
+        let vision_pool = crate::embed::VisionPool::new();
+        assert_eq!(
+            vision_pool.get(&vsettings_a).unwrap_err().code,
+            "CONFIG_INVALID"
+        );
+        assert_eq!(
+            vision_pool.get(&vsettings_a).unwrap_err().code,
+            "CONFIG_INVALID"
+        );
+        assert_eq!(vcalls_a.load(Ordering::SeqCst), 1);
+        vision_pool
+            .get(&vsettings_b)
+            .expect("different vision endpoint must not hit host A cached fatal error");
     }
 }

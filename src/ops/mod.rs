@@ -10147,6 +10147,187 @@ mod tests {
         assert_eq!(err.remedy.as_deref(), Some("start the vision host"));
     }
 
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn reembed_vision_falls_back_per_row_and_attributes_failing_asset() {
+        #[derive(Debug)]
+        struct FallbackVision {
+            bad_bytes: Vec<u8>,
+            batch_calls: Arc<AtomicUsize>,
+        }
+
+        impl crate::embed::VisionEncoder for FallbackVision {
+            fn encode_image(&self, data: &[u8]) -> Result<Vec<f32>> {
+                if data == self.bad_bytes.as_slice() {
+                    Err(OkfError::new("INTERNAL", "corrupt image payload"))
+                } else {
+                    Ok(stub_vision_vector(data))
+                }
+            }
+            fn encode_images(&self, _items: &[&[u8]]) -> Result<Vec<Vec<f32>>> {
+                self.batch_calls.fetch_add(1, Ordering::AcqRel);
+                Err(OkfError::new("INTERNAL", "batch failed on bad row"))
+            }
+            fn model_id(&self) -> &str {
+                VISION_MODEL
+            }
+            fn dim(&self) -> usize {
+                REEMBED_DIM as usize
+            }
+            fn used_cuda(&self) -> bool {
+                false
+            }
+            fn precision(&self) -> &str {
+                "fp32"
+            }
+            fn space(&self) -> Option<String> {
+                Some("vision-space-new".into())
+            }
+            fn text_partner(&self) -> Option<&str> {
+                Some("test/text-new")
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = reembed_vision_router(dir.path(), 32, "omni");
+        let good_bytes = [1u8, 2, 3];
+        let bad_bytes = [9u8, 9, 9];
+        add_image_full(
+            &router,
+            "img-1",
+            "vision-onnx",
+            "good",
+            "",
+            "hash-old",
+            9.0,
+            &good_bytes,
+        );
+        add_image_full(
+            &router,
+            "img-2",
+            "vision-onnx",
+            "bad",
+            "",
+            "hash-old",
+            9.0,
+            &bad_bytes,
+        );
+        pin_image(
+            &router,
+            "test/vision-old",
+            16,
+            "test/text-old",
+            "vision-space-old",
+        );
+        let batch_calls = Arc::new(AtomicUsize::new(0));
+        router.pools.vision.preload(Arc::new(FallbackVision {
+            bad_bytes: bad_bytes.to_vec(),
+            batch_calls: Arc::clone(&batch_calls),
+        }));
+
+        let err = router
+            .call("reembed", &reembed_params(false))
+            .expect_err("corrupt row must fail with attribution");
+        assert_eq!(batch_calls.load(Ordering::Acquire), 1);
+        assert_eq!(err.code, "INTERNAL");
+        assert_eq!(err.op.as_deref(), Some("reembed"));
+        assert_eq!(
+            err.fields.get("asset_id"),
+            Some(&Json::String("img-2".into()))
+        );
+        assert!(err.message.contains("asset 'img-2'"), "{}", err.message);
+
+        // Healthy row img-1 was written before img-2 failed.
+        let expected_hash = crate::image_ingest::vision_hash(VISION_MODEL, "fp32", &good_bytes);
+        let rows = router
+            .store()
+            .query(
+                "MATCH (i:ImageAsset) WHERE i.id = 'img-1' RETURN i.content_hash AS content_hash",
+                vec![],
+            )
+            .expect("query img-1");
+        assert_eq!(rows[0]["content_hash"], Json::String(expected_hash));
+    }
+
+    #[cfg(any(feature = "vision", feature = "external"))]
+    #[test]
+    fn reembed_vision_rejects_mismatched_batch_vector_count() {
+        #[derive(Debug)]
+        struct ShortBatchVision {
+            single_calls: Arc<AtomicUsize>,
+        }
+
+        impl crate::embed::VisionEncoder for ShortBatchVision {
+            fn encode_image(&self, data: &[u8]) -> Result<Vec<f32>> {
+                self.single_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(stub_vision_vector(data))
+            }
+            fn encode_images(&self, items: &[&[u8]]) -> Result<Vec<Vec<f32>>> {
+                Ok(vec![stub_vision_vector(items[0])])
+            }
+            fn model_id(&self) -> &str {
+                VISION_MODEL
+            }
+            fn dim(&self) -> usize {
+                REEMBED_DIM as usize
+            }
+            fn used_cuda(&self) -> bool {
+                false
+            }
+            fn precision(&self) -> &str {
+                "fp32"
+            }
+            fn space(&self) -> Option<String> {
+                Some("vision-space-new".into())
+            }
+            fn text_partner(&self) -> Option<&str> {
+                Some("test/text-new")
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = reembed_vision_router(dir.path(), 32, "omni");
+        for (id, data) in [("img-1", [1u8, 2, 3]), ("img-2", [4u8, 5, 6])] {
+            add_image_full(
+                &router,
+                id,
+                "vision-onnx",
+                "stale",
+                "",
+                "hash-old",
+                9.0,
+                &data,
+            );
+        }
+        pin_image(
+            &router,
+            "test/vision-old",
+            16,
+            "test/text-old",
+            "vision-space-old",
+        );
+        let single_calls = Arc::new(AtomicUsize::new(0));
+        router.pools.vision.preload(Arc::new(ShortBatchVision {
+            single_calls: Arc::clone(&single_calls),
+        }));
+
+        let err = router
+            .call("reembed", &reembed_params(false))
+            .expect_err("short batch must fail");
+        assert_eq!(err.code, "INTERNAL");
+        assert_eq!(err.op.as_deref(), Some("reembed"));
+        assert!(
+            err.message.contains("returned 1 embeddings for 2 images"),
+            "{}",
+            err.message
+        );
+        assert_eq!(
+            single_calls.load(Ordering::Acquire),
+            0,
+            "mismatched batch count must not fall back per row"
+        );
+    }
+
     /// A graph whose vision lane is an external host, for `images=reembed`. No
     /// host is preloaded and the configured address is unreachable, so anything
     /// that opened the lane would fail instead of quietly passing.

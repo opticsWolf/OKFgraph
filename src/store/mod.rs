@@ -2857,12 +2857,16 @@ impl Store {
         // explicit image_model_id the configured model is unknown until the
         // lane opens. Reporting a guessed default here would mark a stored
         // host pin as a mismatch before anything asked the host.
-        let configured_image_model = match &self.settings.image_model_id {
-            Some(model) => Some(model.clone()),
-            None if matches!(self.settings.image_backend.as_str(), "external" | "none") => None,
-            None => Some(crate::embed::default_image_model_id(
-                &self.settings.model_id,
-            )),
+        let configured_image_model = if self.settings.image_backend == "none" {
+            None
+        } else {
+            match &self.settings.image_model_id {
+                Some(model) => Some(model.clone()),
+                None if self.settings.image_backend == "external" => None,
+                None => Some(crate::embed::default_image_model_id(
+                    &self.settings.model_id,
+                )),
+            }
         };
         let pinned_image_model = self.meta_text("embedding_image_model")?;
         let pinned_image_precision = match self.meta_int("embedding_image_precision")? {
@@ -2956,14 +2960,16 @@ impl Store {
                     "none" => "disabled",
                     _ => "in-process",
                 },
-                "model_id": match &self.settings.image_model_id {
-                    Some(model) => Some(model.clone()),
-                    None if matches!(self.settings.image_backend.as_str(), "external" | "none") => {
-                        None
+                "model_id": if self.settings.image_backend == "none" {
+                    None
+                } else {
+                    match &self.settings.image_model_id {
+                        Some(model) => Some(model.clone()),
+                        None if self.settings.image_backend == "external" => None,
+                        None => Some(crate::embed::default_image_model_id(
+                            &self.settings.model_id,
+                        )),
                     }
-                    None => Some(crate::embed::default_image_model_id(
-                        &self.settings.model_id,
-                    )),
                 },
                 "pinned_space": null,
                 "precision": null,
@@ -2984,7 +2990,7 @@ impl Store {
                     _ => "in-process".into(),
                 },
                 "family": if self.settings.rerank_family.is_empty() { None } else { Some(self.settings.rerank_family.clone()) },
-                "precision": if self.settings.rerank_precision == "auto" { None } else { Some(self.settings.rerank_precision.clone()) }
+                "precision": if self.settings.rerank_backend == "none" || self.settings.rerank_precision == "auto" { None } else { Some(self.settings.rerank_precision.clone()) }
             }
         }))
     }
@@ -3945,6 +3951,46 @@ mod tests {
 
         let info = store.pin_info().expect("pin info");
         assert_eq!(info["image"]["backend"], "none");
+        assert_eq!(info["image"]["configured_model"], Json::Null);
+        assert_eq!(info["image_mismatch"], Json::Array(Vec::new()));
+        assert_eq!(info["mismatch"], Json::Array(Vec::new()));
+    }
+
+    #[test]
+    fn none_backends_suppress_explicit_image_model_and_rerank_precision() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("none-explicit.db");
+        Store::init(&path, 3).expect("init");
+        let settings = Settings::default()
+            .with("db_path", Json::String(path.to_string_lossy().into_owned()))
+            .and_then(|s| s.with("image_backend", Json::String("none".into())))
+            .and_then(|s| {
+                s.with(
+                    "image_model_id",
+                    Json::String("test/explicit-vision".into()),
+                )
+            })
+            .and_then(|s| s.with("rerank_backend", Json::String("none".into())))
+            .and_then(|s| s.with("rerank_precision", Json::String("fp32".into())))
+            .expect("settings");
+        let store = Store::open_writable(&settings).expect("open");
+        store
+            .write(
+                "CREATE (:ImageAsset {id: 'imgv', embed_route: 'vision-onnx', \
+                 content_hash: 'hash-v'})",
+                vec![],
+            )
+            .expect("vision row");
+        store
+            .set_meta_text("embedding_image_model", "test/vision-pinned")
+            .expect("model pin");
+
+        let lanes = store.lanes().expect("lanes");
+        assert_eq!(lanes["image"]["model_id"], Json::Null);
+        assert_eq!(lanes["rerank"]["model_id"], Json::Null);
+        assert_eq!(lanes["rerank"]["precision"], Json::Null);
+
+        let info = store.pin_info().expect("pin info");
         assert_eq!(info["image"]["configured_model"], Json::Null);
         assert_eq!(info["image_mismatch"], Json::Array(Vec::new()));
         assert_eq!(info["mismatch"], Json::Array(Vec::new()));

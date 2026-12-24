@@ -146,6 +146,9 @@ struct SearchRequest {
     hub_weight: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rank: Option<String>,
+    /// `hybrid` (default), `vector` or `keyword`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retrieval: Option<String>,
     #[serde(rename = "where", default, skip_serializing_if = "Option::is_none")]
     where_: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

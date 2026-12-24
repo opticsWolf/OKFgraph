@@ -216,7 +216,7 @@ result!(/// `export_bundle`.
 result!(/// `import_file`.
     ImportFileResult { concept_id: String } []);
 result!(/// `import_files` and `import_bundle`.
-    ImportResult { concept_ids: Vec<String> } []);
+    ImportResult { concept_ids: Vec<String> } [failed: Vec<Value>]);
 result!(/// `reembed` (also a job, OKF-5): what was, or would be, re-embedded.
     ReembedResult { } [dry_run: bool, concepts: u64, chunks: u64, model_id: String, precision: String, images: Value]);
 
@@ -267,7 +267,7 @@ ops! {
         r#where: Map<String, Value>, hub_rerank: bool, hub_weight: f64, expand: bool,
         query_vector: Vec<f64>, concept_type: String, tags: Vec<String>, parent_id: String,
         include_chunks: bool, max_chunks_per_doc: u32, context_hops: u32, since: String,
-        until: String, exclude_tags: Vec<String>, link_kinds: Vec<String>,
+        until: String, exclude_tags: Vec<String>, link_kinds: Vec<String>, retrieval: String,
     ]
     /// `read`: a concept's body, chunks, context or markdown (`include`).
     "read" => ReadParams -> Value { concept_id: String } [include: String, max_tokens: u32]

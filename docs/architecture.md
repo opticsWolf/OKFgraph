@@ -844,6 +844,20 @@ def search_hybrid(
     """Hybrid search: RRF fusion of vector + FTS with optional graph filters."""
 ```
 
+### One signal (`--retrieval` / `retrieval=`)
+
+| Value | Behaviour |
+|---|---|
+| `hybrid` (default) | Vector and full-text candidates, fused with RRF |
+| `vector` | Vector candidates only |
+| `keyword` | Full-text candidates only; the embedder is never called |
+
+Concepts and chunks honour it, with filters, `near_id`, `offset`, `recency`,
+`dedupe`, `rank=hub|cross`, `rerank`, `hub_rerank` and `expand`. The score is
+the RRF score of the one list. `rank=ppr` refuses it (it ranks the link
+graph). Image search is vector-only, so it refuses `keyword`, as do
+`query_vector` and `efs`.
+
 ### Rank modes (`--rank` / `rank=`)
 
 | Mode | Behaviour |

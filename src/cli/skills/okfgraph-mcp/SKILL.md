@@ -48,6 +48,7 @@ tools (8 read/ingest + 3 write).
 | Open-ended question over stored knowledge | `search` |
 | Cold / deterministic topic search (no model load) | `search` rank="ppr" |
 | Exact passage inside long documents | `search` target="chunks" |
+| Exact words only, or no model available | `search` retrieval="keyword" ("vector" = meaning only) |
 | Answer + supporting graph neighborhood | `search` target="chunks", expand=true |
 | Importance-ranked chunk hits | `search` target="chunks", hub_rerank=true |
 | Search one neighbourhood (e.g. the notes around a design doc) | `search` near_id=ID, hops=1–3 (default 2) |
@@ -61,7 +62,7 @@ tools (8 read/ingest + 3 write).
 | Full text / chunks / rebuilt doc of one concept | `read` include="body"\|"chunks"\|"document" |
 | Same, capped to a token budget (PPR-ranked neighbours) | `read` max_tokens=N |
 | Links + ancestry + siblings | `read` include="context" |
-| Follow CONTAINS / LINKS_TO | `traverse` start_id, relationship, depth 1–3 |
+| Follow links | `traverse` start_id, relationship="LINKS_TO", depth 1–3 (the default is CONTAINS: what a directory holds) |
 | How two concepts connect | `traverse` start_id, target |
 | Browse a directory | `traverse` (empty start_id = root) |
 | Store markdown / PDF / reasoning / bibliography / an image | `ingest` kind="md"\|"pdf"\|"thoughts"\|"bib"\|"image" (okfgraph-ingest skill) |
@@ -100,7 +101,8 @@ tools (8 read/ingest + 3 write).
   `query`/`limit`; `rank` is concepts-only. `hub_rerank` wins over
   `expand`. `rerank` is for chunks (plain or `hub_rerank`); concepts use
   rank="cross"; neither combines with `recency`. `efs` is not for
-  rank="ppr", images, `expand` or `near_id`. `dedupe` is for chunks
+  rank="ppr", images, `expand`, `near_id` or retrieval="keyword".
+  `retrieval` is not for rank="ppr"; images take only "vector". `dedupe` is for chunks
   (plain or `hub_rerank`) only.
 
 ## Conventions

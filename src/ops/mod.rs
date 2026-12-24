@@ -774,6 +774,7 @@ impl Router {
         let last = batches.len() - 1;
         let mut concept_ids = Vec::new();
         let mut images = Map::new();
+        let mut failed = Vec::new();
         let mut done = 0usize;
         let mut stopped = false;
         progress(0);
@@ -804,6 +805,9 @@ impl Router {
             if let Some(Json::Object(counts)) = report.get("images") {
                 images.extend(counts.clone());
             }
+            if let Some(Json::Array(files)) = report.get("failed") {
+                failed.extend(files.iter().cloned());
+            }
             done += part.len();
             progress(done);
         }
@@ -817,6 +821,9 @@ impl Router {
             "concept_ids": concept_ids,
             "images": images,
         });
+        if !failed.is_empty() {
+            report["failed"] = Json::Array(failed);
+        }
         if stopped {
             if let Some(object) = report.as_object_mut() {
                 object.insert("cancelled".into(), Json::Bool(true));
@@ -2669,6 +2676,15 @@ impl Router {
             rebuild,
         )
         .map_err(|err| err.op("import_file"))?;
+        // The one file failed: an error, not an empty `concept_id`.
+        if let Some(reason) = report.pointer("/failed/0/error").and_then(Json::as_str) {
+            let shown = crate::util::python_path_str(&path);
+            return Err(
+                OkfError::new("BAD_VALUE", format!("could not import {shown}: {reason}"))
+                    .op("import_file")
+                    .field("file_path", Json::String(shown)),
+            );
+        }
         if reattach {
             crate::detach::clear_detached(&self.store)?;
         }
@@ -4415,7 +4431,8 @@ impl Router {
     }
 
     fn find_path(&self, start: &str, target: &str, max_len: i64) -> Result<Json> {
-        const RELS: &[&str] = &["CONTAINS", "LINKS_TO", "PART_OF", "INCLUDES_ASSET"];
+        // A path names no relationship: it takes any edge to these labels.
+        const LABELS: &[&str] = &["Concept", "Chunk", "ImageAsset"];
         let max_len = max_len.clamp(1, 10) as usize;
         let mut frontier: Vec<Vec<String>> = vec![vec![start.to_string()]];
         let mut visited = std::collections::BTreeSet::from([start.to_string()]);
@@ -4423,8 +4440,8 @@ impl Router {
             let mut next_frontier: Vec<Vec<String>> = Vec::new();
             for path in &frontier {
                 let current = path.last().expect("non-empty path");
-                for rel in RELS {
-                    let rows = self.store.traverse(current, rel, "BOTH", 1, None, None)?;
+                for label in LABELS {
+                    let rows = self.store.neighbours(current, label)?;
                     let mut ids = rows
                         .iter()
                         .filter_map(|row| row.get("id").and_then(Json::as_str).map(str::to_string))
@@ -4597,7 +4614,12 @@ impl Router {
                 return Err(unknown_concept("search", "near_id", id));
             }
         }
-        let query_vector = self.query_vector(&params.query, params.query_vector.clone())?;
+        // A keyword search has no vector, so it never touches the embedder.
+        let query_vector = if params.retrieval == "keyword" {
+            Vec::new()
+        } else {
+            self.query_vector(&params.query, params.query_vector.clone())?
+        };
         match params.target.as_str() {
             "concepts" => self.search_concepts(&params, &query_vector),
             "chunks" => {
@@ -4750,25 +4772,18 @@ impl Router {
         };
         let (combined, full) = if let Some(within) = within {
             (
-                self.rrf_within(
-                    "Concept",
-                    "concept_fts",
-                    query_vector,
-                    &params.query,
-                    &within,
-                )?,
+                self.rrf_within("Concept", "concept_fts", query_vector, params, &within)?,
                 false,
             )
         } else {
             let k = search::fetch_k(want.max(search::PAGE_WINDOW), filtered);
-            let (vec, fts) = self.store.hybrid_hits(
+            let (vec, fts) = self.signal_hits(
                 "Concept",
                 "concept_embedding",
                 "concept_fts",
                 query_vector,
-                &params.query,
+                params,
                 k,
-                params.efs,
             )?;
             let combined = search::rrf_fuse(&vec, &fts);
             let full = vec.len() as i64 >= k || fts.len() as i64 >= k;
@@ -4789,14 +4804,13 @@ impl Router {
                 want.max(search::PAGE_WINDOW),
                 full,
             ) {
-                let (vec, fts) = self.store.hybrid_hits(
+                let (vec, fts) = self.signal_hits(
                     "Concept",
                     "concept_embedding",
                     "concept_fts",
                     query_vector,
-                    &params.query,
+                    params,
                     deeper,
-                    params.efs,
                 )?;
                 let combined = search::rrf_fuse(&vec, &fts);
                 rows = self.concept_rows(
@@ -5031,17 +5045,18 @@ impl Router {
             .transpose()?;
         let filtered = params.filtered();
         let mut rows = if let Some(within) = within.as_deref() {
-            let combined =
-                self.rrf_within("Chunk", "chunk_fts", query_vector, &params.query, within)?;
+            let combined = self.rrf_within("Chunk", "chunk_fts", query_vector, params, within)?;
             self.chunk_rows(&combined, params, want)?
         } else {
             let k = search::fetch_k(want, filtered);
-            let vec =
-                self.store
-                    .vector_hits("Chunk", "chunk_embedding", query_vector, k, params.efs)?;
-            let fts = self
-                .store
-                .fts_hits("Chunk", "chunk_fts", &params.query, k)?;
+            let (vec, fts) = self.signal_hits(
+                "Chunk",
+                "chunk_embedding",
+                "chunk_fts",
+                query_vector,
+                params,
+                k,
+            )?;
             let combined = search::rrf_fuse(&vec, &fts);
             let mut rows = self.chunk_rows(&combined, params, want)?;
             if filtered {
@@ -5051,16 +5066,14 @@ impl Router {
                     want,
                     vec.len() as i64 >= k || fts.len() as i64 >= k,
                 ) {
-                    let vec = self.store.vector_hits(
+                    let (vec, fts) = self.signal_hits(
                         "Chunk",
                         "chunk_embedding",
+                        "chunk_fts",
                         query_vector,
+                        params,
                         deeper,
-                        params.efs,
                     )?;
-                    let fts = self
-                        .store
-                        .fts_hits("Chunk", "chunk_fts", &params.query, deeper)?;
                     rows = self.chunk_rows(&search::rrf_fuse(&vec, &fts), params, want)?;
                 }
             }
@@ -5413,12 +5426,45 @@ impl Router {
         Ok(())
     }
 
+    /// Ranked `(vector, full-text)` candidates for the signals `retrieval`
+    /// asks for; the other list is empty, so fusion ranks on one signal.
+    fn signal_hits(
+        &self,
+        table: &str,
+        vector_index: &str,
+        fts_index: &str,
+        query_vector: &[f32],
+        params: &SearchParams,
+        k: i64,
+    ) -> Result<(Vec<crate::store::RankedHit>, Vec<crate::store::RankedHit>)> {
+        let store = &self.store;
+        Ok(match params.retrieval.as_str() {
+            "vector" => (
+                store.vector_hits(table, vector_index, query_vector, k, params.efs)?,
+                Vec::new(),
+            ),
+            "keyword" => (
+                Vec::new(),
+                store.fts_hits(table, fts_index, &params.query, k)?,
+            ),
+            _ => store.hybrid_hits(
+                table,
+                vector_index,
+                fts_index,
+                query_vector,
+                &params.query,
+                k,
+                params.efs,
+            )?,
+        })
+    }
+
     fn rrf_within(
         &self,
         table: &str,
         fts_index: &str,
         query_vector: &[f32],
-        query: &str,
+        params: &SearchParams,
         within: &[String],
     ) -> Result<Vec<(String, f64)>> {
         // Score the small neighbourhood exactly instead of post-filtering the
@@ -5438,7 +5484,12 @@ impl Router {
              RETURN n.id AS id, n.embedding AS embedding"
         };
         let mut vec_scores = Vec::new();
-        for row in self.store.query(sql, vec![ids_param.clone()])? {
+        let stored_rows = if params.retrieval == "keyword" {
+            Vec::new()
+        } else {
+            self.store.query(sql, vec![ids_param.clone()])?
+        };
+        for row in stored_rows {
             let Some(id) = row.get("id").and_then(Json::as_str).map(str::to_string) else {
                 continue;
             };
@@ -5457,9 +5508,12 @@ impl Router {
         } else {
             members.extend(within.iter().cloned());
         }
+        if params.retrieval == "vector" {
+            return Ok(search::rrf_fuse(&vec_scores, &[]));
+        }
         let fts = self
             .store
-            .fts_hits(table, fts_index, query, search::FETCH_CAP)?;
+            .fts_hits(table, fts_index, &params.query, search::FETCH_CAP)?;
         let fts: Vec<(String, f64)> = fts
             .into_iter()
             .filter(|(id, _)| members.contains(id))
@@ -5656,6 +5710,7 @@ struct SearchParams {
     hub_rerank: bool,
     hub_weight: f64,
     rank: String,
+    retrieval: String,
     where_map: BTreeMap<String, String>,
     since: Option<String>,
     until: Option<String>,
@@ -5691,6 +5746,32 @@ impl SearchParams {
                 format!("rank must be one of 'none', 'hub', 'ppr', 'cross', got '{rank}'"),
                 vec![("rank", Json::String(rank))],
             ));
+        }
+        let retrieval = opt_str(params, "retrieval")?.unwrap_or_else(|| "hybrid".into());
+        if !["hybrid", "vector", "keyword"].contains(&retrieval.as_str()) {
+            return Err(bad_value(
+                format!(
+                    "retrieval must be one of 'hybrid', 'vector', 'keyword', got '{retrieval}'"
+                ),
+                vec![("retrieval", Json::String(retrieval))],
+            ));
+        }
+        if retrieval == "keyword" {
+            let refused = if target == "images" {
+                Some("images have no full-text index: drop retrieval, or use retrieval='vector'")
+            } else if params.get("query_vector").is_some_and(|v| !v.is_null()) {
+                Some("retrieval='keyword' uses no vector: drop query_vector, or use retrieval='vector' or 'hybrid'")
+            } else if params.get("efs").is_some_and(|v| !v.is_null()) {
+                Some("efs tunes the vector index, which retrieval='keyword' does not use: drop efs")
+            } else {
+                None
+            };
+            if let Some(message) = refused {
+                return Err(bad_value(
+                    message,
+                    vec![("retrieval", Json::String(retrieval))],
+                ));
+            }
         }
         let limit = required_int(params, "limit", 10, |v| v < 1, "limit must be >= 1, got")?;
         let offset = required_int(params, "offset", 0, |v| v < 0, "offset must be >= 0, got")?;
@@ -5851,9 +5932,11 @@ impl SearchParams {
                 "chunks:plain" => {
                     FILTER_PARAMS.contains(name)
                         || PAGED_PARAMS.contains(name)
-                        || ["max_chunks_per_doc", "rerank", "efs", "dedupe"].contains(name)
+                        || ["max_chunks_per_doc", "retrieval", "rerank", "efs", "dedupe"]
+                            .contains(name)
                 }
-                "images" => false,
+                // Image search is vector-only already.
+                "images" => *name == "retrieval",
                 "concepts:ppr" => {
                     FILTER_PARAMS.contains(name)
                         || PAGED_PARAMS.contains(name)
@@ -5862,18 +5945,25 @@ impl SearchParams {
                 "concepts:hub" => {
                     FILTER_PARAMS.contains(name)
                         || PAGED_PARAMS.contains(name)
-                        || ["include_chunks", "rank", "hub_weight", "link_kinds", "efs"]
-                            .contains(name)
+                        || [
+                            "include_chunks",
+                            "rank",
+                            "retrieval",
+                            "hub_weight",
+                            "link_kinds",
+                            "efs",
+                        ]
+                        .contains(name)
                 }
                 "concepts:cross" => {
                     FILTER_PARAMS.contains(name)
                         || PAGED_PARAMS.contains(name)
-                        || ["include_chunks", "rank", "efs"].contains(name)
+                        || ["include_chunks", "rank", "retrieval", "efs"].contains(name)
                 }
                 _ => {
                     FILTER_PARAMS.contains(name)
                         || PAGED_PARAMS.contains(name)
-                        || ["include_chunks", "rank", "efs"].contains(name)
+                        || ["include_chunks", "rank", "retrieval", "efs"].contains(name)
                 }
             };
             if !honoured {
@@ -5959,6 +6049,7 @@ impl SearchParams {
             hub_rerank,
             hub_weight,
             rank,
+            retrieval,
             where_map,
             since: parse_search_bound_param(params, "since")?,
             until: parse_search_bound_param(params, "until")?,
@@ -6046,6 +6137,7 @@ const PASSED_ORDER: &[&str] = &[
     "hub_rerank",
     "hub_weight",
     "rank",
+    "retrieval",
     "where",
     "since",
     "until",
@@ -6072,6 +6164,7 @@ const FILTER_PARAMS: &[&str] = &[
 ];
 const PAGED_PARAMS: &[&str] = &["hops", "offset", "recency", "recency_weight"];
 const HUB_PARAMS: &[&str] = &[
+    "retrieval",
     "hub_rerank",
     "hub_weight",
     "expand",
@@ -6080,7 +6173,7 @@ const HUB_PARAMS: &[&str] = &[
     "efs",
     "dedupe",
 ];
-const EXPAND_PARAMS: &[&str] = &["expand", "context_hops"];
+const EXPAND_PARAMS: &[&str] = &["retrieval", "expand", "context_hops"];
 
 fn parse_search_bound_param(params: &Map<String, Json>, name: &str) -> Result<Option<String>> {
     let Some(value) = params.get(name) else {
@@ -6301,6 +6394,7 @@ fn passed(params: &Map<String, Json>, name: &str) -> bool {
         "offset" => Json::from(0),
         "hub_weight" | "recency_weight" => Json::from(0.3),
         "rank" => Json::String("none".into()),
+        "retrieval" => Json::String("hybrid".into()),
         _ => Json::Null,
     };
     params.get(name).is_some_and(|value| *value != default)
@@ -10614,5 +10708,391 @@ mod tests {
             ],
             "the recorded contract fixture pins this result shape"
         );
+    }
+
+    fn call_json(router: &Router, op: &str, params: Json) -> Result<Json> {
+        let map = params.as_object().cloned().expect("an object");
+        router.call(op, &map)
+    }
+
+    fn row_ids(rows: &Json) -> Vec<String> {
+        let mut ids: Vec<String> = rows
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| row["id"].as_str().expect("id").to_string())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// One node of every label and one edge of every relationship the walk
+    /// names, all around concept `a`.
+    fn walk_router(dir: &Path) -> Router {
+        let router = image_search_router(dir);
+        for cypher in [
+            "CREATE (:Directory {id: 'top'})",
+            "CREATE (:Directory {id: 'top/sub'})",
+            "CREATE (:Concept {id: 'a', type: 'note', title: 'A'})",
+            "CREATE (:Concept {id: 'b', type: 'note', title: 'B'})",
+            "CREATE (:Concept {id: 'c', type: 'note', title: 'C'})",
+            "CREATE (:Concept {id: 'd', type: 'note', title: 'D'})",
+            "CREATE (:Chunk {id: 'a#0', parent_doc_id: 'a'})",
+            "CREATE (:ImageAsset {id: 'img'})",
+            "MATCH (p:Directory {id: 'top'}), (s:Directory {id: 'top/sub'}) \
+             CREATE (p)-[:CONTAINS]->(s)",
+            "MATCH (p:Directory {id: 'top'}), (c:Concept {id: 'a'}) CREATE (p)-[:CONTAINS]->(c)",
+            "MATCH (p:Directory {id: 'top/sub'}), (c:Concept {id: 'd'}) \
+             CREATE (p)-[:CONTAINS]->(c)",
+            "MATCH (a:Concept {id: 'a'}), (b:Concept {id: 'b'}) \
+             CREATE (a)-[:LINKS_TO {kind: 'mention'}]->(b)",
+            "MATCH (b:Concept {id: 'b'}), (c:Concept {id: 'c'}) \
+             CREATE (b)-[:LINKS_TO {kind: 'related'}]->(c)",
+            "MATCH (a:Concept {id: 'a'}), (k:Chunk {id: 'a#0'}) CREATE (a)-[:PART_OF]->(k)",
+            "MATCH (c:Concept {id: 'a'}), (i:ImageAsset {id: 'img'}) \
+             CREATE (c)-[:INCLUDES_ASSET]->(i)",
+            "MATCH (c:Concept {id: 'd'}), (i:ImageAsset {id: 'img'}) \
+             CREATE (c)-[:INCLUDES_ASSET]->(i)",
+        ] {
+            router.store.write(cypher, vec![]).expect(cypher);
+        }
+        router
+    }
+
+    /// `relationship` picks the edges a walk follows, for every direction and
+    /// depth, with and without `link_kinds`.
+    #[test]
+    fn traverse_follows_only_the_named_relationship() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = walk_router(dir.path());
+        let walk = |params: Json| row_ids(&call_json(&router, "traverse", params).expect("walk"));
+        let none: [&str; 0] = [];
+
+        // The default is CONTAINS: a concept contains nothing.
+        assert_eq!(walk(serde_json::json!({"start_id": "a"})), none);
+        assert_eq!(
+            walk(serde_json::json!({"start_id": "a", "direction": "BOTH"})),
+            none
+        );
+        assert_eq!(walk(serde_json::json!({"start_id": "top"})), ["a"]);
+        assert_eq!(
+            walk(serde_json::json!({"start_id": "top", "depth": 2})),
+            ["a", "d"]
+        );
+
+        let links = |start: &str, direction: &str, depth: i64| {
+            walk(serde_json::json!({
+                "start_id": start, "relationship": "LINKS_TO",
+                "direction": direction, "depth": depth,
+            }))
+        };
+        assert_eq!(links("a", "OUTGOING", 1), ["b"]);
+        assert_eq!(links("a", "OUTGOING", 2), ["b", "c"]);
+        assert_eq!(links("c", "INCOMING", 1), ["b"]);
+        assert_eq!(links("c", "INCOMING", 2), ["a", "b"]);
+        assert_eq!(links("b", "BOTH", 1), ["a", "c"]);
+        assert_eq!(links("d", "BOTH", 2), none);
+
+        assert_eq!(
+            walk(serde_json::json!({"start_id": "a", "relationship": "PART_OF"})),
+            ["a#0"]
+        );
+        assert_eq!(
+            walk(serde_json::json!({"start_id": "a", "relationship": "INCLUDES_ASSET"})),
+            ["img"]
+        );
+        assert_eq!(
+            walk(serde_json::json!({
+                "start_id": "a", "relationship": "LINKS_TO", "depth": 2,
+                "link_kinds": ["mention"],
+            })),
+            ["b"]
+        );
+        let kinds = |start: &str, direction: &str, kinds: &[&str]| {
+            walk(serde_json::json!({
+                "start_id": start, "relationship": "LINKS_TO", "direction": direction,
+                "depth": 2, "link_kinds": kinds,
+            }))
+        };
+        assert_eq!(kinds("a", "OUTGOING", &["mention", "related"]), ["b", "c"]);
+        assert_eq!(kinds("c", "INCOMING", &["mention", "related"]), ["a", "b"]);
+        assert_eq!(kinds("c", "INCOMING", &["mention"]), none);
+        // As without `link_kinds`, a walk may come back to where it began.
+        assert_eq!(kinds("a", "BOTH", &["mention"]), ["a", "b"]);
+        assert_eq!(links("a", "BOTH", 2), ["a", "b", "c"]);
+    }
+
+    /// The name is written into the query text, so the store refuses any other.
+    #[test]
+    fn traverse_refuses_an_unknown_relationship() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = walk_router(dir.path());
+        for name in [
+            "",
+            "links_to",
+            "LINKS_TO|CONTAINS",
+            "CONTAINS*1..5]->() RETURN 1 //",
+        ] {
+            let err = router
+                .store
+                .traverse("a", name, "OUTGOING", 1, None, None)
+                .expect_err("refused");
+            assert_eq!(err.code, "BAD_VALUE", "{name}");
+        }
+    }
+
+    /// Path mode names no relationship, so it still crosses all of them.
+    #[test]
+    fn traverse_path_still_crosses_every_relationship() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = walk_router(dir.path());
+        let path = call_json(
+            &router,
+            "traverse",
+            serde_json::json!({"start_id": "c", "target": "d"}),
+        )
+        .expect("path");
+        let ids: Vec<&str> = path
+            .as_array()
+            .expect("path")
+            .iter()
+            .filter_map(|row| row["id"].as_str())
+            .collect();
+        // Through the image both a and d include.
+        assert_eq!(ids, ["c", "b", "a", "img", "d"]);
+    }
+
+    /// Fails the test when anything asks it for a vector.
+    #[derive(Debug)]
+    struct NoEmbedding;
+
+    impl Embedder for NoEmbedding {
+        fn encode(&self, _text: &str, _task: Task) -> Result<Vec<f32>> {
+            panic!("the embedder was called");
+        }
+        fn encode_many(&self, _texts: &[String], _task: Task) -> Result<Vec<Vec<f32>>> {
+            panic!("the embedder was called");
+        }
+        fn count_tokens(&self, text: &str) -> Result<usize> {
+            Ok(text.split_whitespace().count())
+        }
+        fn dim(&self) -> usize {
+            REEMBED_DIM as usize
+        }
+        fn model_id(&self) -> &str {
+            "test/none"
+        }
+        fn used_cuda(&self) -> bool {
+            false
+        }
+        fn precision(&self) -> &str {
+            "fp32"
+        }
+        fn max_len(&self) -> usize {
+            512
+        }
+    }
+
+    /// Three concepts with one chunk each. `word` alone holds the query word;
+    /// `near` sits on the query vector, `mid` half way, `word` at right angles.
+    fn signal_router(dir: &Path) -> Router {
+        let router = image_search_router(dir);
+        router.preload_embedder(Arc::new(NoEmbedding));
+        for (id, text, cos) in [
+            ("near", "plain words", 1.0),
+            ("mid", "other words", 0.5),
+            ("word", "zebra zebra", 0.0),
+        ] {
+            for cypher in [
+                format!(
+                    "CREATE (:Concept {{id: '{id}', type: 'note', title: 'Note {id}', \
+                     description: '{text}', body: '{text}'}})"
+                ),
+                format!(
+                    "CREATE (:Chunk {{id: '{id}#0', parent_doc_id: '{id}', chunk_index: 0, \
+                     chunk_text: '{text}'}})"
+                ),
+                format!(
+                    "MATCH (c:Concept {{id: '{id}'}}), (k:Chunk {{id: '{id}#0'}}) \
+                     CREATE (c)-[:PART_OF]->(k)"
+                ),
+            ] {
+                router.store.write(&cypher, vec![]).expect("row");
+            }
+            router
+                .store
+                .set_reembedded_vector("concept", id, &image_vector_at(cos))
+                .expect("concept vector");
+            router
+                .store
+                .set_reembedded_vector("chunk", &format!("{id}#0"), &image_vector_at(cos))
+                .expect("chunk vector");
+        }
+        router.store.create_search_indexes().expect("indexes");
+        router
+    }
+
+    fn ranked(router: &Router, mut params: Json) -> Vec<String> {
+        params["query"] = Json::from("zebra");
+        call_json(router, "search", params)
+            .expect("search")
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| {
+                row["parent_doc_id"]
+                    .as_str()
+                    .or_else(|| row["id"].as_str())
+                    .expect("id")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keyword_retrieval_needs_no_embedder() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = signal_router(dir.path());
+        for extra in [
+            serde_json::json!({}),
+            serde_json::json!({"target": "chunks"}),
+            serde_json::json!({"rank": "hub"}),
+            serde_json::json!({"target": "chunks", "hub_rerank": true}),
+            serde_json::json!({"target": "chunks", "dedupe": true}),
+        ] {
+            let mut params = extra.clone();
+            params["retrieval"] = Json::from("keyword");
+            assert_eq!(ranked(&router, params), ["word"], "{extra}");
+        }
+        let nested = call_json(
+            &router,
+            "search",
+            serde_json::json!({"query": "zebra", "retrieval": "keyword", "include_chunks": true}),
+        )
+        .expect("search");
+        assert_eq!(nested[0]["matched_chunks"][0]["chunk_id"], "word#0");
+        // near_id scores the neighbourhood itself; still no vector.
+        let near = serde_json::json!({"retrieval": "keyword", "near_id": "word"});
+        assert_eq!(ranked(&router, near), ["word"]);
+    }
+
+    #[test]
+    fn vector_retrieval_ignores_full_text_hits() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = signal_router(dir.path());
+        let query_vector = image_search_query();
+        for target in ["concepts", "chunks"] {
+            let params = |retrieval: &str| {
+                serde_json::json!({
+                    "target": target, "query_vector": query_vector, "retrieval": retrieval,
+                })
+            };
+            assert_eq!(ranked(&router, params("vector")), ["near", "mid", "word"]);
+            // Both signals: the keyword hit comes first.
+            assert_eq!(ranked(&router, params("hybrid"))[0], "word", "{target}");
+            let default = serde_json::json!({"target": target, "query_vector": query_vector});
+            assert_eq!(
+                ranked(&router, default),
+                ranked(&router, params("hybrid")),
+                "{target}"
+            );
+        }
+        let near = serde_json::json!({
+            "query_vector": query_vector, "retrieval": "vector", "near_id": "near",
+        });
+        assert_eq!(ranked(&router, near), ["near"]);
+    }
+
+    #[test]
+    fn retrieval_refuses_what_it_cannot_honour() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = signal_router(dir.path());
+        let query_vector = image_search_query();
+        for (params, needle) in [
+            (
+                serde_json::json!({"retrieval": "bm25"}),
+                "retrieval must be one of",
+            ),
+            (serde_json::json!({"retrieval": 1}), "retrieval"),
+            (
+                serde_json::json!({"retrieval": "keyword", "query_vector": query_vector}),
+                "drop query_vector",
+            ),
+            (
+                serde_json::json!({"retrieval": "keyword", "efs": 64}),
+                "drop efs",
+            ),
+            (
+                serde_json::json!({"retrieval": "keyword", "target": "images"}),
+                "images have no full-text index",
+            ),
+            (
+                serde_json::json!({"retrieval": "keyword", "rank": "ppr"}),
+                "ignores: retrieval",
+            ),
+            (
+                serde_json::json!({"retrieval": "vector", "rank": "ppr"}),
+                "ignores: retrieval",
+            ),
+        ] {
+            let mut params = params;
+            params["query"] = Json::from("zebra");
+            let err = call_json(&router, "search", params.clone()).expect_err("refused");
+            assert_eq!(err.code, "BAD_VALUE", "{params}");
+            assert!(err.message.contains(needle), "{params}: {}", err.message);
+        }
+    }
+
+    /// A file that cannot be read as text is an error from the single-file op
+    /// and a named entry in the multi-file answer.
+    #[test]
+    fn import_names_a_file_it_cannot_read() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let router = reembed_router(dir.path(), "test/text-new", 32);
+        let good = dir.path().join("good.md");
+        let bad = dir.path().join("latin1.txt");
+        std::fs::write(&good, "# Good\n\ntext\n").expect("write");
+        std::fs::write(&bad, b"caf\xe9\n").expect("write");
+        let good = good.to_string_lossy().into_owned();
+        let bad = bad.to_string_lossy().into_owned();
+
+        let err = call_json(
+            &router,
+            "import_file",
+            serde_json::json!({"file_path": bad}),
+        )
+        .expect_err("refused");
+        assert_eq!(err.op.as_deref(), Some("import_file"));
+        assert!(err.message.contains("latin1.txt"), "{}", err.message);
+        assert!(err.message.contains("UTF-8"), "{}", err.message);
+
+        let report = call_json(
+            &router,
+            "import_files",
+            serde_json::json!({"paths": [good, bad]}),
+        )
+        .expect("import");
+        assert_eq!(report["concept_ids"].as_array().expect("ids").len(), 1);
+        assert_eq!(report["failed"].as_array().expect("failed").len(), 1);
+        assert!(report["failed"][0]["path"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("latin1.txt")));
+        assert!(report["failed"][0]["error"].is_string());
+
+        let clean = call_json(
+            &router,
+            "import_files",
+            serde_json::json!({"paths": [good]}),
+        )
+        .expect("import");
+        assert!(clean.get("failed").is_none(), "{clean}");
+
+        let job = router
+            .import_files_with_control(
+                &Map::from_iter([("paths".to_string(), serde_json::json!([bad]))]),
+                JobControl::default(),
+            )
+            .expect("job");
+        assert_eq!(job["failed"].as_array().expect("failed").len(), 1);
     }
 }

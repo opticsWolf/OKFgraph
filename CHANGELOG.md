@@ -4,6 +4,41 @@ All notable changes to OKFgraph are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com); entries are grouped from
 commit history, newest first.
 
+## [Unreleased]
+
+### Added
+
+- **`search` can run on one signal.** `retrieval` = `hybrid` (default),
+  `vector` or `keyword`, for concepts and chunks (CLI `--retrieval`, MCP and
+  Python `retrieval=`). `keyword` never calls the embedder, so it works with
+  none available; `vector` ignores full-text hits. Leaving it out gives the
+  same results as before. It is refused where it cannot be honoured:
+  `rank='ppr'`, `keyword` with `query_vector`, `efs` or `target='images'`.
+
+- **`import_files` names the files it could not read.** The answer has a
+  `failed` list (`path`, `error`), absent when every file was read.
+
+### Changed
+
+- **`import_file` fails on a file it cannot read or parse** (a binary file,
+  text that is not UTF-8, bad frontmatter). It now returns `BAD_VALUE` with
+  the file and the reason, instead of success with an empty `concept_id`, and
+  `okf import FILE` exits non-zero.
+
+### Fixed
+
+- **`traverse` follows only the relationship you name.** The walk used to
+  follow every relationship, whatever `relationship` said.
+  **If you passed no `relationship`, you now get `CONTAINS` only, the
+  documented default:** a directory lists its concepts, and a concept, which
+  contains nothing, returns an empty list where it used to return linked
+  concepts. Pass `relationship='LINKS_TO'` for those. `LINKS_TO` walks no
+  longer cross other edges, so `search(expand=true)` link lists hold only
+  linked concepts. Shortest path (`target=`) still crosses every relationship.
+
+- **`traverse` with `link_kinds` works.** It failed with a Ladybug binder
+  error for every call.
+
 ## [0.21.3] — 2026-12-22
 
 ### Added

@@ -224,6 +224,7 @@ fn command_specs() -> Vec<Spec> {
                     .value_parser(clap::value_parser!(f64))
                     .default_value("0.3"),
                 choices("rank", &["none", "hub", "ppr", "cross"], "none"),
+                choices("retrieval", &["hybrid", "vector", "keyword"], "hybrid"),
                 number("efs"),
                 toggle("dedupe"),
                 toggle("rerank"),
@@ -806,6 +807,7 @@ fn execute(matches: &ArgMatches, json: bool, argv: &[OsString]) -> Result<(&'sta
             put_bool(&mut params, sub, "hub-rerank");
             put_f64(&mut params, sub, "hub-weight");
             put_str(&mut params, sub, "rank");
+            put_str(&mut params, sub, "retrieval");
             put_i64(&mut params, sub, "efs");
             put_bool(&mut params, sub, "dedupe");
             put_bool(&mut params, sub, "rerank");

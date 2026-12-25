@@ -112,7 +112,7 @@ inside the wheel. What isn't needed isn't installed.
 |---|---|
 | **Core** | Rust core in `src/`; 85 router ops shared by the Python facade, CLI, HTTP and MCP; transactional imports; one writer per database |
 | **Embeddings** | `google/embeddinggemma-2` (default), Jina v5 text-nano, and the gemma vision pairing through `embroider`; device `cpu`/`cuda`, precision `auto`/`fp32`/`fp16`/`int8`; model, precision and vector space pinned per graph, never mixed |
-| **Search** | Hybrid RRF fusion (vector + FTS) at concept and chunk granularity; `rank=none\|hub\|ppr\|cross`; PPR is lexical-seeded and model-free; chunk collapse, expansion, token budgets, filters |
+| **Search** | Hybrid RRF fusion (vector + FTS) at concept and chunk granularity; `rank=none\|hub\|ppr\|cross`; `retrieval=hybrid\|vector\|keyword`; PPR is lexical-seeded and model-free; chunk collapse, expansion, token budgets, filters |
 | **Read** | Body / chunks / rebuilt document / graph context, with optional token budgets (`max_tokens`) |
 | **Storage** | LadybugDB 0.23 (`lbug =0.23.1`, core 0.23.1, pinned): graph + vector + FTS in one file; schema v12 (session tables `Conversation`, `Entry`, `Head`, `Blob`, `Plan`, `Task`, `TaskRevision`, `Agent`, `Run`, `Turn`, `Compaction` on top of the v11 `CodeEntity`, `Commit`, `EditEvent`, `Annotation` tables) |
 | **Links** | Path links (`](doc.md)`) and `[[wikilinks]]` resolved by `uid` → `aliases` → `title` → filename stem; ambiguity never resolves; broken links tracked and repairable |
@@ -427,7 +427,7 @@ in `error.fields.crash_report`.
 
 | Command | Description |
 |---|---|
-| `okf search QUERY [--target concepts\|chunks\|images] [--rank none\|hub\|ppr\|cross] [--expand] [--hub-rerank]` | Concepts (RRF hybrid), chunks, images; `--rank ppr` is model-free |
+| `okf search QUERY [--target concepts\|chunks\|images] [--rank none\|hub\|ppr\|cross] [--retrieval hybrid\|vector\|keyword] [--expand] [--hub-rerank]` | Concepts (RRF hybrid), chunks, images; `--rank ppr` is model-free, `--retrieval keyword` needs no embedder |
 | `okf read ID [--include body\|chunks\|document\|context] [--max-tokens N]` | Full shapes uncapped; budgeted section list with `--max-tokens` |
 | `okf traverse [ID] [--relationship CONTAINS\|LINKS_TO\|PART_OF\|INCLUDES_ASSET] [--direction …] [--target ID]` | Relationships, directory listing (empty ID = root), shortest path via `--target` |
 | `okf ingest --kind md\|pdf\|thoughts\|bib\|image …` | `--md-path`, `--pdf-path FILE\|DIR\|PATTERN...`, `--thoughts --topic`, `--bib-path`, `--image-path FILE\|DIR [--caption TEXT]` |
@@ -627,9 +627,9 @@ Read-oriented (13, plus 11 provenance/annotation/code-entity reads in 0.19 and 1
 
 | Op | Description |
 |---|---|
-| `search(query, target?, limit?, rank?, filters…, rerank?)` | RRF hybrid; `hub` blends authority, `ppr` is model-free, `cross` reorders by the cross-encoder; chunk collapse, expansion, budgets, `where`/tag/time/`near_id` filters |
+| `search(query, target?, limit?, rank?, retrieval?, filters…, rerank?)` | RRF hybrid, or one signal with `retrieval=vector\|keyword` (`keyword` needs no embedder); `hub` blends authority, `ppr` is model-free, `cross` reorders by the cross-encoder; chunk collapse, expansion, budgets, `where`/tag/time/`near_id` filters |
 | `read(concept_id, include?, max_tokens?)` | Body / chunks / document / context, or a budgeted section list |
-| `traverse(start_id, relationship?, direction?, depth?, target?, max_path_length?, link_kinds?)` | Walk, list (empty id = root), shortest path |
+| `traverse(start_id, relationship?, direction?, depth?, target?, max_path_length?, link_kinds?)` | Walk `relationship` edges (default `CONTAINS`; `LINKS_TO` for links), list (empty id = root), shortest path over any edge |
 | `embed(texts, task?, dim?)` | Embed with the graph's pinned encoder |
 | `doctor(stale_days?, fix?, strict?, cache_dir?)` | Scored findings; `strict` raises `DOCTOR_FINDINGS` |
 | `pin_info()` / `lanes()` | Pins and active embed/rerank/vision lanes |

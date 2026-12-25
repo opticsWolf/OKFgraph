@@ -1525,6 +1525,8 @@ impl Store {
             .collect())
     }
 
+    /// Walk `relationship` edges from `start_id`. `relationship` goes into the
+    /// query text, so only the names listed here are accepted.
     pub fn traverse(
         &self,
         start_id: &str,
@@ -1536,27 +1538,32 @@ impl Store {
     ) -> Result<Vec<Json>> {
         let depth = depth.clamp(1, 5);
         let target_label = match relationship {
+            "CONTAINS" | "LINKS_TO" => "Concept",
             "PART_OF" => "Chunk",
             "INCLUDES_ASSET" => "ImageAsset",
-            _ => "Concept",
+            other => {
+                return Err(
+                    OkfError::new("BAD_VALUE", format!("unknown relationship '{other}'"))
+                        .op("traverse"),
+                );
+            }
         };
-        let mut rel = format!("{relationship}*1..{depth}");
-        let mut params: Vec<(&str, Value)> = vec![("start_id", Value::String(start_id.into()))];
+        let (left, right) = match direction {
+            "INCOMING" => ("<-", "-"),
+            "BOTH" => ("-", "-"),
+            _ => ("-", "->"),
+        };
         if let Some(kinds) = link_kinds {
-            rel = format!("e:{rel} (r, n | WHERE r.kind IN $link_kinds)");
-            params.push((
-                "link_kinds",
-                Value::List(
-                    LogicalType::String,
-                    kinds.iter().cloned().map(Value::String).collect(),
-                ),
-            ));
+            let hop = format!(
+                "MATCH (start){left}[r:{relationship}]{right}(target:{target_label}) \
+                 WHERE start.id IN $ids AND r.kind IN $link_kinds RETURN target.*"
+            );
+            return self.walk_hops(&hop, start_id, depth, node_type, kinds);
         }
-        let pattern = match direction {
-            "INCOMING" => format!("<-[{rel}]-(target:{target_label})"),
-            "BOTH" => format!("-[{rel}]-(target:{target_label})"),
-            _ => format!("-[{rel}]->(target:{target_label})"),
-        };
+        let mut params: Vec<(&str, Value)> = vec![("start_id", Value::String(start_id.into()))];
+        // The colon makes the name a relationship type; without it the name is
+        // a variable and every relationship matches.
+        let pattern = format!("{left}[:{relationship}*1..{depth}]{right}(target:{target_label})");
         let where_clause = if node_type.is_some() {
             "WHERE target.type = $node_type"
         } else {
@@ -1568,7 +1575,67 @@ impl Store {
         let cypher = format!(
             "MATCH (start {{id: $start_id}}){pattern} {where_clause} RETURN target.* LIMIT 100"
         );
-        let rows = self.query(&cypher, params)?;
+        self.node_rows(&cypher, params)
+    }
+
+    /// A walk filtered by edge kind, one hop per query. Ladybug refuses a
+    /// parameter inside the edge predicate of a `*1..n` pattern, and the kinds
+    /// are caller text that must not be written into the query.
+    fn walk_hops(
+        &self,
+        hop: &str,
+        start_id: &str,
+        depth: i64,
+        node_type: Option<&str>,
+        kinds: &[String],
+    ) -> Result<Vec<Json>> {
+        let list = |items: &[String]| {
+            Value::List(
+                LogicalType::String,
+                items.iter().cloned().map(Value::String).collect(),
+            )
+        };
+        let mut frontier = vec![start_id.to_string()];
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for _ in 0..depth {
+            if frontier.is_empty() {
+                break;
+            }
+            let rows = self.node_rows(
+                hop,
+                vec![("ids", list(&frontier)), ("link_kinds", list(kinds))],
+            )?;
+            frontier.clear();
+            for row in rows {
+                let Some(id) = row.get("id").and_then(Json::as_str).map(str::to_string) else {
+                    continue;
+                };
+                // `node_type` picks results, not the nodes walked through.
+                let wanted =
+                    node_type.is_none_or(|t| row.get("type").and_then(Json::as_str) == Some(t));
+                if wanted && seen.insert(id.clone()) {
+                    out.push(row);
+                }
+                frontier.push(id);
+            }
+        }
+        out.truncate(100);
+        Ok(out)
+    }
+
+    /// Nodes one edge of any relationship away from `start_id`, one label at a
+    /// time: the hops a shortest path may take.
+    pub(crate) fn neighbours(&self, start_id: &str, label: &str) -> Result<Vec<Json>> {
+        let cypher = format!(
+            "MATCH (start {{id: $start_id}})-[]-(target:{label}) RETURN target.* LIMIT 100"
+        );
+        self.node_rows(&cypher, vec![("start_id", Value::String(start_id.into()))])
+    }
+
+    /// `RETURN target.*` rows as plain nodes, the first row of each id.
+    fn node_rows(&self, cypher: &str, params: Vec<(&str, Value)>) -> Result<Vec<Json>> {
+        let rows = self.query(cypher, params)?;
         let mut seen = std::collections::BTreeSet::new();
         let mut out = Vec::new();
         for row in rows {

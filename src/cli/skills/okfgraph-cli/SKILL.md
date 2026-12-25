@@ -55,6 +55,7 @@ Same graph and the same ops as the MCP skill, through `okf` commands.
 | Open-ended question over stored knowledge | `search QUERY` |
 | Cold / deterministic topic search (no model load) | `search --rank ppr QUERY` |
 | Exact passage inside long documents | `search --target chunks QUERY` |
+| Exact words only, or no model available | `search --retrieval keyword QUERY` (`vector` = meaning only) |
 | Answer + supporting graph neighborhood | `search --target chunks --expand QUERY` |
 | Importance-ranked chunk hits | `search --target chunks --hub-rerank QUERY` |
 | A result you expect is missing (vector near miss) | `search --efs 400 QUERY` (16-1000; wider index search, slower) |
@@ -68,7 +69,7 @@ Same graph and the same ops as the MCP skill, through `okf` commands.
 | Full text / chunks / rebuilt doc of one concept | `read ID [--include body\|chunks\|document]` |
 | Same, capped to a token budget (PPR-ranked neighbours) | `read ID --max-tokens N` |
 | Links + ancestry + siblings | `read ID --include context` |
-| Follow CONTAINS / LINKS_TO | `traverse ID [--relationship LINKS_TO] [--depth 1-3]` |
+| Follow links | `traverse ID --relationship LINKS_TO [--depth 1-3]` (the default is `CONTAINS`: what a directory holds) |
 | How two concepts connect | `traverse ID1 --target ID2` |
 | Browse a directory | `traverse` (root) or `traverse DIR_ID` |
 | Store markdown / PDF / reasoning / bibliography | `ingest --kind md\|pdf\|thoughts\|bib ...` (okfgraph-ingest skill); a folder of PDF/Office files: `ingest --kind pdf --pdf-path DIR` or `'DIR/*.pdf'` |
@@ -106,8 +107,8 @@ filters on `--target images`) instead of silently dropping them.
 
 ## Cost model
 
-- Commands that embed text (`search` except `--rank ppr`, `import`,
-  `ingest`) load the ONNX model: ~30s cold per process. `read`,
+- Commands that embed text (`search` except `--rank ppr` and
+  `--retrieval keyword`, `import`, `ingest`) load the ONNX model: ~30s cold per process. `read`,
   `traverse`, `lint`, `diff`, `doctor`, `export` never load it.
 - So batch: one `search --target chunks --expand` beats N `read`s;
   `okf shell` keeps one warm process (`search chunks:<q> hub`,

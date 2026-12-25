@@ -76,6 +76,9 @@ pub fn import_files(
 /// `--bundle-path`: every file must live under it and ids are minted relative
 /// to it. Without it, a file inside a named root mints `@alias/...` using the
 /// longest-prefix root match.
+///
+/// A file that cannot be read or parsed is left out of `concept_ids` and named
+/// in `failed` (`path`, `error`), which is absent when every file parsed.
 pub fn import_files_with_root(
     store: &Store,
     settings: &Settings,
@@ -90,6 +93,7 @@ pub fn import_files_with_root(
     let engine = embedder.get(settings)?;
     pin_graph(store, settings, engine.as_ref())?;
     let mut parsed: Vec<Parsed> = Vec::new();
+    let mut failed = Vec::new();
     for path in paths {
         let result = if let Some(base) = &explicit_root {
             let alias = roots.alias_for_root(base);
@@ -106,6 +110,7 @@ pub fn import_files_with_root(
             Ok(item) => parsed.push(item),
             Err(err) => {
                 tracing::warn!("parse failed {}: {}", path, err.message);
+                failed.push(serde_json::json!({"path": path, "error": err.message}));
             }
         }
     }
@@ -119,7 +124,12 @@ pub fn import_files_with_root(
         false,
         rebuild != RebuildPolicy::Defer,
     )?;
-    import_report(store, &parsed, Json::Null)
+    let detail = if failed.is_empty() {
+        Json::Null
+    } else {
+        serde_json::json!({ "failed": failed })
+    };
+    import_report(store, &parsed, detail)
 }
 
 /// `import_files`' checks before anything is written: every path is a

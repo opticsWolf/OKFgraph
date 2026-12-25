@@ -1,4 +1,4 @@
-# OKFgraph 0.21.3
+# OKFgraph 0.21.4
 
 [![PyPI](https://img.shields.io/badge/pypi-okfgraph-blue)](https://pypi.org/project/okfgraph/)
 [![crates.io](https://img.shields.io/crates/v/okfgraph.svg)](https://crates.io/crates/okfgraph)
@@ -34,6 +34,14 @@ with Server-Sent Event progress, adds client leases, `--idle-exit` and
 a llama.cpp host by the GGUF file it serves. `okf serve` also binds loopback
 only and refuses a non-loopback `Host` unless you pass `--allow-remote`. See
 [`docs/release-notes-0.18.0.md`](docs/release-notes-0.18.0.md).
+
+0.21.4 fixes relationship traversal and failed-import reporting and adds
+single-signal search: `traverse` now follows only the relationship named by
+`relationship` (default `CONTAINS`; use `LINKS_TO` for linked concepts) and
+`link_kinds` works, `search` takes `retrieval=hybrid|vector|keyword` with
+`keyword` needing no embedder, and `import_file` returns `BAD_VALUE` for an
+unreadable or unparseable file while `import_files` names those files in a
+`failed` list. See [`docs/quickref.md`](docs/quickref.md) and `CHANGELOG.md`.
 
 0.21.3 hardens the opt-in `http-embed` backend: the image lane gets its own
 bearer-token variable (`image_api_key_env`), omitted image or rerank lanes are
@@ -282,9 +290,9 @@ one build serves CPU, CUDA and DirectML. These builds expect **ONNX Runtime
 
 ```bash
 okf --version --json    # {version, contract, features, ort, lbug}
-okf --version           # okf 0.21.3
+okf --version           # okf 0.21.4
 canette --version --json  # same five keys; features [], ort null
-canette --version       # canette 0.21.3
+canette --version       # canette 0.21.4
 ```
 
 `contract` is the op contract (`okf-ops/1`), `features` is the same list

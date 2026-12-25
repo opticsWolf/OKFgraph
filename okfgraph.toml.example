@@ -17,7 +17,7 @@ db_path = "kb.db"
 
 # 0.11.0 options (all optional):
 #
-# extension_dir = "~/.local/share/okfgraph/extensions/0.21.3/linux_amd64"
+# extension_dir = "~/.local/share/okfgraph/extensions/0.21.4/linux_amd64"
 #     Load Ladybug's vector/fts extensions from here and never download
 #     (offline machines). Fill it with `okf setup extensions`.
 

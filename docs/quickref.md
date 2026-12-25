@@ -1,4 +1,4 @@
-# Quick reference — OKFgraph 0.21.3
+# Quick reference — OKFgraph 0.21.4
 
 One-page reference for the Rust-backed release. For explanation, see
 [`docs/rust-architecture.md`](rust-architecture.md) and
@@ -16,6 +16,16 @@ pip install "okfgraph[gpu,pdf]"          # PDF/Office is bundled
 Use one of `cpu` or `gpu`, never both. Supported: Windows x64, Linux x86_64,
 macOS arm64; Python 3.12–3.14. One wheel carries the facade, the Rust core and
 the native PDF/Office plugin; `pdf` remains an accepted alias.
+
+**Upgrading from 0.21.3 to 0.21.4:** patch release for traversal, single-signal
+search and import errors. `traverse` follows only the named relationship
+(`CONTAINS` is the default; pass `LINKS_TO` for linked concepts) and
+`link_kinds` works. `search` takes `retrieval=hybrid|vector|keyword` (`keyword`
+never calls the embedder; refused with `rank=ppr`, `query_vector`, `efs`, or
+images). `import_file` returns `BAD_VALUE` for unreadable or unparseable files
+instead of an empty `concept_id`, and `import_files` adds a `failed` list
+(`path`, `error`) when any file fails. Schema stays v12, `okf-ops/1` keeps the
+85 graph ops and default builds are unchanged.
 
 **Upgrading from 0.21.2 to 0.21.3:** patch release for the opt-in `http-embed`
 backend: `image_api_key_env` scopes the image-lane token, omitted lanes are
@@ -109,8 +119,8 @@ usage, `1` state/outcome error.
 release the build expects (`1.31.1`; the runtime is loaded dynamically) and
 `lbug` the ladybug
 crate version. `null` means the engine is not compiled in. Plain
-`okf --version` still prints `okf 0.21.3` on one line,
-`canette --version` prints `canette 0.21.3`, and `--version --json` is the
+`okf --version` still prints `okf 0.21.4` on one line,
+`canette --version` prints `canette 0.21.4`, and `--version --json` is the
 form a program parses.
 
 `okf ingest --kind pdf --pdf-path` takes one or more files, folders, or
@@ -198,6 +208,13 @@ of v10 refuses naming `okf serve`. New ops cover BLAKE3-chained `EditEvent`
 provenance, CodeRadar-parity annotations with `coderadar.annotations.v1`
 export/import and enrichment, and `CodeEntity` vectors; explicit `int8` is
 honored on CPU with no silent FP32 fallback.
+
+`search` accepts `retrieval=hybrid|vector|keyword` (`keyword` needs no
+embedder, but refuses `rank=ppr`, `query_vector`, `efs` and images); `traverse`
+follows only the named `relationship` (default `CONTAINS`; use `LINKS_TO` for
+links) and `link_kinds` filters edge kinds; `import_file` returns `BAD_VALUE`
+for a file it cannot read or parse, while `import_files` keeps going and lists
+failed files under `failed` (`path`, `error`).
 
 `ingest` accepts `kind=md|pdf|thoughts|bib|image`; `reembed` accepts
 `dry_run` and `images=strict|reembed|demote` (default `strict`).

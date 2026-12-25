@@ -1,7 +1,27 @@
-# Migration guide — Python 0.15 and 0.16 to 0.17.0, 0.17 to 0.18.0, 0.18 to 0.19.0, 0.19 to 0.20.0, 0.20 to 0.21.0, 0.21.0 to 0.21.1, 0.21.1 to 0.21.2, and 0.21.2 to 0.21.3
+# Migration guide — Python 0.15 and 0.16 to 0.17.0, 0.17 to 0.18.0, 0.18 to 0.19.0, 0.19 to 0.20.0, 0.20 to 0.21.0, 0.21.0 to 0.21.1, 0.21.1 to 0.21.2, 0.21.2 to 0.21.3, and 0.21.3 to 0.21.4
 
 See [`docs/README.md`](README.md) for the documentation map and
 [`quickref.md`](quickref.md) for the new command/op surface.
+
+## From 0.21.3 to 0.21.4
+
+- **No schema or op-contract change.** Schema stays v12 and `okf-ops/1` keeps
+  the same 85 graph ops plus session mode; default builds and the Python API
+  are unchanged.
+- **`traverse` follows only the named relationship.** `relationship` was
+  previously ignored, so every edge matched. It now defaults to `CONTAINS`
+  (a directory lists its concepts; a concept returns an empty list). Pass
+  `relationship="LINKS_TO"` to follow links. `link_kinds` now works, and
+  shortest path (`target=`) still crosses every relationship.
+- **Single-signal search.** `search` accepts `retrieval` = `hybrid` (default),
+  `vector` or `keyword` for concepts and chunks, in Python, CLI (`--retrieval`),
+  MCP and HTTP. `keyword` never calls the embedder. `rank="ppr"` refuses
+  either single signal, and `keyword` refuses `query_vector`, `efs` and image
+  targets.
+- **Failed imports are errors.** `import_file` returns `BAD_VALUE` for a file
+  it cannot read or parse instead of success with an empty `concept_id`; `okf
+  import FILE` exits non-zero. `import_files` keeps going and adds a `failed`
+  list (`path`, `error`) when any file failed.
 
 ## From 0.21.2 to 0.21.3
 

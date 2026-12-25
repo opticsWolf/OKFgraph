@@ -1,4 +1,4 @@
-# Rust architecture (0.21.3)
+# Rust architecture (0.21.4)
 
 This is the architecture of the shipped implementation. The older
 `docs/architecture.md` is retained as historical Python 0.15 design evidence.
@@ -147,14 +147,17 @@ features and the op catalog, and `OkfClient::connect` refuses another major
 (`CONTRACT_MISMATCH`). The recorded fixtures in `tests/contract/okf-ops-1/`
 cannot change without a new major (`scripts/check_contract_fixtures.py`).
 
-The 0.21.3 catalog has **85 router ops**. 0.21 added no graph op: it added
+The 0.21.4 catalog has **85 router ops**. 0.21 added no graph op: it added
 session mode and the session-only control ops `ping` and `status`
 (`SESSION_CONTROL_OPS`, accepted by the server and client in session mode but
 not part of `OP_NAMES` or Python `OPS`). 0.21.1 was a dependency-pin patch
 (`mordant =0.13.0`) with no op or schema change; 0.21.2 adds the opt-in
 `http-embed` backend (`embed::http`) without adding an op or changing schema
-v12, and 0.21.3 hardens that backend (lane auth, `"none"` lanes, timeout and
-concurrency knobs, transient lane recovery) with no op or schema change. 0.20
+v12; 0.21.3 hardens that backend (lane auth, `"none"` lanes, timeout and
+concurrency knobs, transient lane recovery) with no op or schema change; and
+0.21.4 fixes named `traverse` relationships and `link_kinds`, adds
+single-signal `search` (`retrieval`), and reports unreadable imports as errors,
+again without adding an op or changing schema v12. 0.20
 added 37 session ops (module `session`: `blob`, `transcript`,
 `plan`, `history`, `export`) over the schema v12 tables; they write through
 `session::write`, which wraps
@@ -322,24 +325,41 @@ and `n`, supports `skip` or `replace`, and verifies read-back before commit.
 annotations/comments and recent `EditEvent`s (default five per entity), with
 empty lists for unknown ids.
 
+## Traverse
+
+`traverse` follows only the relationship named by `relationship`; the name is
+whitelisted in the store because it is rendered into the query text. The
+default is `CONTAINS` (directories contain their concepts), `LINKS_TO` walks
+link edges, and `PART_OF`/`INCLUDES_ASSET` target chunks and image assets.
+`link_kinds` filters `LINKS_TO` edges one hop per query with parameterized
+kind lists. Shortest path (`target=`) names no relationship and still crosses
+every edge label.
+
 ## Search
 
 `search` combines vector and FTS candidates with RRF, optional hub PPR,
 chunk expansion, token budget, cross-encoder rerank, filters, and image
-routes. Both candidate queries use one shared connection; row projection is
-limited to search-visible fields. Text, chunk and image spaces are pinned and
-verified against the loaded engine, excluding volatile `max_length`.
+routes. `retrieval=hybrid` (default), `vector` or `keyword` selects both
+signals or one; `keyword` never calls the embedder, and `vector`/`keyword`
+are refused with `rank=ppr` while `keyword` also refuses `query_vector`,
+`efs` and image targets. Both candidate queries use one shared connection;
+row projection is limited to search-visible fields. Text, chunk and image
+spaces are pinned and verified against the loaded engine, excluding volatile
+`max_length`.
 
 ## Ingest
 
 Import is delta-aware and transactional: vectors are encoded before any
 destructive delete, then one write transaction replaces the concept, chunks,
-links and ledger rows. File hashes are keyed root-relative after absolute
-normalization. Remote images are fetched only after DNS/IP screening, with
-redirects disabled and a 20 MiB body cap. Failed remote fetches keep a
-caption-row asset for retry. A vision-route failure that is not a lane outage
-falls back to the same caption row instead of aborting the import, and
-`okf-asset://` ids are confined to one safe name inside the asset store.
+links and ledger rows. `import_file` returns `BAD_VALUE` for a file that
+cannot be read or parsed instead of an empty success; `import_files` keeps
+going and reports failed paths and reasons in `failed`, absent when every file
+parsed. File hashes are keyed root-relative after absolute normalization.
+Remote images are fetched only after DNS/IP screening, with redirects disabled
+and a 20 MiB body cap. Failed remote fetches keep a caption-row asset for
+retry. A vision-route failure that is not a lane outage falls back to the same
+caption row instead of aborting the import, and `okf-asset://` ids are
+confined to one safe name inside the asset store.
 
 ## Image ingest and reembed
 

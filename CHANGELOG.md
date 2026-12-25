@@ -4,7 +4,7 @@ All notable changes to OKFgraph are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com); entries are grouped from
 commit history, newest first.
 
-## [Unreleased]
+## [0.21.4] — 2026-12-25
 
 ### Added
 
@@ -24,6 +24,12 @@ commit history, newest first.
   text that is not UTF-8, bad frontmatter). It now returns `BAD_VALUE` with
   the file and the reason, instead of success with an empty `concept_id`, and
   `okf import FILE` exits non-zero.
+
+- **Version and docs.** Crate, Python binding and PDF addon are `0.21.4`;
+  README, quick reference, Rust architecture, migration guide, release gate,
+  compatibility checklist and the website document the traverse fix,
+  single-signal search and failed-import reporting. Schema stays v12 and the
+  85 graph ops are unchanged.
 
 ### Fixed
 

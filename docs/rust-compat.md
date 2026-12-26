@@ -114,7 +114,7 @@ Command and environment lookup: [`docs/quickref.md`](quickref.md).
       `ping`/`status`), `discover`, `serve_file_for`,
       `token_for`, `connect` (0.18), including `reembed_job()` through the HTTP
       job lane (`check_client.py`, `check_jobs.py`).
-- [x] `okfgraph.settings` constants and 52-row table view (`check_facade.py`)
+- [x] `okfgraph.settings` constants and 55-row table view (`check_facade.py`)
 - [x] `okf`, `okf-mcp`, `-m okfgraph.cli`, `-m okfgraph.mcp_server` (all
       delegate to the Rust binaries/functions).
 - [x] extras-independent imports; no optional import in user code

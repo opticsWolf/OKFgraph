@@ -22,7 +22,7 @@ def main() -> int:
 
     assert okfgraph.version().startswith("0.21.")
     assert len(OPS) == 85
-    assert len(SETTINGS) == 52
+    assert len(SETTINGS) == 55
     assert DEFAULT_MODEL_ID == "google/embeddinggemma-2"
     assert callable(OKFClient) and callable(discover) and callable(serve_file_for)
     parameters = inspect.signature(OKFRouter.__init__).parameters

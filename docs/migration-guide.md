@@ -1,7 +1,27 @@
-# Migration guide — Python 0.15 and 0.16 to 0.17.0, 0.17 to 0.18.0, 0.18 to 0.19.0, 0.19 to 0.20.0, 0.20 to 0.21.0, 0.21.0 to 0.21.1, 0.21.1 to 0.21.2, 0.21.2 to 0.21.3, and 0.21.3 to 0.21.4
+# Migration guide — Python 0.15 and 0.16 to 0.17.0, 0.17 to 0.18.0, 0.18 to 0.19.0, 0.19 to 0.20.0, 0.20 to 0.21.0, 0.21.0 to 0.21.1, 0.21.1 to 0.21.2, 0.21.2 to 0.21.3, 0.21.3 to 0.21.4, and 0.21.4 to 0.21.5
 
 See [`docs/README.md`](README.md) for the documentation map and
 [`quickref.md`](quickref.md) for the new command/op surface.
+
+## From 0.21.4 to 0.21.5
+
+- **No schema or op-contract change.** Schema stays v12 and `okf-ops/1` keeps
+  the same 85 graph ops plus session mode; default builds and the Python API
+  are unchanged.
+- **Dependency pins.** `embroider` moves to `=0.17.2` (ONNX Runtime preflight
+  diagnostics, failed-load cache fix) and `bobine` to `=0.13.2` (PDF bitmap
+  placement/captioning fixes, vector figures in `Auto`, `missing_figure`
+  reporting, gallery `min_figure_area_pts`). No model or vector-space change.
+- **PDF ingest visibility and options.** `ingest kind="pdf"` returns bobine's
+  `report` (`status`, page counts, `issues`, `stage_timings`) and surfaces
+  degraded runs/page issues in `warnings`. `render_dpi`,
+  `min_figure_area_pts` and `append_unreferenced_images` are configurable via
+  settings, env, CLI, MCP and per-call PDF ingest params.
+- **Skipped markdown pictures are reported.** `ingest kind="md"` reports
+  `skipped_image_count` and per-picture `warnings`; `import_file`,
+  `import_files` and `import_bundle` include `skipped_images`; `okf doctor`
+  reports `missing_image` findings. The outside-bundle-root refusal remains
+  the default.
 
 ## From 0.21.3 to 0.21.4
 

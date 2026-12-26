@@ -1,4 +1,4 @@
-# Quick reference — OKFgraph 0.21.4
+# Quick reference — OKFgraph 0.21.5
 
 One-page reference for the Rust-backed release. For explanation, see
 [`docs/rust-architecture.md`](rust-architecture.md) and
@@ -16,6 +16,18 @@ pip install "okfgraph[gpu,pdf]"          # PDF/Office is bundled
 Use one of `cpu` or `gpu`, never both. Supported: Windows x64, Linux x86_64,
 macOS arm64; Python 3.12–3.14. One wheel carries the facade, the Rust core and
 the native PDF/Office plugin; `pdf` remains an accepted alias.
+
+**Upgrading from 0.21.4 to 0.21.5:** patch release for PDF and markdown image
+reporting. Pins move to `embroider =0.17.2` and `bobine =0.13.2` (bobine fixes
+PDF bitmap placement/captioning and restores vector figures in `Auto`;
+embroider adds ONNX Runtime preflight diagnostics). PDF ingest forwards bobine's
+`report` (`status`, page counts, `issues`, `stage_timings`) and surfaces
+degraded runs/issues in `warnings`, and exposes `render_dpi`,
+`min_figure_area_pts` and `append_unreferenced_images` via settings, CLI, MCP
+and ingest params. Markdown ingest/import warn on skipped pictures
+(`skipped_image_count` / `skipped_images`), and `okf doctor` reports
+`missing_image` findings. Schema stays v12, `okf-ops/1` keeps the 85 graph ops
+and default builds are unchanged.
 
 **Upgrading from 0.21.3 to 0.21.4:** patch release for traversal, single-signal
 search and import errors. `traverse` follows only the named relationship
@@ -119,8 +131,8 @@ usage, `1` state/outcome error.
 release the build expects (`1.31.1`; the runtime is loaded dynamically) and
 `lbug` the ladybug
 crate version. `null` means the engine is not compiled in. Plain
-`okf --version` still prints `okf 0.21.4` on one line,
-`canette --version` prints `canette 0.21.4`, and `--version --json` is the
+`okf --version` still prints `okf 0.21.5` on one line,
+`canette --version` prints `canette 0.21.5`, and `--version --json` is the
 form a program parses.
 
 `okf ingest --kind pdf --pdf-path` takes one or more files, folders, or

@@ -1,4 +1,4 @@
-# Rust architecture (0.21.4)
+# Rust architecture (0.21.5)
 
 This is the architecture of the shipped implementation. The older
 `docs/architecture.md` is retained as historical Python 0.15 design evidence.
@@ -147,17 +147,19 @@ features and the op catalog, and `OkfClient::connect` refuses another major
 (`CONTRACT_MISMATCH`). The recorded fixtures in `tests/contract/okf-ops-1/`
 cannot change without a new major (`scripts/check_contract_fixtures.py`).
 
-The 0.21.4 catalog has **85 router ops**. 0.21 added no graph op: it added
+The 0.21.5 catalog has **85 router ops**. 0.21 added no graph op: it added
 session mode and the session-only control ops `ping` and `status`
 (`SESSION_CONTROL_OPS`, accepted by the server and client in session mode but
 not part of `OP_NAMES` or Python `OPS`). 0.21.1 was a dependency-pin patch
 (`mordant =0.13.0`) with no op or schema change; 0.21.2 adds the opt-in
 `http-embed` backend (`embed::http`) without adding an op or changing schema
 v12; 0.21.3 hardens that backend (lane auth, `"none"` lanes, timeout and
-concurrency knobs, transient lane recovery) with no op or schema change; and
-0.21.4 fixes named `traverse` relationships and `link_kinds`, adds
-single-signal `search` (`retrieval`), and reports unreadable imports as errors,
-again without adding an op or changing schema v12. 0.20
+concurrency knobs, transient lane recovery) with no op or schema change; 0.21.4
+fixes named `traverse` relationships and `link_kinds`, adds single-signal
+`search` (`retrieval`), and reports unreadable imports as errors; and 0.21.5
+moves the bobine/embroider pins, forwards bobine's conversion report and
+picture options, and warns on skipped markdown pictures, again without adding
+an op or changing schema v12. 0.20
 added 37 session ops (module `session`: `blob`, `transcript`,
 `plan`, `history`, `export`) over the schema v12 tables; they write through
 `session::write`, which wraps

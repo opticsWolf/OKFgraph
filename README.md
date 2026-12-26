@@ -1,4 +1,4 @@
-# OKFgraph 0.21.4
+# OKFgraph 0.21.5
 
 [![PyPI](https://img.shields.io/badge/pypi-okfgraph-blue)](https://pypi.org/project/okfgraph/)
 [![crates.io](https://img.shields.io/crates/v/okfgraph.svg)](https://crates.io/crates/okfgraph)
@@ -34,6 +34,15 @@ with Server-Sent Event progress, adds client leases, `--idle-exit` and
 a llama.cpp host by the GGUF file it serves. `okf serve` also binds loopback
 only and refuses a non-loopback `Host` unless you pass `--allow-remote`. See
 [`docs/release-notes-0.18.0.md`](docs/release-notes-0.18.0.md).
+
+0.21.5 moves the pins to `embroider =0.17.2` and `bobine =0.13.2` (bobine
+0.13.1 fixes PDF bitmap placement/captioning and restores vector figures in
+`Auto`; embroider 0.17.2 adds ONNX Runtime preflight diagnostics). PDF ingest
+now forwards bobine's conversion report and page issues as warnings and exposes
+`render_dpi`, `min_figure_area_pts` and `append_unreferenced_images`; markdown
+ingest/import warn on skipped pictures with `skipped_image_count` /
+`skipped_images`, and `okf doctor` reports `missing_image` findings. See
+[`CHANGELOG.md`](CHANGELOG.md).
 
 Current dependency pins are `embroider =0.17.2` and `bobine =0.13.2` (the
 separate `okfgraph-pdf` plugin), with LadybugDB `lbug =0.23.1` and prebuilt
@@ -296,9 +305,9 @@ one build serves CPU, CUDA and DirectML. These builds expect **ONNX Runtime
 
 ```bash
 okf --version --json    # {version, contract, features, ort, lbug}
-okf --version           # okf 0.21.4
+okf --version           # okf 0.21.5
 canette --version --json  # same five keys; features [], ort null
-canette --version       # canette 0.21.4
+canette --version       # canette 0.21.5
 ```
 
 `contract` is the op contract (`okf-ops/1`), `features` is the same list

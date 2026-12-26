@@ -4,7 +4,7 @@ All notable changes to OKFgraph are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com); entries are grouped from
 commit history, newest first.
 
-## [Unreleased]
+## [0.21.5] — 2026-12-26
 
 ### Added
 
@@ -44,6 +44,14 @@ commit history, newest first.
   default. `ingest kind="md"` reports `skipped_image_count` beside
   `image_count`, and `import_file` / `import_files` / `import_bundle` include
   `skipped_images` when any picture is skipped.
+
+### Changed
+
+- **Version and docs.** Crate, Python binding and PDF addon are `0.21.5`;
+  README, quick reference, Rust architecture, migration guide, release gate,
+  compatibility checklist and the website document the bobine/embroider pins,
+  PDF conversion report and picture options, and skipped-picture warnings.
+  Schema stays v12 and the 85 graph ops are unchanged.
 
 ### Pins
 

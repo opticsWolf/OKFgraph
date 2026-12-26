@@ -35,6 +35,12 @@ a llama.cpp host by the GGUF file it serves. `okf serve` also binds loopback
 only and refuses a non-loopback `Host` unless you pass `--allow-remote`. See
 [`docs/release-notes-0.18.0.md`](docs/release-notes-0.18.0.md).
 
+Current dependency pins are `embroider =0.17.2` and `bobine =0.13.2` (the
+separate `okfgraph-pdf` plugin), with LadybugDB `lbug =0.23.1` and prebuilt
+core `0.23.1`. `embroider 0.17.2` still pins `ort` exactly at `=2.0.0-rc.13`,
+and `bobine 0.13.2` accepts `embroider >=0.15, <0.18`, so a build with `embed`
+and `pdf` keeps one `embroider` and one `ort`.
+
 0.21.4 fixes relationship traversal and failed-import reporting and adds
 single-signal search: `traverse` now follows only the relationship named by
 `relationship` (default `CONTAINS`; use `LINKS_TO` for linked concepts) and

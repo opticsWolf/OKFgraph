@@ -4,6 +4,23 @@ All notable changes to OKFgraph are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com); entries are grouped from
 commit history, newest first.
 
+## [Unreleased]
+
+### Pins
+
+- `embroider =0.17.2` — was `=0.17.1`. Every model open checks ONNX Runtime
+  presence and version (>= 1.27) before `ort` loads it, returning a clear error
+  naming the file, version and minimum instead of risking an `ort` panic; a
+  failed load is no longer cached, so `configure_runtime` can correct the path
+  in the same process. `runtime_info`/`runtime_report` gain `ort_problem`.
+  Same models and vector spaces.
+
+- `bobine =0.13.2` — was `=0.13.0`. 0.13.1 fixes embedded bitmap placement and
+  captioning (bottom-up PDF boxes flipped to top-down), restores vector figures
+  on the default `Auto` fast path, reports `missing_figure` when figure-looking
+  pages emit no picture, and honors `min_figure_area_pts` in the gallery;
+  0.13.2 moves its embroider pin to 0.17.2. Additive API/config changes.
+
 ## [0.21.4] — 2026-12-25
 
 ### Added

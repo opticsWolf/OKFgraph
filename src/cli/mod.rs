@@ -320,6 +320,9 @@ fn command_specs() -> Vec<Spec> {
                     .long("no-extract-images")
                     .action(ArgAction::SetFalse)
                     .default_value("true"),
+                number("render-dpi"),
+                decimal("min-figure-area-pts"),
+                toggle("no-append-unreferenced-images"),
                 text("type"),
                 repeat("extra", "KEY=VALUE"),
                 toggle("materialize"),
@@ -1398,6 +1401,11 @@ fn ingest_cmd(
         "extract_images".into(),
         Value::Bool(sub.get_flag("extract-images")),
     );
+    put_i64(&mut params, sub, "render-dpi");
+    put_f64(&mut params, sub, "min-figure-area-pts");
+    if sub.get_flag("no-append-unreferenced-images") {
+        params.insert("append_unreferenced_images".into(), Value::Bool(false));
+    }
     put_i64(&mut params, sub, "batch-size");
     put_bool(&mut params, sub, "prune-missing");
     put_bool(&mut params, sub, "force");
@@ -1442,6 +1450,8 @@ fn diff_params_key(name: &str) -> String {
         "concept-id" => "concept_id",
         "output-dir" => "output_dir",
         "routing-mode" => "routing_mode",
+        "render-dpi" => "render_dpi",
+        "min-figure-area-pts" => "min_figure_area_pts",
         "output-path" => "output_path",
         "source" => "source",
         "from_" => "from",
@@ -1789,5 +1799,41 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn cli_accepts_pdf_picture_settings_and_ingest_flags() {
+        let matches = command()
+            .try_get_matches_from([
+                "okf",
+                "--pdf-render-dpi",
+                "180",
+                "--pdf-min-figure-area-pts",
+                "50.5",
+                "--no-pdf-append-unreferenced-images",
+                "ingest",
+                "--kind",
+                "pdf",
+                "--pdf-path",
+                "doc.pdf",
+                "--render-dpi",
+                "200",
+                "--min-figure-area-pts",
+                "25.0",
+                "--no-append-unreferenced-images",
+            ])
+            .expect("cli parse");
+        let signal = cli_signal(&matches);
+        assert_eq!(signal["pdf_render_dpi"], json!(180));
+        assert_eq!(signal["pdf_min_figure_area_pts"], json!(50.5));
+        assert_eq!(signal["pdf_append_unreferenced_images"], json!(false));
+
+        let (_, sub) = matches.subcommand().unwrap();
+        assert_eq!(sub.get_one::<i64>("render-dpi").copied(), Some(200));
+        assert_eq!(
+            sub.get_one::<f64>("min-figure-area-pts").copied(),
+            Some(25.0)
+        );
+        assert!(sub.get_flag("no-append-unreferenced-images"));
     }
 }

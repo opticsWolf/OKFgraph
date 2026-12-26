@@ -403,16 +403,26 @@ recoverable for 24 hours before purge.
 The `okfgraph` wheel contains `okfgraph/_plugin/` with the native converter
 (`addons/pdf`, `bobine` linked in). The plugin exports the stable C ABI
 `okf_pdf_abi_version`, `okf_pdf_convert`, `okf_pdf_free`; the facade points
-`OKFGRAPH_PDF_PLUGIN` at it before the first router call. A wheel or source
-build without the plugin returns `CONVERSION_FAILED` with the install hint; a
-loaded plugin failure carries `fields.path` and `fields.converter`.
+`OKFGRAPH_PDF_PLUGIN` at it before the first router call. `okf_pdf_convert`
+accepts bobine's routing, device, precision and picture options
+(`extract_images`, `render_dpi`, `min_figure_area_pts`,
+`append_unreferenced_images`) and returns `HybridConverter::last_report()`
+beside `md_path`, `image_dir` and `page_count` so degraded runs and page issues
+(`model_fallback`, `missing_figure`, etc.) surface in `data.report` and
+`Envelope.warnings`. A wheel or source build without the plugin returns
+`CONVERSION_FAILED` with the install hint; a loaded plugin failure carries
+`fields.path` and `fields.converter`.
 
 ## Security and diagnostics
 
 `util::security` paths and SSRF rules, `util::extensions` scratch-DB load
 verification, and `util::crash` redacted crash reports are part of the core.
-`doctor` reports scored findings and portable `info` probes; host-specific
-probes are normalized only by name in the parity gate.
+Markdown image ingestion keeps the bundle-root boundary as the default and
+emits per-picture warnings (outside bundle root, not found, unsupported path)
+alongside `skipped_image_count` / `skipped_images`. `doctor` reports scored
+findings (including `missing_image` for unlinked markdown picture references)
+and portable `info` probes; host-specific probes are normalized only by name in
+the parity gate.
 
 ## Python boundary
 

@@ -6,6 +6,45 @@ commit history, newest first.
 
 ## [Unreleased]
 
+### Added
+
+- **PDF picture options in settings, CLI, MCP and `ingest`.** Bobine's
+  `render_dpi` (default `300`, `72..=600`), `min_figure_area_pts` (default
+  `100.0`, `>= 0`), and `append_unreferenced_images` (default `true`) are now
+  configurable via `[import]` settings (`pdf_render_dpi`,
+  `pdf_min_figure_area_pts`, `pdf_append_unreferenced_images`, global CLI flags
+  `--pdf-render-dpi`, `--pdf-min-figure-area-pts`,
+  `--no-pdf-append-unreferenced-images`, and `OKFGRAPH_PDF_*` env vars) and per
+  `ingest --kind pdf` call (`--render-dpi`, `--min-figure-area-pts`,
+  `--no-append-unreferenced-images`).
+
+- **`doctor` reports unlinked markdown image references (`missing_image`).**
+  Concepts whose markdown body links an image with no stored `ImageAsset` row
+  are flagged with the link and reason (outside bundle root, file not found,
+  unsupported path, or pending re-import).
+
+### Fixed
+
+- **PDF ingest surfaces bobine's conversion report and issues (#6).**
+  `okfgraph-pdf` now forwards `HybridConverter::last_report()` (`status`,
+  `pages_total`, `pages_done`, `pages_fast`, `pages_surgical`,
+  `pages_full_structure`, `issues`, `stage_timings`) through `pdf::Converted`
+  into `ingest kind="pdf"` (`data.report`). Degraded runs (`partial_success`,
+  `cancelled`) and page issues (`model_fallback`, `missing_figure`,
+  `image_extraction`, etc.) are surfaced as warnings in `data.warnings` and the
+  top-level envelope `warnings` instead of returning silent `ok: true` with an
+  empty warning list.
+
+- **Markdown ingest and import warn on skipped pictures (#7).** Local image
+  links that cannot be stored — outside the bundle root (including pictures
+  next to a markdown file outside the bundle root), missing files, absolute
+  drive paths, `file:` URIs, or invalid `okf-asset://` ids — now emit a warning
+  per skipped picture naming the link and reason in both op data and
+  `Envelope.warnings`, while keeping the outside-root safety refusal as the
+  default. `ingest kind="md"` reports `skipped_image_count` beside
+  `image_count`, and `import_file` / `import_files` / `import_bundle` include
+  `skipped_images` when any picture is skipped.
+
 ### Pins
 
 - `embroider =0.17.2` — was `=0.17.1`. Every model open checks ONNX Runtime

@@ -497,7 +497,7 @@ fn ingest_one(
         })
     } else {
         let id = parsed.id.clone();
-        commit(store, settings, embedder, pools, parsed).map(|()| id)
+        commit(store, settings, embedder, pools, parsed).map(|_| id)
     };
     let concept_id = match committed {
         Ok(concept_id) => concept_id,

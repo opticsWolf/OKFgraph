@@ -124,8 +124,19 @@ crate version. `null` means the engine is not compiled in. Plain
 form a program parses.
 
 `okf ingest --kind pdf --pdf-path` takes one or more files, folders, or
-`*?` patterns. Multiple matches are deduplicated and sorted; the result is a
-per-file `data.files` report and the first failure is the envelope error.
+`*?` patterns, plus optional `--routing-mode`, `--no-extract-images`,
+`--render-dpi` (72..=600), `--min-figure-area-pts` (>= 0), and
+`--no-append-unreferenced-images`. Multiple matches are deduplicated and
+sorted; the result is a per-file `data.files` report and the first failure is
+the envelope error. Each converted PDF includes bobine's `report` (`status`,
+`pages_total`, `pages_done`, `pages_fast`, `pages_surgical`,
+`pages_full_structure`, `issues`, `stage_timings`), and degraded runs or page
+issues (`model_fallback`, `missing_figure`, etc.) are surfaced in `warnings`.
+For markdown ingest/import, local pictures outside the bundle root, missing on
+disk, or using unsupported paths (`C:/...`, `file:...`, invalid `okf-asset://`)
+are skipped with one warning per picture (and reported in `skipped_image_count`
+/ `skipped_images` and `okf doctor`'s `missing_image` check); the outside-root
+safety refusal stays the default.
 
 **Image ingest and reembed (0.18.3).** `okf ingest --kind image --image-path
 F|DIR [--caption TEXT] [--concept-id ID] [--folder DIR] [--materialize]` turns
@@ -358,6 +369,8 @@ okf-mcp --connect http://127.0.0.1:8765   # proxy through owner
 | `mode` | Per-ingest image mode: `text`, `optional`, `omni` |
 | `extension_dir` | Directory with `libvector`/`libfts` extensions |
 | `allow_remote_images`, `allowed_image_domains` | SSRF opt-in and allowlist |
+| `pdf_device`, `pdf_precision`, `pdf_idle_seconds` | PDF converter device, precision and warm idle window |
+| `pdf_render_dpi`, `pdf_min_figure_area_pts`, `pdf_append_unreferenced_images` | Bobine PDF picture options: render DPI (`72..=600`), min figure area in pt² (`>= 0`), trailing unreferenced-image gallery |
 | `wal_mode` | Accepted for compatibility; no-op since 0.16.0 |
 
 Config file: `okfgraph.toml` in the working directory or user config dir.

@@ -50,7 +50,13 @@ const THOUGHTS_HONOURS: &[&str] = &[
     "related",
     "folder",
 ];
-const PDF_HONOURS: &[&str] = &["pdf_path", "output_dir"];
+const PDF_HONOURS: &[&str] = &[
+    "pdf_path",
+    "output_dir",
+    "render_dpi",
+    "min_figure_area_pts",
+    "append_unreferenced_images",
+];
 const IMAGE_HONOURS: &[&str] = &[
     "image_path",
     "caption",
@@ -326,12 +332,12 @@ fn commit(
     embedder: &EmbedderPool,
     pools: &Pools,
     parsed: Parsed,
-) -> Result<()> {
+) -> Result<Vec<crate::image_ingest::SkippedImage>> {
     let mut settings = settings.clone();
     settings.identity = "frontmatter".into();
     let engine = embedder.get(&settings)?;
     crate::ingest::pin_graph(store, &settings, engine.as_ref())?;
-    commit_parsed(
+    let skipped = commit_parsed(
         store,
         &settings,
         engine.as_ref(),
@@ -341,7 +347,8 @@ fn commit(
         true,
         true,
     )?;
-    finish_indexes(store)
+    finish_indexes(store)?;
+    Ok(skipped)
 }
 
 fn temp_markdown(text: &str) -> Result<PathBuf> {
@@ -764,13 +771,27 @@ fn materialize_parsed(
         .and_then(Json::as_str)
         .unwrap_or(&parsed.id)
         .to_string();
-    Ok(serde_json::json!({
+    let mut out = serde_json::json!({
         "concept_id": concept_id,
         "path": path_text,
         "materialized": true,
         "title": parsed.title,
         "tags": parsed.tags,
-    }))
+    });
+    if let Some(skipped) = report
+        .get("skipped_images")
+        .and_then(Json::as_object)
+        .and_then(|map| map.get(&concept_id))
+        .and_then(Json::as_i64)
+    {
+        out["skipped_image_count"] = Json::from(skipped);
+    }
+    if let Some(warnings) = report.get("warnings").and_then(Json::as_array) {
+        if !warnings.is_empty() {
+            out["warnings"] = Json::Array(warnings.clone());
+        }
+    }
+    Ok(out)
 }
 
 fn ingest_md(
@@ -854,17 +875,26 @@ fn ingest_md(
         out["lint_issues"] = lint_issues;
         return Ok(out);
     }
-    commit(store, settings, embedder, pools, parsed.clone())?;
+    let skipped = commit(store, settings, embedder, pools, parsed.clone())?;
     let (chunk_count, image_count) = counts(store, &parsed.id)?;
-    Ok(serde_json::json!({
+    let mut out = serde_json::json!({
         "concept_id": parsed.id,
         "title": parsed.title,
         "description": parsed.description,
         "tags": parsed.tags,
         "chunk_count": chunk_count,
         "image_count": image_count,
+        "skipped_image_count": skipped.len(),
         "lint_issues": lint_issues,
-    }))
+    });
+    if !skipped.is_empty() {
+        let warnings: Vec<Json> = skipped
+            .iter()
+            .map(|entry| Json::String(entry.warning()))
+            .collect();
+        out["warnings"] = Json::Array(warnings);
+    }
+    Ok(out)
 }
 
 fn ingest_bib(
@@ -1679,6 +1709,90 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+/// Apply per-call PDF picture-option overrides from `ingest` params onto a
+/// copy of `Settings`, validating ranges before the converter is invoked.
+fn pdf_settings_with_overrides(
+    settings: &Settings,
+    params: &Map<String, Json>,
+) -> Result<Settings> {
+    let mut out = settings.clone();
+    if let Some(raw) = params.get("render_dpi").filter(|v| !v.is_null()) {
+        let dpi = raw.as_i64().ok_or_else(|| {
+            OkfError::new("BAD_VALUE", "render_dpi must be an integer within 72..=600")
+                .op("ingest")
+                .field("render_dpi", raw.clone())
+        })?;
+        if !(72..=600).contains(&dpi) {
+            return Err(OkfError::new(
+                "BAD_VALUE",
+                format!("render_dpi must be within 72..=600, got {dpi}"),
+            )
+            .op("ingest")
+            .field("render_dpi", Json::from(dpi)));
+        }
+        out.pdf_render_dpi = dpi;
+    }
+    if let Some(raw) = params.get("min_figure_area_pts").filter(|v| !v.is_null()) {
+        let area = raw.as_f64().ok_or_else(|| {
+            OkfError::new(
+                "BAD_VALUE",
+                "min_figure_area_pts must be a finite number >= 0",
+            )
+            .op("ingest")
+            .field("min_figure_area_pts", raw.clone())
+        })?;
+        if !area.is_finite() || area < 0.0 {
+            return Err(OkfError::new(
+                "BAD_VALUE",
+                format!("min_figure_area_pts must be a finite number >= 0, got {area}"),
+            )
+            .op("ingest")
+            .field("min_figure_area_pts", raw.clone()));
+        }
+        out.pdf_min_figure_area_pts = area;
+    }
+    if let Some(raw) = params
+        .get("append_unreferenced_images")
+        .filter(|v| !v.is_null())
+    {
+        let append = raw.as_bool().ok_or_else(|| {
+            OkfError::new("BAD_VALUE", "append_unreferenced_images must be a boolean")
+                .op("ingest")
+                .field("append_unreferenced_images", raw.clone())
+        })?;
+        out.pdf_append_unreferenced_images = append;
+    }
+    Ok(out)
+}
+
+/// Build the `ingest kind="pdf"` response payload, preserving existing fields
+/// while forwarding bobine's conversion report and any conversion or import
+/// warnings.
+fn pdf_ingest_result(
+    converted: &pdf::Converted,
+    concept_ids: Json,
+    extra_warnings: &[String],
+) -> Json {
+    let mut out = serde_json::json!({
+        "md_path": converted.md_path.to_string_lossy(),
+        "concept_ids": concept_ids,
+        "image_dir": converted.image_dir.to_string_lossy(),
+        "page_count": converted.page_count,
+    });
+    let mut warnings = Vec::new();
+    if let Some(report) = &converted.report {
+        if let Ok(value) = serde_json::to_value(report) {
+            out["report"] = value;
+        }
+        warnings.extend(report.warnings());
+    }
+    warnings.extend(extra_warnings.iter().cloned());
+    if !warnings.is_empty() {
+        out["warnings"] = Json::Array(warnings.into_iter().map(Json::String).collect());
+    }
+    out
+}
+
 fn ingest_pdf(
     store: &Store,
     settings: &Settings,
@@ -1699,6 +1813,7 @@ fn ingest_pdf(
                 .field("path", Json::String(pdf_path.clone())),
         );
     }
+    let pdf_settings = pdf_settings_with_overrides(settings, params)?;
     let auto_import = params
         .get("auto_import")
         .and_then(Json::as_bool)
@@ -1720,7 +1835,7 @@ fn ingest_pdf(
     };
     fs::create_dir_all(&output_dir)?;
     let _temp_guard = auto_import.then(|| TempDir(output_dir.clone()));
-    let plugin = Plugin::load(settings)?;
+    let plugin = Plugin::load(&pdf_settings)?;
     let routing_mode = params
         .get("routing_mode")
         .and_then(Json::as_str)
@@ -1732,7 +1847,7 @@ fn ingest_pdf(
     let converted = plugin.convert(
         &source,
         &output_dir,
-        &pdf::config_with(settings, routing_mode, extract_images),
+        &pdf::config_with(&pdf_settings, routing_mode, extract_images),
     )?;
     // Python lint-fixes converter output before importing it.
     let converted_text = fs::read_to_string(&converted.md_path).map_err(|err| {
@@ -1750,7 +1865,7 @@ fn ingest_pdf(
     }
     if auto_import {
         let namespace = pdf_namespace(&source, &output_dir);
-        let mut import_settings = settings.clone();
+        let mut import_settings = pdf_settings.clone();
         // PDF work dirs are an ephemeral, aliased root: Python passes
         // `alias=@pdf-<hash>` to import_bundle so same-stem pages from
         // different PDFs cannot overwrite each other.
@@ -1779,19 +1894,20 @@ fn ingest_pdf(
             .get("concept_ids")
             .cloned()
             .unwrap_or_else(|| Json::Array(Vec::new()));
-        return Ok(serde_json::json!({
-            "md_path": converted.md_path.to_string_lossy(),
-            "concept_ids": concept_ids,
-            "image_dir": converted.image_dir.to_string_lossy(),
-            "page_count": converted.page_count,
-        }));
+        let import_warnings: Vec<String> = report
+            .get("warnings")
+            .and_then(Json::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Json::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Ok(pdf_ingest_result(&converted, concept_ids, &import_warnings));
     }
-    Ok(serde_json::json!({
-        "md_path": converted.md_path.to_string_lossy(),
-        "concept_ids": Json::Array(Vec::new()),
-        "image_dir": converted.image_dir.to_string_lossy(),
-        "page_count": converted.page_count,
-    }))
+    Ok(pdf_ingest_result(&converted, Json::Array(Vec::new()), &[]))
 }
 
 pub fn ingest(
@@ -1884,5 +2000,120 @@ mod tests {
         assert!(one.starts_with("pdf-"));
         assert_eq!(one.len(), 16);
         assert_ne!(one, pdf_namespace(&second, dir.path()));
+    }
+
+    #[test]
+    fn pdf_picture_options_validate_and_override_settings() {
+        let base = Settings::default();
+        let params: Map<String, Json> = serde_json::json!({
+            "kind": "pdf",
+            "pdf_path": "doc.pdf",
+            "render_dpi": 150,
+            "min_figure_area_pts": 250.5,
+            "append_unreferenced_images": false,
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        validate("pdf", &params).expect("pdf accepts picture params");
+
+        let overridden = pdf_settings_with_overrides(&base, &params).expect("valid overrides");
+        let cfg = pdf::config_with(&overridden, "always", true);
+        assert_eq!(cfg["render_dpi"], 150);
+        assert_eq!(cfg["min_figure_area_pts"], 250.5);
+        assert_eq!(cfg["append_unreferenced_images"], false);
+
+        for bad in [
+            serde_json::json!({"render_dpi": 71}),
+            serde_json::json!({"render_dpi": 601}),
+            serde_json::json!({"render_dpi": "high"}),
+            serde_json::json!({"min_figure_area_pts": -0.5}),
+            serde_json::json!({"min_figure_area_pts": "big"}),
+            serde_json::json!({"append_unreferenced_images": "no"}),
+        ] {
+            let map = bad.as_object().unwrap().clone();
+            let err = pdf_settings_with_overrides(&base, &map).expect_err("must refuse");
+            assert_eq!(err.code, "BAD_VALUE", "{bad}: {}", err.message);
+        }
+
+        // Non-PDF kinds refuse PDF picture params instead of ignoring them.
+        let md_params = serde_json::json!({"kind": "md", "md_path": "a.md", "render_dpi": 150})
+            .as_object()
+            .unwrap()
+            .clone();
+        let err = validate("md", &md_params).expect_err("md refuses render_dpi");
+        assert_eq!(err.code, "BAD_VALUE");
+        assert!(err.message.contains("render_dpi"), "{}", err.message);
+    }
+
+    #[test]
+    fn pdf_ingest_result_surfaces_report_and_warnings() {
+        let degraded = pdf::Converted {
+            md_path: PathBuf::from("out/book.md"),
+            image_dir: PathBuf::from("out/_assets"),
+            page_count: 2,
+            report: Some(pdf::ConversionReport {
+                status: "partial_success".into(),
+                pages_total: 2,
+                pages_done: 2,
+                pages_fast: 1,
+                pages_surgical: 0,
+                pages_full_structure: 1,
+                issues: vec![
+                    pdf::ConversionIssue {
+                        page: 0,
+                        kind: "model_fallback".into(),
+                        message: "pp_doclayout_plus_l.onnx missing".into(),
+                    },
+                    pdf::ConversionIssue {
+                        page: 1,
+                        kind: "missing_figure".into(),
+                        message: "figure caption without emitted image".into(),
+                    },
+                ],
+                stage_timings: vec![],
+            }),
+        };
+        let data = pdf_ingest_result(
+            &degraded,
+            serde_json::json!(["@pdf-123/book"]),
+            &["skipped image 'x.png' in '@pdf-123/book': file not found".into()],
+        );
+        assert_eq!(data["md_path"], "out/book.md");
+        assert_eq!(data["image_dir"], "out/_assets");
+        assert_eq!(data["page_count"], 2);
+        assert_eq!(data["concept_ids"], serde_json::json!(["@pdf-123/book"]));
+        assert_eq!(data["report"]["status"], "partial_success");
+        assert_eq!(data["report"]["pages_fast"], 1);
+        assert_eq!(data["report"]["pages_full_structure"], 1);
+        assert_eq!(data["report"]["issues"].as_array().unwrap().len(), 2);
+
+        let env = crate::error::Envelope::success("ingest", data);
+        assert_eq!(env.warnings.len(), 3);
+        assert!(env.warnings[0].contains("model_fallback"));
+        assert!(env.warnings[0].contains("page 1"));
+        assert!(env.warnings[1].contains("missing_figure"));
+        assert!(env.warnings[1].contains("page 2"));
+        assert!(env.warnings[2].contains("x.png"));
+
+        // Clean conversion keeps the report and emits no warnings.
+        let clean = pdf::Converted {
+            md_path: PathBuf::from("out/clean.md"),
+            image_dir: PathBuf::from("out/_assets"),
+            page_count: 1,
+            report: Some(pdf::ConversionReport {
+                status: "success".into(),
+                pages_total: 1,
+                pages_done: 1,
+                pages_fast: 1,
+                ..Default::default()
+            }),
+        };
+        let clean_data = pdf_ingest_result(&clean, serde_json::json!([]), &[]);
+        assert_eq!(clean_data["report"]["status"], "success");
+        assert!(clean_data.get("warnings").is_none());
+        assert!(crate::error::Envelope::success("ingest", clean_data)
+            .warnings
+            .is_empty());
     }
 }

@@ -332,13 +332,19 @@ pub struct Envelope {
 
 impl Envelope {
     pub fn success(op: impl Into<String>, data: Value) -> Self {
+        let warnings = collect_data_warnings(&data);
         Self {
             ok: true,
             op: op.into(),
             data,
-            warnings: Vec::new(),
+            warnings,
             error: None,
         }
+    }
+
+    pub fn with_warnings(mut self, warnings: Vec<String>) -> Self {
+        self.warnings = warnings;
+        self
     }
 
     pub fn failure(op: impl Into<String>, error: &OkfError) -> Self {
@@ -359,6 +365,57 @@ impl Envelope {
         serde_json::to_string_pretty(self)
             .map_err(|e| OkfError::internal(e.to_string(), "serde_json"))
     }
+}
+
+/// Extract human-readable string warnings carried by an op's result `data` so
+/// every envelope surface (`okf --json`, `okf serve`, `okf-mcp`, and clients
+/// proxying through `OpHttpClient`) surfaces them in `Envelope.warnings`.
+///
+/// Structured object arrays (such as `lint`'s `data.warnings` findings) are
+/// ignored because their elements are not strings.
+fn collect_data_warnings(data: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    match data {
+        Value::Object(map) => {
+            if let Some(Value::Array(items)) = map.get("warnings") {
+                for item in items {
+                    if let Some(text) = item.as_str() {
+                        out.push(text.to_string());
+                    }
+                }
+            } else if let Some(Value::Array(files)) = map.get("files") {
+                for entry in files {
+                    let prefix = entry.get("pdf_path").and_then(Value::as_str);
+                    if let Some(Value::Array(items)) =
+                        entry.get("result").and_then(|r| r.get("warnings"))
+                    {
+                        for item in items {
+                            if let Some(text) = item.as_str() {
+                                if let Some(path) = prefix {
+                                    out.push(format!("{path}: {text}"));
+                                } else {
+                                    out.push(text.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for entry in items {
+                if let Some(Value::Array(warnings)) = entry.get("warnings") {
+                    for item in warnings {
+                        if let Some(text) = item.as_str() {
+                            out.push(text.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 impl From<std::io::Error> for OkfError {
@@ -412,6 +469,39 @@ mod tests {
             json,
             r#"{"ok":true,"op":"read","data":{"id":"alpha"},"warnings":[],"error":null}"#
         );
+    }
+
+    #[test]
+    fn envelope_collects_string_warnings_from_op_data() {
+        let single = Envelope::success(
+            "ingest",
+            serde_json::json!({"concept_id": "note", "warnings": ["skipped image 'x.png'"]}),
+        );
+        assert_eq!(single.warnings, vec!["skipped image 'x.png'"]);
+
+        // Structured lint warnings (objects) stay in data only.
+        let lint = Envelope::success(
+            "lint",
+            serde_json::json!({"warnings": [{"file": "a.md", "rule": "missing_title", "message": "no title"}]}),
+        );
+        assert!(lint.warnings.is_empty());
+
+        // Single-file CLI import wraps the object in a one-element array.
+        let import_one = Envelope::success(
+            "import_file",
+            serde_json::json!([{"concept_id": "note", "images": 0, "warnings": ["skipped 'a.png'"]}]),
+        );
+        assert_eq!(import_one.warnings, vec!["skipped 'a.png'"]);
+
+        // Multi-PDF CLI ingest nests per-file results under `files`.
+        let batch = Envelope::success(
+            "ingest",
+            serde_json::json!({"files": [
+                {"pdf_path": "a.pdf", "ok": true, "result": {"warnings": ["model_fallback on page 1"]}},
+                {"pdf_path": "b.pdf", "ok": true, "result": {}}
+            ]}),
+        );
+        assert_eq!(batch.warnings, vec!["a.pdf: model_fallback on page 1"]);
     }
 
     #[test]

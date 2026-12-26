@@ -30,9 +30,65 @@ const VISION_CONTRACT: &str = "smart32/min262144/max1310720/bicubic-rgb";
 pub(crate) const ASSET_STORE_DIRNAME: &str = "_assets";
 const NAMESPACE: &str = "6f6b6661-0000-0000-0000-6f6b66617373";
 
+/// Why a markdown image reference was skipped instead of stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageSkipReason {
+    OutsideBundleRoot,
+    NotFound,
+    UnsupportedPath,
+    InvalidDataUri,
+    ReadError,
+}
+
+impl ImageSkipReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OutsideBundleRoot => "outside_bundle_root",
+            Self::NotFound => "not_found",
+            Self::UnsupportedPath => "unsupported_path",
+            Self::InvalidDataUri => "invalid_data_uri",
+            Self::ReadError => "read_error",
+        }
+    }
+}
+
+/// One markdown image reference skipped during ingestion.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SkippedImage {
+    pub concept_id: String,
+    pub src: String,
+    pub reason: ImageSkipReason,
+    pub detail: String,
+}
+
+impl SkippedImage {
+    /// Human-readable warning text surfaced in `Envelope.warnings`.
+    pub fn warning(&self) -> String {
+        format!(
+            "skipped image '{}' in '{}': {}",
+            self.src, self.concept_id, self.detail
+        )
+    }
+}
+
+/// Result of ingesting the images referenced by one concept.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageIngestReport {
+    pub stored: i64,
+    pub skipped: Vec<SkippedImage>,
+}
+
+enum LoadOutcome {
+    Loaded(Vec<u8>),
+    Skipped(ImageSkipReason, String),
+    RemoteMissing,
+}
+
 #[derive(Debug)]
 struct Extracted {
     asset_id: String,
+    src: String,
     index: usize,
     /// The id came from `okf-asset://`, so every document that references the
     /// same asset writes one row: its fallback caption may not name this
@@ -42,6 +98,7 @@ struct Extracted {
     filename: String,
     mime_type: String,
     data: Option<Vec<u8>>,
+    skip_reason: Option<(ImageSkipReason, String)>,
     remote: bool,
 }
 
@@ -88,7 +145,7 @@ pub(crate) fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn extract_refs(body: &str) -> Vec<(String, String)> {
+pub(crate) fn extract_refs(body: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut cursor = 0;
     while let Some(relative) = body[cursor..].find("![") {
@@ -173,7 +230,7 @@ fn okf_asset_id(src: &str) -> Option<String> {
     Some(ident.to_string())
 }
 
-fn asset_id(concept_id: &str, index: usize, src: &str) -> String {
+pub(crate) fn asset_id(concept_id: &str, index: usize, src: &str) -> String {
     if let Some(found) = okf_asset_id(src) {
         return found;
     }
@@ -592,27 +649,67 @@ fn fetch_remote(_url: &str, _patterns: &[String]) -> Option<Vec<u8>> {
     None
 }
 
-fn load_bytes(
+fn is_windows_drive_path(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn load_bytes_detailed(
     src: &str,
     search_dirs: &[PathBuf],
     bundle_root: Option<&Path>,
     settings: &Settings,
-) -> Option<Vec<u8>> {
+) -> LoadOutcome {
     if src.starts_with("data:") {
-        return decode_data_uri(src);
+        return match decode_data_uri(src) {
+            Some(bytes) => LoadOutcome::Loaded(bytes),
+            None => {
+                LoadOutcome::Skipped(ImageSkipReason::InvalidDataUri, "invalid data: URI".into())
+            }
+        };
     }
-    if let Some(id) = okf_asset_id(src) {
-        return asset_store_bytes(&id, search_dirs);
+    if src.starts_with("okf-asset://") {
+        let Some(id) = okf_asset_id(src) else {
+            return LoadOutcome::Skipped(
+                ImageSkipReason::UnsupportedPath,
+                "unsupported path (invalid okf-asset:// id)".into(),
+            );
+        };
+        return match asset_store_bytes(&id, search_dirs) {
+            Some(bytes) => LoadOutcome::Loaded(bytes),
+            None => LoadOutcome::Skipped(
+                ImageSkipReason::NotFound,
+                "asset not found in _assets".into(),
+            ),
+        };
     }
     if remote_src(src) {
         if !settings.allow_remote_images {
-            return None;
+            return LoadOutcome::RemoteMissing;
         }
-        return fetch_remote(src, &settings.allowed_image_domains);
+        return match fetch_remote(src, &settings.allowed_image_domains) {
+            Some(bytes) => LoadOutcome::Loaded(bytes),
+            None => LoadOutcome::RemoteMissing,
+        };
     }
     let lower = src.to_ascii_lowercase();
-    if lower.starts_with("file:") || (lower.contains(':') && !lower.starts_with('/')) {
-        return None;
+    if lower.starts_with("file:") {
+        return LoadOutcome::Skipped(
+            ImageSkipReason::UnsupportedPath,
+            "unsupported path (file: URIs are not supported)".into(),
+        );
+    }
+    if is_windows_drive_path(src) {
+        return LoadOutcome::Skipped(
+            ImageSkipReason::UnsupportedPath,
+            "unsupported path (absolute drive paths are not supported; use a path inside the bundle root)".into(),
+        );
+    }
+    if lower.contains(':') && !lower.starts_with('/') {
+        return LoadOutcome::Skipped(
+            ImageSkipReason::UnsupportedPath,
+            "unsupported path (URI scheme or ':' is not supported)".into(),
+        );
     }
     let local = percent_decode(src);
     let candidate = PathBuf::from(&local);
@@ -624,14 +721,64 @@ fn load_bytes(
             .map(|base| base.join(&candidate))
             .collect()
     };
+    let mut outside_root: Option<PathBuf> = None;
+    let mut read_error: Option<std::io::Error> = None;
     for path in candidates {
-        if path.is_file() && within_root(&path, bundle_root) {
-            if let Ok(data) = fs::read(path) {
-                return Some(data);
+        if path.is_file() {
+            if within_root(&path, bundle_root) {
+                match fs::read(&path) {
+                    Ok(data) => return LoadOutcome::Loaded(data),
+                    Err(err) => {
+                        if read_error.is_none() {
+                            read_error = Some(err);
+                        }
+                    }
+                }
+            } else if outside_root.is_none() {
+                outside_root = Some(path);
             }
         }
     }
-    None
+    if let Some(err) = read_error {
+        return LoadOutcome::Skipped(
+            ImageSkipReason::ReadError,
+            format!("could not read image file: {err}"),
+        );
+    }
+    if outside_root.is_some() {
+        let detail = match bundle_root {
+            Some(root) => format!("outside the bundle root '{}'", root.display()),
+            None => "outside the bundle root".into(),
+        };
+        return LoadOutcome::Skipped(ImageSkipReason::OutsideBundleRoot, detail);
+    }
+    LoadOutcome::Skipped(ImageSkipReason::NotFound, "file not found".into())
+}
+
+/// Diagnose why an image link in a concept's markdown body has no stored asset.
+/// Returns `None` when the image can now be loaded from disk (e.g. added after
+/// import and waiting for a re-import).
+pub(crate) fn diagnose_unlinked_image(
+    src: &str,
+    base_dir: Option<&Path>,
+    root: Option<&Path>,
+    settings: &Settings,
+) -> Option<(ImageSkipReason, String)> {
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    for dir in [base_dir, root].into_iter().flatten() {
+        let dir = dir.to_path_buf();
+        if !search_dirs.contains(&dir) {
+            search_dirs.push(dir);
+        }
+    }
+    match load_bytes_detailed(src, &search_dirs, root, settings) {
+        LoadOutcome::Loaded(_) => None,
+        LoadOutcome::Skipped(reason, detail) => Some((reason, detail)),
+        LoadOutcome::RemoteMissing => Some((
+            ImageSkipReason::UnsupportedPath,
+            "remote image could not be fetched".into(),
+        )),
+    }
 }
 
 fn fallback_caption(img: &Extracted, concept_id: &str) -> String {
@@ -683,16 +830,24 @@ fn extract_images(
         .map(|(offset, (alt, src))| {
             let index = offset + 1;
             let filename = filename_from_src(&src);
-            let data = load_bytes(&src, &search_dirs, root, settings);
+            let (data, skip_reason) = match load_bytes_detailed(&src, &search_dirs, root, settings)
+            {
+                LoadOutcome::Loaded(bytes) => (Some(bytes), None),
+                LoadOutcome::Skipped(reason, detail) => (None, Some((reason, detail))),
+                LoadOutcome::RemoteMissing => (None, None),
+            };
+            let remote = remote_src(&src);
             Extracted {
                 asset_id: asset_id(concept_id, index, &src),
-                index,
                 shared: okf_asset_id(&src).is_some(),
+                src,
+                index,
                 alt_text: if alt.is_empty() { None } else { Some(alt) },
                 mime_type: sniff_mime(data.as_deref(), &filename),
                 filename,
                 data,
-                remote: remote_src(&src),
+                skip_reason,
+                remote,
             }
         })
         .collect()
@@ -1164,10 +1319,6 @@ fn caption_hash_and_vector(
 /// Ingest the images referenced by one concept. Returns the number of linked
 /// assets, matching Python's `stats["total"] - stats["skipped"]`.
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(
-    not(any(feature = "vision", feature = "external")),
-    allow(unused_variables)
-)]
 pub fn ingest_concept_images(
     store: &Store,
     settings: &Settings,
@@ -1178,9 +1329,32 @@ pub fn ingest_concept_images(
     base_dir: Option<&Path>,
     root: Option<&Path>,
 ) -> Result<i64> {
+    ingest_concept_images_report(
+        store, settings, engine, pools, concept_id, body, base_dir, root,
+    )
+    .map(|report| report.stored)
+}
+
+/// Ingest the images referenced by one concept, returning both the stored count
+/// and structured details for every skipped image reference.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    not(any(feature = "vision", feature = "external")),
+    allow(unused_variables)
+)]
+pub fn ingest_concept_images_report(
+    store: &Store,
+    settings: &Settings,
+    engine: &dyn Embedder,
+    pools: &Pools,
+    concept_id: &str,
+    body: &str,
+    base_dir: Option<&Path>,
+    root: Option<&Path>,
+) -> Result<ImageIngestReport> {
     let images = extract_images(concept_id, body, base_dir, root, settings);
     if images.is_empty() && store.list_images(concept_id)?.is_empty() {
-        return Ok(0);
+        return Ok(ImageIngestReport::default());
     }
     let total = images.len();
     #[cfg_attr(
@@ -1241,14 +1415,24 @@ pub fn ingest_concept_images(
         }
     }
     let mut planned = BTreeSet::new();
-    let mut skip = 0;
+    let mut skipped: Vec<SkippedImage> = Vec::new();
     let mut pending: Vec<(Extracted, Route, String, String, Vec<f32>)> = Vec::new();
     for img in images {
         let known = store.image_asset_fingerprint(&img.asset_id)?;
         // Like Python, a failed remote fetch still creates a caption-row
         // asset so the next import retries instead of forgetting the ref.
         if img.data.is_none() && !img.remote && known.as_ref().is_none_or(|state| !state.has_data) {
-            skip += 1;
+            let (reason, detail) = img
+                .skip_reason
+                .unwrap_or_else(|| (ImageSkipReason::NotFound, "file not found".into()));
+            let entry = SkippedImage {
+                concept_id: concept_id.to_string(),
+                src: img.src,
+                reason,
+                detail,
+            };
+            tracing::warn!("{}", entry.warning());
+            skipped.push(entry);
             continue;
         }
         let (mut route, mut caption) = route_and_caption(&img, &settings.mode, concept_id);
@@ -1403,7 +1587,10 @@ pub fn ingest_concept_images(
             }
         }
     }
-    Ok((total - skip) as i64)
+    Ok(ImageIngestReport {
+        stored: (total - skipped.len()) as i64,
+        skipped,
+    })
 }
 
 #[cfg(test)]
@@ -1417,12 +1604,14 @@ mod tests {
         use super::{caption_route, route_and_caption, Extracted, Route};
         let img = |alt: Option<&str>, shared: bool| Extracted {
             asset_id: "a".into(),
+            src: "chart.png".into(),
             index: 2,
             shared,
             alt_text: alt.map(str::to_string),
             filename: "chart.png".into(),
             mime_type: "image/png".into(),
             data: Some(vec![0x89, b'P', b'N', b'G']),
+            skip_reason: None,
             remote: false,
         };
         // omni ignores alt text for the route, but the row keeps it as caption.

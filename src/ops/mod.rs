@@ -774,6 +774,8 @@ impl Router {
         let last = batches.len() - 1;
         let mut concept_ids = Vec::new();
         let mut images = Map::new();
+        let mut skipped_images = Map::new();
+        let mut warnings = Vec::new();
         let mut failed = Vec::new();
         let mut done = 0usize;
         let mut stopped = false;
@@ -805,6 +807,16 @@ impl Router {
             if let Some(Json::Object(counts)) = report.get("images") {
                 images.extend(counts.clone());
             }
+            if let Some(Json::Object(skipped)) = report.get("skipped_images") {
+                for (key, value) in skipped {
+                    let add = value.as_i64().unwrap_or(0);
+                    let current = skipped_images.get(key).and_then(Json::as_i64).unwrap_or(0);
+                    skipped_images.insert(key.clone(), Json::from(current + add));
+                }
+            }
+            if let Some(Json::Array(items)) = report.get("warnings") {
+                warnings.extend(items.iter().cloned());
+            }
             if let Some(Json::Array(files)) = report.get("failed") {
                 failed.extend(files.iter().cloned());
             }
@@ -821,6 +833,12 @@ impl Router {
             "concept_ids": concept_ids,
             "images": images,
         });
+        if !skipped_images.is_empty() {
+            report["skipped_images"] = Json::Object(skipped_images);
+        }
+        if !warnings.is_empty() {
+            report["warnings"] = Json::Array(warnings);
+        }
         if !failed.is_empty() {
             report["failed"] = Json::Array(failed);
         }
@@ -2701,10 +2719,25 @@ impl Router {
             .and_then(|images| images.get(&id))
             .and_then(Json::as_i64)
             .unwrap_or(0);
-        Ok(serde_json::json!({
+        let skipped_images = report
+            .get("skipped_images")
+            .and_then(Json::as_object)
+            .and_then(|skipped| skipped.get(&id))
+            .and_then(Json::as_i64)
+            .unwrap_or(0);
+        let mut out = serde_json::json!({
             "concept_id": id,
             "images": images,
-        }))
+        });
+        if skipped_images > 0 {
+            out["skipped_images"] = Json::from(skipped_images);
+        }
+        if let Some(warnings) = report.get("warnings").and_then(Json::as_array) {
+            if !warnings.is_empty() {
+                out["warnings"] = Json::Array(warnings.clone());
+            }
+        }
+        Ok(out)
     }
 
     pub fn settings(&self) -> &Settings {
@@ -3396,7 +3429,7 @@ impl Router {
 
         let concepts = self.store.query(
             "MATCH (c:Concept) RETURN c.id AS id, c.title AS title, \
-             c.description AS description, c.timestamp AS timestamp",
+             c.description AS description, c.timestamp AS timestamp, c.body AS body",
             vec![],
         )?;
         let live_ids: BTreeSet<String> = concepts
@@ -3631,9 +3664,64 @@ impl Router {
             degrees.entry(dst.to_string()).or_default().1 += 1;
         }
 
+        let linked_assets: BTreeSet<(String, String)> = self
+            .store
+            .query(
+                "MATCH (c:Concept)-[:INCLUDES_ASSET]->(i:ImageAsset) \
+                 RETURN c.id AS cid, i.id AS aid",
+                vec![],
+            )?
+            .into_iter()
+            .filter_map(|row| {
+                let cid = row.get("cid").and_then(Json::as_str)?;
+                let aid = row.get("aid").and_then(Json::as_str)?;
+                Some((cid.to_string(), aid.to_string()))
+            })
+            .collect();
+        let configured_roots = crate::roots::Roots::from_settings(&self.settings);
+
         let now = utc_now_datetime();
         for row in &concepts {
             let cid = row.get("id").and_then(Json::as_str).unwrap_or("");
+            if let Some(body) = row.get("body").and_then(Json::as_str) {
+                let refs = crate::image_ingest::extract_refs(body);
+                if !refs.is_empty() {
+                    let (alias, _) = crate::roots::split_namespaced(cid);
+                    let bundle_root = configured_roots
+                        .root_for_alias(&alias)
+                        .or_else(|| self.settings.bundle_root.as_deref().map(Path::new));
+                    let base_dir: Option<PathBuf> = self
+                        .store
+                        .file_hash_keys_for_concept(cid)
+                        .ok()
+                        .and_then(|keys| {
+                            keys.iter()
+                                .flat_map(|key| self.store.resolve_file_paths(key))
+                                .find(|path| path.is_file())
+                                .and_then(|path| path.parent().map(Path::to_path_buf))
+                        });
+                    for (offset, (_alt, src)) in refs.into_iter().enumerate() {
+                        let aid = crate::image_ingest::asset_id(cid, offset + 1, &src);
+                        if !linked_assets.contains(&(cid.to_string(), aid)) {
+                            let message = match crate::image_ingest::diagnose_unlinked_image(
+                                &src,
+                                base_dir.as_deref(),
+                                bundle_root,
+                                &self.settings,
+                            ) {
+                                Some((_, detail)) => {
+                                    format!("image '{}' was skipped: {detail}", src)
+                                }
+                                None => format!(
+                                    "image '{}' is not stored in the graph (re-import to index it)",
+                                    src
+                                ),
+                            };
+                            add(cid, "warn", "missing_image", message);
+                        }
+                    }
+                }
+            }
             if cid.ends_with("index") || cid.ends_with("log") {
                 continue;
             }
@@ -3706,6 +3794,7 @@ impl Router {
             ("ambiguous_link", 3, 15),
             ("orphan_hash", 5, 30),
             ("orphan", 2, 20),
+            ("missing_image", 2, 20),
             ("duplicate_title", 3, 15),
             ("stale", 1, 10),
             ("missing_description", 1, 15),
@@ -11094,5 +11183,190 @@ mod tests {
             )
             .expect("job");
         assert_eq!(job["failed"].as_array().expect("failed").len(), 1);
+    }
+
+    #[test]
+    fn markdown_ingest_import_and_doctor_surface_skipped_pictures() {
+        const PNG_1X1: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00,
+            0x00, 0xb5, 0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, b'I', b'D', b'A', b'T', 0x78,
+            0xda, 0x63, 0xfc, 0xff, 0x1f, 0x00, 0x03, 0x03, 0x02, 0x00, 0xee, 0x9c, 0x0b, 0x42,
+            0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+        ];
+
+        let root_tmp = tempfile::tempdir().expect("temp dir");
+        let pictures = root_tmp.path().join("pictures");
+        let bundle = root_tmp.path().join("kb").join("bundle");
+        let external_dir = root_tmp.path().join("outside_md");
+        std::fs::create_dir_all(&pictures).unwrap();
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::create_dir_all(&external_dir).unwrap();
+
+        std::fs::write(pictures.join("outside.png"), PNG_1X1).unwrap();
+        std::fs::write(bundle.join("inside.png"), PNG_1X1).unwrap();
+        std::fs::write(external_dir.join("beside.png"), PNG_1X1).unwrap();
+
+        let note = bundle.join("note.md");
+        std::fs::write(
+            &note,
+            "# Note\n\n![inside](inside.png)\n\n![outside](../../pictures/outside.png)\n\n![missing](missing.png)\n\n![abs](C:/pictures/outside.png)\n",
+        )
+        .unwrap();
+        let clean_note = bundle.join("clean.md");
+        std::fs::write(&clean_note, "# Clean\n\n![inside](inside.png)\n").unwrap();
+        let external_note = external_dir.join("external.md");
+        std::fs::write(&external_note, "# External\n\n![beside](beside.png)\n").unwrap();
+
+        let make_router = |name: &str| {
+            let db_path = root_tmp.path().join("kb").join(name);
+            Store::init(&db_path, REEMBED_DIM).expect("init");
+            let settings = Settings {
+                db_path: db_path.to_string_lossy().into_owned(),
+                bundle_root: Some(bundle.to_string_lossy().into_owned()),
+                embedding_dim: REEMBED_DIM,
+                model_id: "test/text-new".into(),
+                enable_chunking: false,
+                ..Settings::default()
+            };
+            let router = Router::open(&settings).expect("router");
+            router.preload_embedder(Arc::new(StubTextEngine {
+                model_id: "test/text-new".into(),
+                space: Some(engine_space("test/text-new")),
+            }));
+            router
+        };
+
+        // 1. `okf ingest --kind md` on a note inside the bundle root.
+        let r_ingest = make_router("ingest.db");
+        let md_res = call_json(
+            &r_ingest,
+            "ingest",
+            serde_json::json!({
+                "kind": "md",
+                "md_path": note.to_string_lossy(),
+                "concept_id": "note",
+            }),
+        )
+        .expect("ingest md");
+        assert_eq!(md_res["image_count"], 1);
+        assert_eq!(md_res["skipped_image_count"], 3);
+        let env = crate::error::Envelope::success("ingest", md_res);
+        assert_eq!(env.warnings.len(), 3, "{:?}", env.warnings);
+        assert!(
+            env.warnings
+                .iter()
+                .any(|w| w.contains("../../pictures/outside.png")
+                    && w.contains("outside the bundle root")),
+            "{:?}",
+            env.warnings
+        );
+        assert!(
+            env.warnings
+                .iter()
+                .any(|w| w.contains("missing.png") && w.contains("file not found")),
+            "{:?}",
+            env.warnings
+        );
+        assert!(
+            env.warnings
+                .iter()
+                .any(|w| w.contains("C:/pictures/outside.png") && w.contains("unsupported path")),
+            "{:?}",
+            env.warnings
+        );
+
+        // 2. `okf ingest --kind md` on a markdown file outside the bundle root
+        //    with a picture sitting beside it.
+        let ext_res = call_json(
+            &r_ingest,
+            "ingest",
+            serde_json::json!({
+                "kind": "md",
+                "md_path": external_note.to_string_lossy(),
+                "concept_id": "external",
+            }),
+        )
+        .expect("ingest external md");
+        assert_eq!(ext_res["image_count"], 0);
+        assert_eq!(ext_res["skipped_image_count"], 1);
+        let ext_env = crate::error::Envelope::success("ingest", ext_res);
+        assert_eq!(ext_env.warnings.len(), 1);
+        assert!(
+            ext_env.warnings[0].contains("beside.png")
+                && ext_env.warnings[0].contains("outside the bundle root"),
+            "{:?}",
+            ext_env.warnings
+        );
+
+        // 3. Clean markdown note emits no warnings and skipped_image_count == 0.
+        let clean_res = call_json(
+            &r_ingest,
+            "ingest",
+            serde_json::json!({
+                "kind": "md",
+                "md_path": clean_note.to_string_lossy(),
+                "concept_id": "clean",
+            }),
+        )
+        .expect("ingest clean md");
+        assert_eq!(clean_res["image_count"], 1);
+        assert_eq!(clean_res["skipped_image_count"], 0);
+        assert!(clean_res.get("warnings").is_none(), "{clean_res}");
+
+        // 4. `okf import FILE` (`import_file`).
+        let r_file = make_router("import_file.db");
+        let file_res = call_json(
+            &r_file,
+            "import_file",
+            serde_json::json!({"file_path": note.to_string_lossy()}),
+        )
+        .expect("import_file");
+        assert_eq!(file_res["images"], 1);
+        assert_eq!(file_res["skipped_images"], 3);
+        let file_env =
+            crate::error::Envelope::success("import_file", serde_json::json!([file_res]));
+        assert_eq!(file_env.warnings.len(), 3, "{:?}", file_env.warnings);
+
+        let clean_file_res = call_json(
+            &r_file,
+            "import_file",
+            serde_json::json!({"file_path": clean_note.to_string_lossy()}),
+        )
+        .expect("import_file clean");
+        assert_eq!(clean_file_res["images"], 1);
+        assert!(clean_file_res.get("skipped_images").is_none());
+        assert!(clean_file_res.get("warnings").is_none());
+
+        // 5. `okf import --all` (`import_bundle`) + `okf doctor`.
+        let r_bundle = make_router("import_bundle.db");
+        let bundle_res =
+            call_json(&r_bundle, "import_bundle", serde_json::json!({})).expect("import_bundle");
+        assert_eq!(bundle_res["images"]["note"], 1);
+        assert_eq!(bundle_res["skipped_images"]["note"], 3);
+        assert!(bundle_res["skipped_images"].get("clean").is_none());
+        let bundle_env = crate::error::Envelope::success("import_bundle", bundle_res);
+        assert_eq!(bundle_env.warnings.len(), 3, "{:?}", bundle_env.warnings);
+
+        // `okf doctor` reports the 3 missing images on `note` and none on `clean`.
+        let doc = call_json(&r_bundle, "doctor", serde_json::json!({})).expect("doctor");
+        let missing: Vec<&Json> = doc["report"]["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .filter(|f| f["rule"] == "missing_image")
+            .collect();
+        assert_eq!(missing.len(), 3, "{missing:?}");
+        assert!(missing.iter().all(|f| f["path"] == "note"));
+        assert!(missing.iter().any(|f| f["message"]
+            .as_str()
+            .unwrap()
+            .contains("outside the bundle root")));
+        assert!(missing
+            .iter()
+            .any(|f| f["message"].as_str().unwrap().contains("file not found")));
+        assert!(missing
+            .iter()
+            .any(|f| f["message"].as_str().unwrap().contains("unsupported path")));
     }
 }

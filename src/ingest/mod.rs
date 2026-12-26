@@ -114,7 +114,7 @@ pub fn import_files_with_root(
             }
         }
     }
-    commit_parsed(
+    let skipped = commit_parsed(
         store,
         settings,
         engine.as_ref(),
@@ -124,10 +124,15 @@ pub fn import_files_with_root(
         false,
         rebuild != RebuildPolicy::Defer,
     )?;
-    let detail = if failed.is_empty() {
+    let mut detail = Map::new();
+    if !failed.is_empty() {
+        detail.insert("failed".into(), Json::Array(failed));
+    }
+    attach_skipped_images(&mut detail, &skipped);
+    let detail = if detail.is_empty() {
         Json::Null
     } else {
-        serde_json::json!({ "failed": failed })
+        Json::Object(detail)
     };
     import_report(store, &parsed, detail)
 }
@@ -308,7 +313,7 @@ fn import_bundle_one(
             .iter()
             .map(|item| item.id.clone())
             .collect::<Vec<_>>();
-        if !parsed.is_empty() {
+        let skipped = if !parsed.is_empty() {
             commit_parsed(
                 store,
                 settings,
@@ -318,10 +323,13 @@ fn import_bundle_one(
                 Some(&root),
                 true,
                 options.rebuild != RebuildPolicy::Defer,
-            )?;
-        } else if options.rebuild != RebuildPolicy::Defer {
-            finish_indexes(store)?;
-        }
+            )?
+        } else {
+            if options.rebuild != RebuildPolicy::Defer {
+                finish_indexes(store)?;
+            }
+            Vec::new()
+        };
         let mut images = Map::new();
         for item in &parsed {
             images.insert(
@@ -330,13 +338,17 @@ fn import_bundle_one(
             );
         }
         parsed.clear();
-        return Ok(serde_json::json!({
+        let mut out = serde_json::json!({
             "concept_ids": concept_ids,
             "images": images,
             "duplicates": [],
             "moved": [],
             "delta": {"changed_dirs": 0, "queued": 0, "actually_changed": 0},
-        }));
+        });
+        if let Some(object) = out.as_object_mut() {
+            attach_skipped_images(object, &skipped);
+        }
+        return Ok(out);
     }
 
     let files = walk_source_files(&root)?;
@@ -501,8 +513,8 @@ fn import_bundle_one(
         }
     }
 
-    if !parsed.is_empty() {
-        commit_parsed(
+    let skipped = if !parsed.is_empty() {
+        let skipped = commit_parsed(
             store,
             settings,
             engine.as_ref(),
@@ -522,9 +534,11 @@ fn import_bundle_one(
         for (path, (hash, cid, dir)) in file_hashes {
             store.set_file_hash(&path, &hash, &cid, &dir)?;
         }
+        skipped
     } else {
         finish_indexes(store)?;
-    }
+        Vec::new()
+    };
     // Python drops the parent DirHash of any failed file so the next run
     // retries that directory instead of treating the bad bytes as stable.
     for dir in failed_dirs {
@@ -559,6 +573,7 @@ fn import_bundle_one(
             );
         }
         object.insert("images".into(), Json::Object(images));
+        attach_skipped_images(object, &skipped);
     }
     Ok(detail)
 }
@@ -632,6 +647,8 @@ pub fn import_bundle(
 
     let mut concept_ids = Vec::new();
     let mut images = Map::new();
+    let mut skipped_images = Map::new();
+    let mut warnings = Vec::new();
     let mut duplicates = Vec::new();
     let mut moved = Vec::new();
     let mut delta = serde_json::json!({"changed_dirs": 0, "queued": 0, "actually_changed": 0});
@@ -661,6 +678,16 @@ pub fn import_bundle(
                     images.insert(key.clone(), value.clone());
                 }
             }
+            if let Some(items) = object.get("skipped_images").and_then(Json::as_object) {
+                for (key, value) in items {
+                    let add = value.as_i64().unwrap_or(0);
+                    let current = skipped_images.get(key).and_then(Json::as_i64).unwrap_or(0);
+                    skipped_images.insert(key.clone(), Json::from(current + add));
+                }
+            }
+            if let Some(items) = object.get("warnings").and_then(Json::as_array) {
+                warnings.extend(items.iter().cloned());
+            }
             if let Some(items) = object.get("duplicates").and_then(Json::as_array) {
                 duplicates.extend(items.iter().cloned());
             }
@@ -679,13 +706,22 @@ pub fn import_bundle(
         }
     }
     let _ = imported_any;
-    Ok(serde_json::json!({
+    let mut out = serde_json::json!({
         "concept_ids": concept_ids,
         "images": images,
         "duplicates": duplicates,
         "moved": moved,
         "delta": delta,
-    }))
+    });
+    if let Some(object) = out.as_object_mut() {
+        if !skipped_images.is_empty() {
+            object.insert("skipped_images".into(), Json::Object(skipped_images));
+        }
+        if !warnings.is_empty() {
+            object.insert("warnings".into(), Json::Array(warnings));
+        }
+    }
+    Ok(out)
 }
 
 fn alias_for_path(settings: &Settings, path: &Path) -> String {
@@ -715,7 +751,7 @@ pub(crate) fn commit_parsed(
     root: Option<&Path>,
     bulk: bool,
     finish: bool,
-) -> Result<()> {
+) -> Result<Vec<crate::image_ingest::SkippedImage>> {
     let ids: Vec<&str> = parsed.iter().map(|item| item.id.as_str()).collect();
     let incoming = if ids.is_empty() {
         Vec::new()
@@ -735,17 +771,44 @@ pub(crate) fn commit_parsed(
     }
     create_directories(store, parsed)?;
     repair_links(store, &BTreeSet::new())?;
+    let mut skipped_images = Vec::new();
     for item in parsed {
         let base_dir = item.path.parent();
         let image_root = item.source_root.as_deref().or(root);
-        crate::image_ingest::ingest_concept_images(
+        let report = crate::image_ingest::ingest_concept_images_report(
             store, settings, engine, pools, &item.id, &item.body, base_dir, image_root,
         )?;
+        skipped_images.extend(report.skipped);
     }
     if finish {
         finish_indexes(store)?;
     }
-    Ok(())
+    Ok(skipped_images)
+}
+
+fn attach_skipped_images(
+    target: &mut Map<String, Json>,
+    skipped: &[crate::image_ingest::SkippedImage],
+) {
+    if skipped.is_empty() {
+        return;
+    }
+    let mut counts: BTreeMap<String, i64> = BTreeMap::new();
+    let mut warnings = Vec::with_capacity(skipped.len());
+    for entry in skipped {
+        *counts.entry(entry.concept_id.clone()).or_default() += 1;
+        warnings.push(Json::String(entry.warning()));
+    }
+    target.insert(
+        "skipped_images".into(),
+        Json::Object(
+            counts
+                .into_iter()
+                .map(|(k, v)| (k, Json::from(v)))
+                .collect(),
+        ),
+    );
+    target.insert("warnings".into(), Json::Array(warnings));
 }
 
 fn import_report(store: &Store, parsed: &[Parsed], detail: Json) -> Result<Json> {

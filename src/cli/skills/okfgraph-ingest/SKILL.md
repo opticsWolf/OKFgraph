@@ -77,21 +77,28 @@ re-extracting it from files.
   per-file). `mode=text` captions the row; `omni` uses the vision lane when
   it is paired with the text model. `materialize=true` also writes
   `<concept_id>.md` under the bundle root.
-- `kind="pdf"`: `pdf_path` (+ `routing_mode`, `extract_images`, `mode`),
+- `kind="pdf"`: `pdf_path` (+ `routing_mode`, `extract_images`, `render_dpi`,
+  `min_figure_area_pts`, `append_unreferenced_images`, `mode`),
   one file per call — folders and patterns are CLI-only, so for many files
   suggest `okf ingest --kind pdf --pdf-path DIR` to the user. A file bobine can't convert is `CONVERSION_FAILED` (that file only:
-  tell the user, move on), not a bug to retry.
+  tell the user, move on), not a bug to retry. Check `data.report` and
+  `warnings` for degraded runs (`partial_success`, `model_fallback`,
+  `missing_figure`).
 - Omitted `mode` follows the configured `[import] mode` (default `text`).
 - `data` per kind: md → `{concept_id, title, chunk_count, image_count,
-  lint_issues, ...}`; thoughts → `{concept_id, topic, chunk_count, ...}`;
-  pdf → `{concept_ids, page_count, md_path, image_dir}`;
+  skipped_image_count, lint_issues, ...}`; thoughts → `{concept_id, topic, chunk_count, ...}`;
+  pdf → `{concept_ids, page_count, md_path, image_dir, report}`;
   bib → `{concept_ids, entry_count, skipped_entries}`; image →
   `{concept_id, asset_id, route, image_count, ...}` (a directory → `{images,
   skipped}`). Params that
   belong to another kind are refused, not ignored.
 - md ingest never modifies `md_path`: `lint_issues` (`fixable_count`,
   `unfixable_count`, `error_count`) is a report only. `image_count` counts
-  real `![alt](src)` images resolved next to the file (or remote).
+  real `![alt](src)` images resolved inside the bundle root (or remote);
+  pictures skipped because they lie outside the bundle root, are missing, or
+  use an unsupported path (`C:/...`, `file:...`) increment
+  `skipped_image_count` and emit one warning each (copy external pictures into
+  the bundle root before importing if you want them stored).
 - Ingest is not content-idempotent: ingesting the same reasoning under a
   new id mints a new concept. Exception: `kind="bib"` re-imports upsert
   by stable `refs/<key>` IDs — the same file twice is a refresh, not
@@ -113,14 +120,17 @@ re-extracting it from files.
 - `--kind image --image-path F|DIR [--caption TEXT] [--concept-id ID]
   [--folder DIR] [--materialize]` — one concept per image; the same image
   twice is a refresh, not a dupe
-- `--kind pdf --pdf-path F|DIR|PATTERN [...] [--routing-mode ...]` — auto-imports by
+- `--kind pdf --pdf-path F|DIR|PATTERN [...] [--routing-mode ...]
+  [--render-dpi DPI] [--min-figure-area-pts PTS]
+  [--no-append-unreferenced-images]` — auto-imports by
   default; `--no-auto-import` converts only (next to the source, or
   `--output-dir DIR`), then `okf import --all --bundle-path DIR`. Several
   files run in one process on one loaded model **and one warm converter**
   (0.14.1: bobine's layout/OCR sessions open once; a failed file is
   reported, the rest continue): prefer one call over a loop.
-  `--pdf-device auto|cpu|cuda` and `--pdf-precision auto|fp32|fp16|int8`
-  pick the converter's own lane (independent of the embedding device).
+  `--pdf-device auto|cpu|cuda`, `--pdf-precision auto|fp32|fp16|int8`,
+  `--pdf-render-dpi`, `--pdf-min-figure-area-pts`, and
+  `--no-pdf-append-unreferenced-images` configure the converter globally.
   A folder expands to the convertible files directly inside it (no
   recursion) and `*`/`?` patterns expand in-process — PowerShell does not
   glob for programs, so `--pdf-path 'papers/*.pdf'` works there (0.14.2).

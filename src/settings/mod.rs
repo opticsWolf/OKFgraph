@@ -142,6 +142,9 @@ pub struct Settings {
     pub pdf_device: String,
     pub pdf_precision: String,
     pub pdf_idle_seconds: i64,
+    pub pdf_render_dpi: i64,
+    pub pdf_min_figure_area_pts: f64,
+    pub pdf_append_unreferenced_images: bool,
     pub exclude_tags: Vec<String>,
     pub rerank_model_id: String,
     pub rerank_device: String,
@@ -273,6 +276,18 @@ impl Settings {
                     "embedding.max_length must be within 1..=32768, got {max}"
                 ));
             }
+        }
+        if !(72..=600).contains(&self.pdf_render_dpi) {
+            errors.push(format!(
+                "import.pdf_render_dpi must be within 72..=600, got {}",
+                self.pdf_render_dpi
+            ));
+        }
+        if !self.pdf_min_figure_area_pts.is_finite() || self.pdf_min_figure_area_pts < 0.0 {
+            errors.push(format!(
+                "import.pdf_min_figure_area_pts must be a finite number >= 0, got {}",
+                self.pdf_min_figure_area_pts
+            ));
         }
         for def in SETTINGS {
             if def.choices.is_empty() {
@@ -510,6 +525,18 @@ impl Settings {
                 ));
             }
         }
+        if !(72..=600).contains(&self.pdf_render_dpi) {
+            errors.push(format!(
+                "import.pdf_render_dpi must be within 72..=600, got {}",
+                self.pdf_render_dpi
+            ));
+        }
+        if !self.pdf_min_figure_area_pts.is_finite() || self.pdf_min_figure_area_pts < 0.0 {
+            errors.push(format!(
+                "import.pdf_min_figure_area_pts must be a finite number >= 0, got {}",
+                self.pdf_min_figure_area_pts
+            ));
+        }
         if let Some(dir) = &self.cache_dir {
             if !Path::new(dir).is_absolute() {
                 errors.push("embedding.cache_dir must be an absolute path".into());
@@ -519,6 +546,18 @@ impl Settings {
             errors.push(format!(
                 "import.pdf_idle_seconds must be >= 0, got {}",
                 self.pdf_idle_seconds
+            ));
+        }
+        if !(72..=600).contains(&self.pdf_render_dpi) {
+            errors.push(format!(
+                "import.pdf_render_dpi must be within 72..=600, got {}",
+                self.pdf_render_dpi
+            ));
+        }
+        if !self.pdf_min_figure_area_pts.is_finite() || self.pdf_min_figure_area_pts < 0.0 {
+            errors.push(format!(
+                "import.pdf_min_figure_area_pts must be a finite number >= 0, got {}",
+                self.pdf_min_figure_area_pts
             ));
         }
         if self.backend == "external" {
@@ -1099,9 +1138,66 @@ mod tests {
 
     #[test]
     fn table_matches_oracle_size() {
-        assert_eq!(SETTINGS.len(), 55);
+        assert_eq!(SETTINGS.len(), 58);
         assert!(row("db_path").unwrap().required_mcp);
         assert_eq!(row("enable_chunking").unwrap().flag_name(), "--no-chunking");
+        assert_eq!(
+            row("pdf_append_unreferenced_images").unwrap().flag_name(),
+            "--no-pdf-append-unreferenced-images"
+        );
+    }
+
+    #[test]
+    fn pdf_picture_settings_defaults_and_validation() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.pdf_render_dpi, 300);
+        assert_eq!(defaults.pdf_min_figure_area_pts, 100.0);
+        assert!(defaults.pdf_append_unreferenced_images);
+
+        let custom = Settings::from_map(&Map::from_iter([
+            ("pdf_render_dpi".to_string(), Value::from(150)),
+            (
+                "pdf_min_figure_area_pts".to_string(),
+                serde_json::json!(0.0),
+            ),
+            (
+                "pdf_append_unreferenced_images".to_string(),
+                Value::Bool(false),
+            ),
+        ]))
+        .expect("valid custom pdf picture settings");
+        assert_eq!(custom.pdf_render_dpi, 150);
+        assert_eq!(custom.pdf_min_figure_area_pts, 0.0);
+        assert!(!custom.pdf_append_unreferenced_images);
+        assert!(custom.checks().0.is_empty(), "{:?}", custom.checks().0);
+
+        for (key, bad) in [
+            ("pdf_render_dpi", Value::from(71)),
+            ("pdf_render_dpi", Value::from(601)),
+            ("pdf_render_dpi", Value::from(0)),
+            ("pdf_min_figure_area_pts", serde_json::json!(-1.0)),
+        ] {
+            let err = Settings::from_map(&Map::from_iter([(key.to_string(), bad)]))
+                .expect_err("out of range must be refused");
+            assert_eq!(err.code, "CONFIG_INVALID", "{key}: {}", err.message);
+            assert!(err.message.contains(key), "{key}: {}", err.message);
+        }
+
+        let env = BTreeMap::from([
+            ("OKFGRAPH_PDF_RENDER_DPI".to_string(), "200".to_string()),
+            (
+                "OKFGRAPH_PDF_MIN_FIGURE_AREA_PTS".to_string(),
+                "250.5".to_string(),
+            ),
+            (
+                "OKFGRAPH_PDF_APPEND_UNREFERENCED_IMAGES".to_string(),
+                "false".to_string(),
+            ),
+        ]);
+        let loaded = Settings::load(None, &Map::new(), &env, &[]).expect("env load");
+        assert_eq!(loaded.pdf_render_dpi, 200);
+        assert_eq!(loaded.pdf_min_figure_area_pts, 250.5);
+        assert!(!loaded.pdf_append_unreferenced_images);
     }
 
     #[test]

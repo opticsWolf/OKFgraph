@@ -237,6 +237,12 @@ struct IngestRequest {
     routing_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extract_images: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    render_dpi: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_figure_area_pts: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    append_unreferenced_images: Option<bool>,
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     concept_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

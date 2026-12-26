@@ -285,7 +285,8 @@ ops! {
         tags: Vec<String>, extra: Map<String, Value>, topic: String, materialize: bool,
         description: String, r#type: String, related: Value, thoughts: Value, title: String,
         folder: String, output_dir: String, auto_import: bool, force: bool, mode: String,
-        rebuild: bool,
+        rebuild: bool, routing_mode: String, extract_images: bool, render_dpi: u32,
+        min_figure_area_pts: f64, append_unreferenced_images: bool,
     ]
     /// `export_bundle`: write concepts out as markdown.
     "export_bundle" => ExportBundleParams -> ExportBundleResult { output_dir: String } [

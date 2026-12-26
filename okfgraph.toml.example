@@ -28,6 +28,9 @@ db_path = "kb.db"
 # pdf_device = "auto"        # auto | cpu | cuda for the converter's ONNX passes
 # pdf_precision = "auto"     # auto | fp32 | fp16 | int8 (no q8 artifact exists)
 # pdf_idle_seconds = 300     # release warm sessions after this idle time (0 = every call)
+# pdf_render_dpi = 300       # page render DPI for layout/OCR and vector-figure crops (72..=600)
+# pdf_min_figure_area_pts = 100.0   # minimum figure area in square points (>= 0)
+# pdf_append_unreferenced_images = true  # append unreferenced figures as a trailing gallery
 
 [embedding]
 # 0.12 external-lane options (the embroider crate stays the default):
